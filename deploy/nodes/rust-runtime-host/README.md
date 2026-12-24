@@ -23,6 +23,7 @@
 | MAX_TCP_CONNECTIONS | usize | 4096，范围 1–65535 |
 | MAX_UDP_ASSOCIATIONS | usize | 4096，范围 1–65535 |
 | API_UPDATE_TIME | u64 秒 | 60，范围 1–3600 |
+| PROXY_PROTOCOL | bool | false；true 时 TCP 要求 v1/v2 头，原生 UDP 每包要求 v2 DGRAM 头；无上游白名单，来源 IP 可被伪造 |
 
 `control_socket()` 返回 `RUNTIME_DIR/NODE_ID/control.sock`，Unix 下配置读取时同时核验平台套接字路径长度。复制 `node-config.json.example` 到仓库外文件，填入实际值并设置正确属主及 0600；示例中的地址和口令均不是实际配置。模板内容的语义仍由上层已有模板构造器验证。
 

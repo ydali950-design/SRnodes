@@ -59,6 +59,7 @@ fn malformed_unknown_and_duplicate_fields_do_not_echo_inputs() {
 #[test]
 fn defaults_exact_fields_and_null_ipv6_are_preserved() {
     let config = RuntimeConfig::from_json(CONFIG.as_bytes()).unwrap();
+    assert!(!config.proxy_protocol());
     assert_eq!(config.core().node_id(), 17);
     assert_eq!(config.core().webapi_token(), "synthetic-secret-marker");
     assert_eq!(config.mu_regex(), "%5m%id.%suffix");
@@ -83,6 +84,35 @@ fn defaults_exact_fields_and_null_ipv6_are_preserved() {
         config.dns_servers()[0],
         "2001:db8::1".parse::<IpAddr>().unwrap()
     );
+}
+
+#[test]
+fn proxy_protocol_requires_an_exact_boolean_and_rejects_duplicates() {
+    for enabled in [false, true] {
+        let input = CONFIG.replace(
+            "\"NODE_ID\":17",
+            &format!("\"NODE_ID\":17,\"PROXY_PROTOCOL\":{enabled}"),
+        );
+        assert_eq!(
+            RuntimeConfig::from_json(input.as_bytes())
+                .unwrap()
+                .proxy_protocol(),
+            enabled
+        );
+    }
+    for field in [
+        "\"PROXY_PROTOCOL\":\"true\"",
+        "\"PROXY_PROTOCOL\":1",
+        "\"PROXY_PROTOCOL\":null",
+        "\"proxy_protocol\":true",
+        "\"PROXY_PROTOCOL\":true,\"PROXY_PROTOCOL\":false",
+    ] {
+        let input = CONFIG.replace("\"NODE_ID\":17", &format!("\"NODE_ID\":17,{field}"));
+        assert_eq!(
+            RuntimeConfig::from_json(input.as_bytes()).err(),
+            Some(HostError::ConfigJson)
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -45,7 +45,7 @@ impl Codec for SessionCodec {
 /// The caller owns the global TCP permit and tracks this entire future in both
 /// global and listener-generation task trackers.
 pub async fn run_connection(
-    stream: TcpStream,
+    mut stream: TcpStream,
     peer: SocketAddr,
     view: Arc<ListenerView>,
     services: Arc<Services>,
@@ -56,6 +56,13 @@ pub async fn run_connection(
     }
     // Match the original accepted-client and remote-target TCP_NODELAY setup.
     stream.set_nodelay(true)?;
+    // This address is forwarding metadata, not user authentication. No account
+    // or traffic is recorded until the existing SSR handshake authenticates.
+    let peer = if services.proxy_protocol {
+        jz_runtime_net::proxy_protocol::read_tcp(&mut stream, peer, &view.cancel).await?
+    } else {
+        peer
+    };
     let mut codec = view.security.new_tcp_session(tcp_mss(&stream))?;
     if codec.generation() != view.security.generation() {
         return Err(TransportError::State);

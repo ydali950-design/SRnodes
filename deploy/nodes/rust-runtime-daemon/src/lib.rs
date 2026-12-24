@@ -242,11 +242,14 @@ pub async fn run(
     cancel: CancellationToken,
 ) -> Result<(), DaemonError> {
     let api = Arc::new(NodeApi::new(config.core())?);
-    let services = Arc::new(Services::new(
-        DnsResolver::new(config.dns_servers())?,
-        config.max_tcp_connections(),
-        config.max_udp_associations(),
-    )?);
+    let services = Arc::new(
+        Services::new(
+            DnsResolver::new(config.dns_servers())?,
+            config.max_tcp_connections(),
+            config.max_udp_associations(),
+        )?
+        .with_proxy_protocol(config.proxy_protocol()),
+    );
     let mut state = RuntimeState {
         registry: AccountRegistry::new()?,
         manager: ListenerManager::new(driver),

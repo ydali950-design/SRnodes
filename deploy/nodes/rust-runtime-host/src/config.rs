@@ -23,6 +23,7 @@ pub struct RuntimeConfig {
     max_tcp_connections: usize,
     max_udp_associations: usize,
     api_update_interval: Duration,
+    proxy_protocol: bool,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +55,8 @@ struct RawConfig {
     max_udp_associations: usize,
     #[serde(rename = "API_UPDATE_TIME", default = "default_update_time")]
     api_update_time: u64,
+    #[serde(rename = "PROXY_PROTOCOL", default)]
+    proxy_protocol: bool,
 }
 
 fn default_mu_regex() -> String {
@@ -147,6 +150,7 @@ impl RuntimeConfig {
             max_tcp_connections: raw.max_tcp_connections,
             max_udp_associations: raw.max_udp_associations,
             api_update_interval: Duration::from_secs(raw.api_update_time),
+            proxy_protocol: raw.proxy_protocol,
         };
         #[cfg(unix)]
         std::os::unix::net::SocketAddr::from_pathname(result.control_socket())
@@ -183,6 +187,9 @@ impl RuntimeConfig {
     }
     pub fn api_update_interval(&self) -> Duration {
         self.api_update_interval
+    }
+    pub fn proxy_protocol(&self) -> bool {
+        self.proxy_protocol
     }
     pub fn control_socket(&self) -> PathBuf {
         self.runtime_dir

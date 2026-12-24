@@ -74,6 +74,8 @@ impl RuntimeClock {
 }
 
 pub struct Services {
+    /// Unauthenticated forwarding metadata; enabled only by explicit node configuration.
+    pub proxy_protocol: bool,
     pub resolver: DnsResolver,
     pub events: EventBook,
     pub clock: RuntimeClock,
@@ -92,6 +94,7 @@ impl Services {
             return Err(TransportError::Limit);
         }
         Ok(Self {
+            proxy_protocol: false,
             resolver,
             events: EventBook::default(),
             clock: RuntimeClock::default(),
@@ -100,6 +103,10 @@ impl Services {
             udp_session_slots: Arc::new(Semaphore::new(max_udp)),
             tasks: TaskTracker::new(),
         })
+    }
+    pub fn with_proxy_protocol(mut self, enabled: bool) -> Self {
+        self.proxy_protocol = enabled;
+        self
     }
 }
 

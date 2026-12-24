@@ -30,13 +30,17 @@ struct Peer {
     cancel: CancellationToken,
 }
 
+// A proxy may multiplex several declared clients on one UDP socket. Keep the
+// transport return path separate and never merge equal claims from two proxies.
+type PeerKey = (SocketAddr, SocketAddr);
+
 struct FinishedPeer {
-    peer: SocketAddr,
+    peer: PeerKey,
     generation: u64,
     requests: mpsc::WeakSender<Packet>,
 }
 
-fn remove_finished(peers: &mut BTreeMap<SocketAddr, Peer>, finished: FinishedPeer) {
+fn remove_finished(peers: &mut BTreeMap<PeerKey, Peer>, finished: FinishedPeer) {
     let Some(requests) = finished.requests.upgrade() else {
         return;
     };
@@ -61,8 +65,9 @@ pub async fn run_listener(
 ) -> Result<(), TransportError> {
     let children = cancel.child_token();
     let mut tasks = JoinSet::new();
-    let mut peers: BTreeMap<SocketAddr, Peer> = BTreeMap::new();
-    let mut buffer = vec![0; MAX_UDP_FRAME + 1];
+    let mut peers: BTreeMap<PeerKey, Peer> = BTreeMap::new();
+    let mut buffer =
+        vec![0; MAX_UDP_FRAME + jz_runtime_net::proxy_protocol::MAX_PROXY_HEADER_BYTES + 1];
     let result = loop {
         tokio::select! {
             biased;
@@ -86,13 +91,20 @@ pub async fn run_listener(
                 }
             },
             received = socket.recv_from(&mut buffer) => {
-                let (length, peer) = match received {
+                let (length, transport_peer) = match received {
                     Ok(result) => result,
                     Err(error) => break Err(error.into()),
                 };
                 let view = views.borrow().clone();
                 if view.cancel.is_cancelled() { continue }
-                let mut packet = match decode(view.clone(), services.clone(), peer, &buffer[..length]) {
+                let (source_peer, wire) = if services.proxy_protocol {
+                    match jz_runtime_net::proxy_protocol::parse_udp(&buffer[..length], transport_peer) {
+                        Ok(value) => value,
+                        Err(_) => continue,
+                    }
+                } else { (transport_peer, &buffer[..length]) };
+                let peer = (transport_peer, source_peer);
+                let mut packet = match decode(view.clone(), services.clone(), source_peer, wire) {
                     Ok(packet) => packet,
                     Err(_) => continue,
                 };
@@ -116,7 +128,7 @@ pub async fn run_listener(
                 let task_cancel = children.child_token();
                 let worker = peer_worker(
                     socket.clone(), factory.clone(), packet.session.clone(), channel,
-                    receiver, task_cancel.clone(),
+                    receiver, task_cancel.clone(), transport_peer,
                 );
                 let finished = FinishedPeer {
                     peer,
@@ -191,6 +203,7 @@ async fn peer_worker(
     mut channel: DatagramChannel,
     mut packets: mpsc::Receiver<Packet>,
     cancel: CancellationToken,
+    transport_peer: SocketAddr,
 ) {
     loop {
         tokio::select! {
@@ -247,7 +260,7 @@ async fn peer_worker(
                 // UDP: exactly one full encoded response, even if send fails.
                 let sent = guarded(&session, &cancel, async {
                     tokio::time::timeout(UDP_IDLE_TIMEOUT,
-                        session.account.send_encoded_datagram(&socket, &wire, session.peer))
+                        session.account.send_encoded_datagram(&socket, &wire, transport_peer))
                         .await.map_err(|_| TransportError::Timeout)?
                         .map_err(TransportError::from)
                 }).await;

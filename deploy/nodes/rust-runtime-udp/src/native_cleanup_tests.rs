@@ -2,7 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn late_peer_completion_cannot_remove_a_closed_new_peer_in_the_same_generation() {
-    let peer = SocketAddr::from(([127, 0, 0, 1], 42001));
+    let source = SocketAddr::from(([127, 0, 0, 1], 42001));
+    let peer = (source, source);
     let (old_sender, old_receiver) = mpsc::channel(1);
     let finished = FinishedPeer {
         peer,

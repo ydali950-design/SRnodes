@@ -1127,3 +1127,6 @@ async fn concurrent_native_peers_keep_independent_live_entries_and_exact_counter
     assert_eq!(fixture.services.udp_slots.available_permits(), 24);
     assert_eq!(fixture.services.udp_session_slots.available_permits(), 24);
 }
+
+#[path = "proxy_tests.rs"]
+mod proxy_tests;

@@ -1057,3 +1057,6 @@ async fn tcp_carrier_reopens_naturally_idle_udp_channel_at_61_seconds_without_re
     .await
     .expect("UDP idle carrier test timed out");
 }
+
+#[path = "proxy_tests.rs"]
+mod proxy_tests;
