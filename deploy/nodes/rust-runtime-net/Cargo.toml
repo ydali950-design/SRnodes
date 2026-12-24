@@ -13,7 +13,7 @@ hickory-resolver = { version = "=0.26.4", default-features = false, features = [
 once_cell = { version = "=1.21.4", features = ["std"] }
 fancy-regex = { version = "=0.22.0", default-features = false, features = ["std", "unicode", "perf"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]

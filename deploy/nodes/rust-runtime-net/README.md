@@ -64,6 +64,16 @@ Text 使用 CPython `PyBytes_Repr(smartquotes=1)`：包含 `b` 前缀、智能�
 
 明确差异：此接口接收已经读到的块，在转发前等待，因此比旧代码多缓存一个块；使用单调时钟替代墙上时钟，等待粒度最低 1 ms、最长单次睡眠 1 s，等待时不持锁。极低正速率不会在浮点转 Duration 时溢出，可随时取消。0 表示不限速，负数和非有限值拒绝。限速用已读字节；实际流量计费由上层仅统计成功写入字节，二者不得共用计数。
 
+## PROXY protocol
+
+`proxy_protocol::read_tcp(&mut TcpStream, transport_peer, cancel)` 消费一个 TCP v1/v2 头，返回声明的来源地址；完整头以外的业务字节保留在流中。`proxy_protocol::parse_udp(packet, transport_peer)` 要求每个 UDP 包带 v2 DGRAM 头，返回来源地址和原包中业务载荷的借用切片。UDP 回包仍须由调用方发给实际传输对端。
+
+本模块仅在调用方明确启用后使用，不自动退回无头直连，也不验证上游身份。来源地址可能伪造，不能视为认证凭据。TCP 总解析期限为 5 秒，分片进展不会重新计时；取消优先。v1 使用 108 字节缓冲，线长最多 107 字节（含 CRLF）；v2 整头上限为 `MAX_PROXY_HEADER_BYTES = 4096`，包含 16 字节固定头。支持 IPv4/IPv6 与对应 STREAM/DGRAM；不支持 PROXY 命令的 UNSPEC/UNIX 地址族。LOCAL 跳过声明的整个头并保留传输对端，v1 UNKNOWN 也保留传输对端。
+
+v2 扩展逐项核对 TLV 长度，忽略不使用的内容。CRC32C TLV 明确返回 `runtime_proxy_header_unsupported`，本版本不提供 CRC32C 校验；任何 TLV 均不赋予来源认证能力。失败只返回固定类别，不记录协议头或地址。实现依据 [HAProxy PROXY protocol v1/v2 规范](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt)。
+
+解析器测试覆盖双地址族、UNKNOWN/LOCAL、TCP 分片和业务同包、逐包 UDP、长度/TLV 边界、超时及取消。测试存在不等于执行通过；运行记录由交付验收另行提供。
+
 ## 隐私与验证
 
 本库不输出日志，错误枚举只含固定类别；DNS 名称、地址、审计模式和原始载荷没有 `Debug`。宿主的 tracing 配置必须保持 `hickory_resolver`/`hickory_net`/`hickory_proto` 原始调试事件关闭，避免第三方库输出请求对象。

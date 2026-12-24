@@ -4,6 +4,7 @@ use thiserror::Error;
 
 mod audit;
 mod dns;
+pub mod proxy_protocol;
 mod rate;
 
 pub use audit::AuditMatcher;
@@ -33,4 +34,12 @@ pub enum RuntimeNetError {
     Limit,
     #[error("runtime_rate_invalid")]
     RateInvalid,
+    #[error("runtime_proxy_header_invalid")]
+    ProxyInvalid,
+    #[error("runtime_proxy_header_too_large")]
+    ProxyTooLarge,
+    #[error("runtime_proxy_header_unsupported")]
+    ProxyUnsupported,
+    #[error("runtime_proxy_header_io_failed")]
+    ProxyIo,
 }
