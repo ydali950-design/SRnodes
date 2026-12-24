@@ -47,9 +47,12 @@ safe_file() {
 private_file() { safe_file "$1" && [[ $(stat -c '%a' -- "$1") == 600 ]]; }
 
 mode=${1-}
-[[ $mode == program || $mode == docker ]] || fail '用法错误：install.sh program|docker [--node-id ID] [--replace-legacy]'
+[[ $mode == program || $mode == docker ]] || fail '用法错误：install.sh program|docker [--node-id ID] [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol off|required]'
 shift
 requested_id= replace_legacy=0
+declare -A setting_seen=()
+configure_args=()
+configure_count=0
 while (( $# )); do
     case $1 in
         --node-id)
@@ -59,9 +62,14 @@ while (( $# )); do
         --replace-legacy)
             [[ $replace_legacy == 0 && $mode == docker ]] || fail '参数无效。'
             replace_legacy=1; shift ;;
+        --bind-ipv4|--bind-ipv6|--proxy-protocol)
+            [[ $# -ge 2 && -n $2 && ! -v setting_seen[$1] ]] || fail '参数无效。'
+            setting_seen[$1]=1
+            configure_args+=("$1" "$2"); configure_count=$((configure_count + 2)); shift 2 ;;
         *) fail '参数无效。' ;;
     esac
 done
+[[ -z $requested_id || $configure_count == 0 ]] || fail '--node-id 仅复用已确认配置，不能同时修改监听或 PROXY protocol 设置。'
 [[ $EUID == 0 ]] || fail '必须以 root 运行。'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail '仅支持 Linux amd64。'
 for utility in stat realpath dirname readlink sha256sum cmp ln mv mkdir chmod cp rm mktemp flock timeout sleep; do
@@ -224,7 +232,7 @@ read_identity() {
 }
 if [[ -z $requested_id ]]; then
     make_private "$transaction/input" || fail '临时配置目录创建失败。'
-    "$bundle/jz-node" configure --config "$transaction/input/config.json" >/dev/null || fail '配置输入无效。'
+    "$bundle/jz-node" configure --config "$transaction/input/config.json" ${configure_args[@]+"${configure_args[@]}"} >/dev/null || fail '配置输入无效。'
     read_identity "$transaction/input/config.json"
 else
     private_dir "$base/$requested_id" && private_file "$base/$requested_id/config.json" || fail '已有配置不安全或缺失。'

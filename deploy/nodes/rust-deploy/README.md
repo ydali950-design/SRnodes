@@ -6,6 +6,57 @@
 
 组包脚本位于源码仓库 `deploy/nodes/rust-deploy/build-bundle.sh`；验收矩阵、自动化验收脚本及其说明分别位于源码仓库 `deploy/nodes/rust-deploy/tests/acceptance.md`、`deploy/nodes/rust-deploy/tests/run.py`、`deploy/nodes/rust-deploy/tests/README.md`。这些脚本和 `tests/` 目录不进入二进制安装包，验收矩阵列出的项目也不等于已经全部通过。
 
+## GitHub 一键下载部署
+
+仓库根目录 `deploy.sh` 是下载入口，默认固定发布 `v0.1.1`，仓库固定为 `ydali950-design/SRnodes`。它使用当前 root 会话已认证的 GitHub CLI，不写入或保存 GitHub Token。私有仓库必须先完成 `gh auth login`；不接受 Token 参数，也不要把 Token 填入脚本。
+
+```bash
+# 在 root 会话中执行，先按 GitHub CLI 提示完成认证。
+gh auth login
+umask 077
+gh repo clone ydali950-design/SRnodes /root/SRnodes
+cd /root/SRnodes
+bash ./deploy.sh program
+# 或部署 Docker 实例：
+bash ./deploy.sh docker
+```
+
+终端运行时会依次询问 HTTPS 站点根地址、隐藏输入的 API key 和节点 ID；非终端运行时沿用下面的三行私有标准输入。凭据不进入命令参数或环境。`--node-id ID` 升级已有实例不会询问凭据；其他首次设置不能与 `--node-id` 混用。
+
+```bash
+bash ./deploy.sh program --node-id 17
+bash ./deploy.sh docker --node-id 18
+# 显式选择已存在的发布版本：
+bash ./deploy.sh program --version v0.1.1 --node-id 17
+```
+
+下载目录为 `/root/srnodes-releases/release-版本.随机后缀`，权限0700，每次创建新目录，不覆盖旧包。先校验下载的 `.sha256`，再核验归档固定成员名、唯一性、普通文件类型及大小，逐个固定文件流式解包；不应用归档路径、链接、属主或权限。下载、校验、解包任一步失败都不执行安装器。保留私有包供后续检查及回退。需要 GitHub CLI、GNU tar/awk/coreutils，以及下述安装器依赖；脚本不自动安装依赖。
+
+## 多实例与 PROXY protocol
+
+每个实例使用不同 `NODE_ID`。配置、版本目录、服务名、容器名和控制端点均按节点 ID隔离；安装操作串行，已安装实例可以同时运行。同 ID跨站部署仍拒绝，同一逻辑节点不能重复启动。程序与 Docker 可以管理不同节点，但不能同时管理同一节点。
+
+普通用户端口来自站点真实配置，脚本不改端口。Docker 使用 host 网络，因此所有实例共享宿主监听空间。不同实例若有相同端口，必须绑定不同的本机 IP；不能让一个实例绑定 `0.0.0.0`/`::` 后再让另一个抢占同端口。绑定 IP需要在目标主机可用，脚本不改网卡地址、路由或防火墙。
+
+首次安装可增加三个非秘密参数，原三行输入协议不变：
+
+| 参数 | 配置字段和行为 |
+| --- | --- |
+| `--bind-ipv4 IP` | `BIND_IPV4`，仅IPv4字面地址 |
+| `--bind-ipv6 IP` / `off` | `BIND_IPV6`，IPv6字面地址或JSON null |
+| `--proxy-protocol off` / `required` | `PROXY_PROTOCOL`，JSON false/true；省略时默认关闭 |
+
+以下回环地址是转发器与节点同机时的示例。两次交互输入两个不同节点 ID；各自收到相同端口也可通过不同绑定 IP隔离：
+
+```bash
+bash ./deploy.sh program --bind-ipv4 127.0.0.2 --bind-ipv6 off --proxy-protocol required
+bash ./deploy.sh docker --bind-ipv4 127.0.0.3 --bind-ipv6 off --proxy-protocol required
+```
+
+离线安装包同样可用 `bash ./configured-install.sh program --bind-ipv4 127.0.0.2 --bind-ipv6 off --proxy-protocol required`。不提供参数仍生成原三字段配置；相同参数重装保持幂等，遗漏或改变已保存参数不会覆盖原配置。已安装配置受完整摘要保护，不能手改后用 `--node-id` 跳过检查。
+
+`required` 是严格模式：TCP 接收 PROXY protocol v1/v2，原生 UDP 接收 v2；不自动把缺少或错误头部当作普通 SSR 流量。UDP over TCP先经过 TCP的PROXY头部。当前按维护者确认不设上游来源白名单：任何能够连接监听端口的来源都可能声明伪造的真实 IP，PROXY头部不是认证。SSR账户认证仍独立执行，未认证流量不归属其他用户。若需限制声明来源，由部署方配置网络访问范围。
+
 ## 包结构与依赖
 
 包根目录必须包含：

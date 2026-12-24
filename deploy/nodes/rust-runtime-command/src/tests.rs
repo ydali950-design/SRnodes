@@ -39,7 +39,10 @@ fn only_exact_command_forms_are_accepted() {
         ),
         (
             "configure",
-            Command::Configure(PathBuf::from("private-config-path")),
+            Command::Configure(
+                PathBuf::from("private-config-path"),
+                ConfigureOptions::default(),
+            ),
         ),
     ] {
         assert!(
@@ -51,6 +54,103 @@ fn only_exact_command_forms_are_accepted() {
         parse_args(&args(&["run", "--config", "./-node.json"])),
         Ok(Command::Run(_))
     ));
+}
+
+#[test]
+fn configure_options_are_typed_and_only_accepted_after_config() {
+    let parsed = parse_args(&args(&[
+        "configure",
+        "--config",
+        "private-config-path",
+        "--proxy-protocol",
+        "required",
+        "--bind-ipv6",
+        "off",
+        "--bind-ipv4",
+        "127.0.0.2",
+    ]))
+    .unwrap();
+    let Command::Configure(path, options) = parsed else {
+        panic!("wrong command")
+    };
+    assert_eq!(path, PathBuf::from("private-config-path"));
+    assert_eq!(options.bind_ipv4, Some("127.0.0.2".parse().unwrap()));
+    assert_eq!(options.bind_ipv6, Some(None));
+    assert_eq!(options.proxy_protocol, Some(true));
+    let json = input::configuration_json_with_options(INPUT, &options).unwrap();
+    let fields: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(fields.as_object().unwrap().len(), 6);
+    assert_eq!(fields["BIND_IPV4"], "127.0.0.2");
+    assert!(fields["BIND_IPV6"].is_null());
+    assert_eq!(fields["PROXY_PROTOCOL"], true);
+    assert_eq!(fields["WEBAPI_TOKEN"], "synthetic-secret-marker");
+}
+
+#[test]
+fn configure_can_explicitly_disable_proxy_or_select_ipv6_without_extra_defaults() {
+    let parsed = parse_args(&args(&[
+        "configure",
+        "--config",
+        "private-config-path",
+        "--bind-ipv6",
+        "::1",
+        "--proxy-protocol",
+        "off",
+    ]))
+    .unwrap();
+    let Command::Configure(_, options) = parsed else {
+        panic!("wrong command")
+    };
+    let json = input::configuration_json_with_options(INPUT, &options).unwrap();
+    let fields: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(fields.as_object().unwrap().len(), 5);
+    assert!(fields.get("BIND_IPV4").is_none());
+    assert_eq!(fields["BIND_IPV6"], "::1");
+    assert_eq!(fields["PROXY_PROTOCOL"], false);
+}
+
+#[test]
+fn configure_rejects_duplicate_malformed_and_wrong_command_options_without_echo() {
+    for options in [
+        vec!["--bind-ipv4"],
+        vec!["--bind-ipv4", "panel.example.test"],
+        vec!["--bind-ipv4", "::1"],
+        vec!["--bind-ipv4", "127.0.0.1/8"],
+        vec!["--bind-ipv4", "127.0.0.1", "--bind-ipv4", "127.0.0.2"],
+        vec!["--bind-ipv6", "127.0.0.1"],
+        vec!["--bind-ipv6", "OFF"],
+        vec!["--bind-ipv6", "off", "--bind-ipv6", "::1"],
+        vec!["--proxy-protocol", "auto"],
+        vec!["--proxy-protocol", "true"],
+        vec!["--proxy-protocol", "off", "--proxy-protocol", "required"],
+        vec!["--proxy-protocol", "synthetic-secret-marker"],
+        vec!["--BIND-IPV4", "127.0.0.1"],
+        vec!["--bind-ipv4=127.0.0.1"],
+    ] {
+        let mut values = vec!["configure", "--config", "private-config-path"];
+        values.extend(options);
+        let error = parse_args(&args(&values)).err().unwrap();
+        assert_eq!(error, CommandError::InvalidArguments);
+        assert_redacted(&error);
+    }
+    for verb in ["run", "check", "health", "identity"] {
+        assert!(parse_args(&args(&[
+            verb,
+            "--config",
+            "private-config-path",
+            "--proxy-protocol",
+            "required",
+        ]))
+        .is_err());
+    }
+    assert!(parse_args(&args(&[
+        "configure",
+        "--bind-ipv4",
+        "127.0.0.1",
+        "--config",
+        "private-config-path",
+    ]))
+    .is_err());
 }
 
 #[test]

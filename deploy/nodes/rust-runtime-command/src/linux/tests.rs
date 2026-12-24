@@ -1,5 +1,6 @@
 use super::*;
 use crate::configure_from_reader;
+use crate::{configure_with_options, ConfigureOptions};
 use jz_node_runtime_host::RuntimeConfig;
 use std::fs as stdfs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -28,6 +29,35 @@ fn creates_private_regular_configuration_accepted_by_runtime() {
     assert_eq!(config.core().node_id(), 17);
     assert_eq!(config.core().webapi_token(), "synthetic-secret-marker");
     assert_eq!(stdfs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn initial_network_settings_are_written_privately_without_overwriting_an_existing_file() {
+    let directory = private_tempdir();
+    let path = directory.path().join("node.json");
+    let options = ConfigureOptions {
+        bind_ipv4: Some("127.0.0.2".parse().unwrap()),
+        bind_ipv6: Some(None),
+        proxy_protocol: Some(true),
+    };
+    configure_with_options(&path, INPUT, &options).unwrap();
+    let before = stdfs::symlink_metadata(&path).unwrap();
+    let original = stdfs::read(&path).unwrap();
+    let config = RuntimeConfig::load(&path).unwrap();
+    assert_eq!(
+        config.bind_ipv4(),
+        "127.0.0.2".parse::<std::net::Ipv4Addr>().unwrap()
+    );
+    assert_eq!(config.bind_ipv6(), None);
+    let fields: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(fields["PROXY_PROTOCOL"], true);
+    assert_eq!(before.mode() & 0o7777, 0o600);
+    assert_eq!(
+        configure_with_options(&path, INPUT, &ConfigureOptions::default()),
+        Err(CommandError::AlreadyExists)
+    );
+    assert_eq!(stdfs::read(&path).unwrap(), original);
+    assert_eq!(stdfs::symlink_metadata(&path).unwrap().ino(), before.ino());
 }
 
 #[test]

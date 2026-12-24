@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::io::BufRead;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use jz_node_runtime_host::RuntimeConfig;
@@ -21,9 +22,49 @@ pub enum Command {
     Check(PathBuf),
     Health(PathBuf),
     Identity(PathBuf),
-    Configure(PathBuf),
+    Configure(PathBuf, ConfigureOptions),
     Version,
     Help,
+}
+
+/// Optional, nonsecret initial settings. None preserves the existing default.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ConfigureOptions {
+    pub bind_ipv4: Option<Ipv4Addr>,
+    pub bind_ipv6: Option<Option<Ipv6Addr>>,
+    pub proxy_protocol: Option<bool>,
+}
+
+impl ConfigureOptions {
+    fn parse(args: &[OsString]) -> Result<Self, CommandError> {
+        let mut options = Self::default();
+        let mut pairs = args.chunks_exact(2);
+        for pair in &mut pairs {
+            let value = pair[1].to_str().ok_or(CommandError::InvalidArguments)?;
+            if pair[0] == "--bind-ipv4" && options.bind_ipv4.is_none() {
+                options.bind_ipv4 =
+                    Some(value.parse().map_err(|_| CommandError::InvalidArguments)?);
+            } else if pair[0] == "--bind-ipv6" && options.bind_ipv6.is_none() {
+                options.bind_ipv6 = Some(if value == "off" {
+                    None
+                } else {
+                    Some(value.parse().map_err(|_| CommandError::InvalidArguments)?)
+                });
+            } else if pair[0] == "--proxy-protocol" && options.proxy_protocol.is_none() {
+                options.proxy_protocol = Some(match value {
+                    "off" => false,
+                    "required" => true,
+                    _ => return Err(CommandError::InvalidArguments),
+                });
+            } else {
+                return Err(CommandError::InvalidArguments);
+            }
+        }
+        if !pairs.remainder().is_empty() {
+            return Err(CommandError::InvalidArguments);
+        }
+        Ok(options)
+    }
 }
 
 /// Fixed categories only; no input, path, underlying IO error or secret.
@@ -55,12 +96,24 @@ pub enum CommandError {
     Unsupported,
 }
 
-/// `args` excludes argv[0]. No aliases, reordered flags or positional secrets.
+/// `args` excludes argv[0]. The command and --config FILE precede optional
+/// configure-only settings. No aliases, positional secrets or duplicate flags.
 pub fn parse_args(args: &[OsString]) -> Result<Command, CommandError> {
     match args {
         [] => Ok(Command::Help),
         [flag] if flag == "--help" => Ok(Command::Help),
         [flag] if flag == "--version" => Ok(Command::Version),
+        [verb, flag, file, options @ ..]
+            if verb == "configure"
+                && flag == "--config"
+                && !file.is_empty()
+                && !file.as_encoded_bytes().starts_with(b"-") =>
+        {
+            Ok(Command::Configure(
+                PathBuf::from(file),
+                ConfigureOptions::parse(options)?,
+            ))
+        }
         [verb, flag, file]
             if flag == "--config"
                 && !file.is_empty()
@@ -75,8 +128,6 @@ pub fn parse_args(args: &[OsString]) -> Result<Command, CommandError> {
                 Ok(Command::Health(path))
             } else if verb == "identity" {
                 Ok(Command::Identity(path))
-            } else if verb == "configure" {
-                Ok(Command::Configure(path))
             } else {
                 Err(CommandError::InvalidArguments)
             }
@@ -106,14 +157,23 @@ fn site_digest(site: &str) -> String {
 /// The caller must provision the private 0700 parent directory first.
 /// Existing files are never replaced. Only Linux supports configuration writes.
 pub fn configure_from_reader(path: &Path, input: impl BufRead) -> Result<(), CommandError> {
+    configure_with_options(path, input, &ConfigureOptions::default())
+}
+
+/// The three private stdin lines remain unchanged; options never carry secrets.
+pub fn configure_with_options(
+    path: &Path,
+    input: impl BufRead,
+    options: &ConfigureOptions,
+) -> Result<(), CommandError> {
     #[cfg(target_os = "linux")]
     {
-        let json = input::configuration_json(input)?;
+        let json = input::configuration_json_with_options(input, options)?;
         linux::write_config(path, &json)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (path, input);
+        let _ = (path, input, options);
         Err(CommandError::Unsupported)
     }
 }

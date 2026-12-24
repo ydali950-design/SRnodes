@@ -1,10 +1,11 @@
 use std::io::{BufRead, Read};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use jz_node_runtime_host::{RuntimeConfig, MAX_CONFIG_BYTES};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::CommandError;
+use crate::{CommandError, ConfigureOptions};
 
 pub(super) const MAX_LINE_BYTES: usize = 4096;
 pub(super) const MAX_INPUT_BYTES: usize = 16 * 1024;
@@ -17,9 +18,23 @@ struct InitialConfig<'a> {
     webapi_token: &'a str,
     #[serde(rename = "NODE_ID")]
     node_id: u32,
+    #[serde(rename = "BIND_IPV4", skip_serializing_if = "Option::is_none")]
+    bind_ipv4: Option<Ipv4Addr>,
+    #[serde(rename = "BIND_IPV6", skip_serializing_if = "Option::is_none")]
+    bind_ipv6: Option<Option<Ipv6Addr>>,
+    #[serde(rename = "PROXY_PROTOCOL", skip_serializing_if = "Option::is_none")]
+    proxy_protocol: Option<bool>,
 }
 
+#[cfg(test)]
 pub(super) fn configuration_json(input: impl BufRead) -> Result<Zeroizing<Vec<u8>>, CommandError> {
+    configuration_json_with_options(input, &ConfigureOptions::default())
+}
+
+pub(super) fn configuration_json_with_options(
+    input: impl BufRead,
+    options: &ConfigureOptions,
+) -> Result<Zeroizing<Vec<u8>>, CommandError> {
     // Preallocate the bounded buffers so a secret-bearing allocation never
     // needs to be moved by Vec growth before Zeroizing clears it.
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_INPUT_BYTES + 1));
@@ -65,6 +80,9 @@ pub(super) fn configuration_json(input: impl BufRead) -> Result<Zeroizing<Vec<u8
         webapi_url: values[0],
         webapi_token: values[1],
         node_id,
+        bind_ipv4: options.bind_ipv4,
+        bind_ipv6: options.bind_ipv6,
+        proxy_protocol: options.proxy_protocol,
     };
     let mut json = Zeroizing::new(Vec::with_capacity(MAX_CONFIG_BYTES));
     serde_json::to_writer(&mut *json, &config).map_err(|_| CommandError::InvalidConfig)?;

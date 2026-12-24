@@ -5,13 +5,14 @@
 ## 环境与执行
 
 ```text
-python3 run.py --mode program|docker --bundle ABS --client ABS --fixture ABS --output ABS_NEW_DIR
+python3 run.py --mode program|docker --bundle ABS --client ABS --fixture ABS --output ABS_NEW_DIR [--listener-options]
 ```
 
 - `--bundle` 是已核验完整发布包目录；原目录只读。测试另建私有包，替换为本次 synthetic CA，重算固定五项 SHA256SUMS。
 - `--client` 是已备妥的 Mihomo Linux amd64 程序。
 - `--fixture` 是 `deploy/nodes/rust-runtime-acceptance/run.py` 的绝对路径。按模块导入，不执行其 main。
 - `--output` 必须不存在，其父目录须为 root 所有、不可被组/其他用户写入。结果目录为 0700，文件默认 0600。
+- `--listener-options` 在首次安装时传入 `--bind-ipv4 127.0.0.1 --bind-ipv6 off --proxy-protocol off`，核验最终六字段私有配置、相同选项幂等、按 ID复用以及遗漏选项拒绝。省略该开关仍断言原三字段配置。两种形式需要分别在全新隔离环境运行；该模式用于验证部署传参，不代表严格PROXY数据路径验收。
 - 需要 Linux amd64/root、Python 3.9+、OpenSSL、安装器依赖、已有 `rustc` 和 `x86_64-unknown-linux-musl` 标准库。不会下载编译器或 target。
 - 主任务必须提前提供独立 rootfs/PID/网络环境。夹具要求仅有 lo、没有可用外网路由；program 模式要求真实 PID1 systemd 与夹具处于同一 rootfs/netns。存在 Docker CLI 时，本地 socket 的 daemon 必须与夹具处于同一 rootfs/netns；不允许接宿主外部 daemon。
 - `/etc/jznode-rust`、`/opt/jznode-rust`、`/run/jznode-rust` 和 901 unit 必须没有任何部署基线。发现旧目录、旧 unit 或冲突容器就拒绝；请换全新隔离环境，不要删生产状态来满足前置条件。
@@ -31,6 +32,15 @@ Docker 模式仅把 `--mode` 改为 `docker`，使用另一套干净环境和全
 
 ## 计划、依据与验证
 
+下载入口另有 `bootstrap.py`，只在 Linux amd64/root且回环隔离网络、全新 `/root/srnodes-releases` 环境运行。它使用导出的 Bash `gh` 函数模拟下载，不修改系统 GitHub CLI；真实 `deploy.sh` 源文件不变。通过合成安装器核验初装参数、私有stdin、无密钥升级、stderr可见性、参数冲突，以及下载失败/摘要错误/额外成员/目录穿越/重复成员/符号链接/硬链接的拒绝。结果明确标记为模拟下载，不代表真实GitHub认证、交互TTY或产品安装已通过。它只清理本轮身份一致的下载缓存，保留输出中的合成归档与摘要结果。
+
+```bash
+python3 /root/source/deploy/nodes/rust-deploy/tests/bootstrap.py \
+  --script /root/source/deploy.sh \
+  --fixture /root/source/deploy/nodes/rust-runtime-acceptance/run.py \
+  --output /root/results/bootstrap-new
+```
+
 遵循 `karpathy-guidelines`、`planning-with-files`、`grilling`。本文件维护本任务的计划和验证状态，避免修改其他任务的计划文件。
 
 1. 已读取安装器的五项清单、配置身份、管理摘要、幂等分支、35 秒健康窗口、45 秒停止宽限、Docker 标签及回滚流程。
@@ -39,6 +49,7 @@ Docker 模式仅把 `--mode` 改为 `docker`，使用另一套干净环境和全
 4. Docker 增加安全参数、文件系统无 shell/Python、restart=no 后受管替换、未知同名容器拒绝、合成 legacy 显式迁移。
 5. 本机 AST 解析和 `git diff --cached --check` 已通过；未导入或执行测试脚本、程序、安装器，也未进行远端操作。实际运行结果由主任务在隔离环境生成，不能将脚本完成写成真机验收通过。
 6. 增加安装事务期间的被动状态/日志取证，保留安装器删除失败实例之前的诊断；不修改安装步骤、35 秒等待或健康通过条件。新增取证代码仍仅做静态检查，等待主任务再次远端执行。
+7. 增加配置选项输入和拒绝场景：`--node-id` 与首次设置混用、重复绑定参数、非法 IP、非法PROXY模式均必须保留已有配置和进程/容器。新用例由本轮交付报告记录实际远端运行结果，不把本机编译或静态解析当作通过。
 
 Docker 字段按 [HostConfig](https://docs.docker.com/reference/api/engine/version/v1.57/schemas/HostConfig/)、[ContainerInspectResponse](https://docs.docker.com/reference/api/engine/version/v1.57/schemas/ContainerInspectResponse/)、[MountPoint](https://docs.docker.com/reference/api/engine/version/v1.57/schemas/MountPoint/) 核对，只查询需要的非敏感字段，不保存完整 inspect 或环境变量。systemd 的 MainPID/ExecMainStatus 来自[官方 D-Bus 接口](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html)。
 

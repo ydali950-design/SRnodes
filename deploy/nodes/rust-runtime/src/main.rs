@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jz_node_runtime_host::{health_check, RuntimeConfig};
-use jz_runtime_command::{configure_from_reader, identity_output, parse_args, Command};
+use jz_runtime_command::{configure_with_options, identity_output, parse_args, Command};
 use jz_runtime_daemon::{DriverFuture, TransportDriver};
 use jz_runtime_transport::{ListenerView, Services};
 use jz_runtime_udp::UdpFactory;
@@ -52,15 +52,15 @@ fn main() -> ExitCode {
     };
     match &command {
         Command::Help => {
-            println!("JZ Speed Cloud Rust Node\nUsage: jz-node run|check|health|identity|configure --config FILE\n       jz-node --version\n       jz-node --help\nconfigure: reads WEBAPI_URL, WEBAPI_TOKEN and NODE_ID from three stdin lines.\ncheck: validates the current API configuration without binding proxy ports.\nhealth: returns local aggregate state; exit 0 requires ready and not stopping.\nidentity: prints node ID and site SHA256 only.\nProduction runtime and private configuration creation require Linux.");
+            println!("JZ Speed Cloud Rust Node\nUsage: jz-node run|check|health|identity|configure --config FILE\n       jz-node --version\n       jz-node --help\nconfigure: reads WEBAPI_URL, WEBAPI_TOKEN and NODE_ID from three stdin lines.\nOptional configure flags after --config FILE: --bind-ipv4 IP --bind-ipv6 IP|off --proxy-protocol off|required.\ncheck: validates the current API configuration without binding proxy ports.\nhealth: returns local aggregate state; exit 0 requires ready and not stopping.\nidentity: prints node ID and site SHA256 only.\nProduction runtime and private configuration creation require Linux.");
             return ExitCode::SUCCESS;
         }
         Command::Version => {
             println!("JZ-Speed-Cloud-Node/{}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Command::Configure(path) => {
-            return match configure_from_reader(path, std::io::stdin().lock()) {
+        Command::Configure(path, options) => {
+            return match configure_with_options(path, std::io::stdin().lock(), options) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => failure("configure", error),
             };

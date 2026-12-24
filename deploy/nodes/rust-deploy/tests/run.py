@@ -525,7 +525,7 @@ class Harness:
         self.save()
 
     def install(self, name, by_id=False, expected=0, mode=None, bundle=None, wrong_token=False,
-                legacy=False):
+                legacy=False, extra_options=(), omit_listener_options=False):
         args = ["/bin/bash", (bundle or self.bundle) / "install.sh", mode or self.args.mode]
         data = None
         if by_id:
@@ -533,6 +533,10 @@ class Harness:
         else:
             token = self.fixture.secret() if wrong_token else self.fixture.api_key
             data = (self.fixture.url + "\n" + token + "\n901\n").encode()
+            if self.args.listener_options and not omit_listener_options:
+                args += ["--bind-ipv4", "127.0.0.1", "--bind-ipv6", "off",
+                         "--proxy-protocol", "off"]
+        args += list(extra_options)
         if legacy:
             args.append("--replace-legacy")
         monitor = InstallDiagnostics(self, name, len(self.diagnostic_monitors) + 1)
@@ -608,8 +612,11 @@ class Harness:
             require(stat.S_IMODE(path.stat().st_mode) == 0o600, "installed_file_permissions")
         data = CONFIG.read_bytes()
         config = json.loads(data)
-        require(config == {"WEBAPI_URL": self.fixture.url, "WEBAPI_TOKEN": self.fixture.api_key,
-                           "NODE_ID": NODE_ID}, "installed_config_not_exact_three_fields")
+        expected_config = {"WEBAPI_URL": self.fixture.url, "WEBAPI_TOKEN": self.fixture.api_key,
+                           "NODE_ID": NODE_ID}
+        if self.args.listener_options:
+            expected_config.update(BIND_IPV4="127.0.0.1", BIND_IPV6=None, PROXY_PROTOCOL=False)
+        require(config == expected_config, "installed_config_not_exact_requested_fields")
         require(MANAGED.read_text().splitlines() == ["jznode-rust-managed-v1", "901", self.site_sha,
                 self.args.mode, hashlib.sha256(data).hexdigest()], "managed_identity_digest")
         self.check("private_permissions_and_exact_managed_config_digest", default_refresh_seconds=60)
@@ -632,6 +639,20 @@ class Harness:
         self.same_instance(before, "same_stdin_does_not_restart_or_change_config")
         self.install("same_node_id", by_id=True)
         self.same_instance(before, "node_id_without_stdin_does_not_restart")
+        response, _ = self.install("node_id_cannot_change_listener_settings", by_id=True, expected=1,
+                                   extra_options=("--bind-ipv4", "127.0.0.2"))
+        require("不能同时修改监听".encode() in response.stderr, "node_id_settings_rejection_stage")
+        self.same_instance(before, "node_id_settings_rejected_before_configuration_change")
+        for name, options in (
+            ("duplicate_bind", ("--bind-ipv4", "127.0.0.1", "--bind-ipv4", "127.0.0.2")),
+            ("invalid_bind", ("--bind-ipv4", "not-an-ip")),
+            ("invalid_proxy_mode", ("--proxy-protocol", "auto")),
+        ):
+            self.install(name, expected=1, extra_options=options, omit_listener_options=True)
+            self.same_instance(before, name + "_preserves_running_instance")
+        if self.args.listener_options:
+            self.install("omitted_existing_listener_settings", expected=1, omit_listener_options=True)
+            self.same_instance(before, "omitted_listener_settings_do_not_replace_configuration")
         self.phase = "input_conflicts"
         self.install("wrong_token", expected=1, wrong_token=True)
         self.same_instance(before, "wrong_token_input_preserves_running_instance")
@@ -942,6 +963,7 @@ def main():
     try:
         parser = Parser(allow_abbrev=False, add_help=False)
         parser.add_argument("--mode", choices=("program", "docker"), required=True)
+        parser.add_argument("--listener-options", action="store_true")
         for name in ("bundle", "client", "fixture", "output"):
             parser.add_argument("--" + name, type=Path, required=True)
         args = parser.parse_args()
