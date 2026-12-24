@@ -372,7 +372,13 @@ async fn tcp_empty_header_times_out_at_total_deadline() {
         read_tcp(&mut server, transport_peer, &CancellationToken::new()).await,
         Err(RuntimeNetError::Timeout)
     );
-    assert_eq!(start.elapsed(), HEADER_TIMEOUT);
+    // The Linux timer can advance just beyond the requested deadline. Keep a
+    // small upper bound without requiring zero timer-alignment error.
+    let elapsed = start.elapsed();
+    assert!(
+        (HEADER_TIMEOUT..HEADER_TIMEOUT + Duration::from_millis(10)).contains(&elapsed),
+        "unexpected total header duration: {elapsed:?}"
+    );
 }
 
 #[tokio::test]
@@ -389,7 +395,13 @@ async fn tcp_partial_progress_does_not_reset_total_deadline() {
     client.write_all(b"RO").await.unwrap();
     tokio::time::advance(Duration::from_secs(3)).await;
     assert_eq!(reader.await.unwrap(), Err(RuntimeNetError::Timeout));
-    assert_eq!(start.elapsed(), HEADER_TIMEOUT);
+    // A timeout restarted by the second fragment would expire at seven seconds,
+    // outside this narrow window around the original five-second deadline.
+    let elapsed = start.elapsed();
+    assert!(
+        (HEADER_TIMEOUT..HEADER_TIMEOUT + Duration::from_millis(10)).contains(&elapsed),
+        "partial reads changed the total header deadline: {elapsed:?}"
+    );
 }
 
 #[test]
