@@ -10,7 +10,7 @@
 - [x] 静态 AST/内存编译检查通过；未导入验收模块或运行程序。
 - [x] 完成 diff 检查；交付仅两个新增文件，由主任务在远端隔离环境运行。
 
-下一步：主任务集成依赖修复后，分别运行 program、Docker 隔离验收；本文不宣称实际安装验收已经通过。
+主任务已集成依赖修复并完成远端隔离验收：program和Docker各7项通过，清理完成、原安装包未变。具体版本与限制见仓库根目录VALIDATION.md。
 
 ## 环境与执行
 
@@ -59,8 +59,10 @@ UDP 转发器为每个客户端 transport peer 分配独立上游 socket；此�
 
 ## 验证边界
 
-当前只完成静态 AST 和内存编译检查，未在本机运行产品、安装、网络请求或验收。真实 program、Docker 两份结果需由主任务远端生成。
+静态AST和内存编译检查通过；本机未运行产品、安装、网络请求或验收。主任务在授权Linux测试机的独立systemd/Docker环境执行，两份真实结果各7项通过，默认同步周期未修改。
 
 开发阶段命令：`python -c "import ast,pathlib; p=pathlib.Path('deploy/nodes/rust-deploy/tests/multi_instance.py'); s=p.read_text(encoding='utf-8'); ast.parse(s); compile(s,str(p),'exec'); print('AST_AND_COMPILE_OK')"`，退出码 0；`git diff --check` 与 `git diff --cached --check` 均退出 0。该检查不导入脚本、不执行模块代码，也不生成产品运行现场。
 
 不覆盖：两个节点共用同一个 API origin、第三个冲突安装、重启/断电/SIGKILL、升级回滚、IPv6 转发和生产网络。坏头拒绝、TCP/UDP 计费及 PROXY 头不计费由 `proxy_multi.py` 独立验收负责，本脚本不重复这些断言。
+
+本脚本未采集真实安装节点的journald或Docker运行日志；命令和夹具日志的脱敏检查不能替代运行日志验证。停一保一只覆盖停止901，未覆盖删除、重装或升级901期间902保持。

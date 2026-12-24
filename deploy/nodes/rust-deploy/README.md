@@ -57,6 +57,8 @@ bash ./deploy.sh docker --bind-ipv4 127.0.0.3 --bind-ipv6 off --proxy-protocol r
 
 `required` 是严格模式：TCP 接收 PROXY protocol v1/v2，原生 UDP 接收 v2；不自动把缺少或错误头部当作普通 SSR 流量。UDP over TCP先经过 TCP的PROXY头部。当前按维护者确认不设上游来源白名单：任何能够连接监听端口的来源都可能声明伪造的真实 IP，PROXY头部不是认证。SSR账户认证仍独立执行，未认证流量不归属其他用户。若需限制声明来源，由部署方配置网络访问范围。
 
+原生UDP响应发回实际传输对端，不带反向PROXY头。上游需要维护客户端与上游socket的返回映射，通常每个客户端使用独立上游UDP socket；不能依赖响应中的PROXY头区分共用一个上游socket的多个客户端。当前不支持v2 CRC32C TLV，收到该类型会拒绝。
+
 ## 包结构与依赖
 
 包根目录必须包含：

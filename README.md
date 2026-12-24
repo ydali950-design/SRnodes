@@ -15,39 +15,47 @@ cd SRnodes
 
 也可使用 Git 已配置的凭据管理器或 SSH 密钥。不要把访问 Token 写进 URL、脚本、命令历史或仓库。
 
-## 下载并部署已构建程序
+## 脚本部署
 
-目标系统需要 Linux amd64、root、Bash 4.3+、GNU coreutils、GNU diffutils（提供 cmp）、util-linux（提供 flock）。程序模式需要 systemd 235+；Docker 模式需要已安装且可用的本机 Docker Engine。安装器不安装这些依赖。
+目标系统需要 Linux amd64、root、Bash 4.3+、GitHub CLI、GNU tar/awk/coreutils、GNU diffutils（提供 cmp）和 util-linux（提供 flock）。程序模式需要 systemd 235+；Docker 模式需要已安装且可用的本机 Docker Engine。脚本不安装这些依赖。
 
-在 root 会话中使用已授权的 GitHub CLI下载发布产物。以下目录必须尚不存在；任一步失败后停止，不执行后续安装：
-
-```bash
-(
-  set -eu
-  umask 077
-  mkdir -m 700 /root/srnodes-0.1.0
-  cd /root/srnodes-0.1.0
-  gh release download v0.1.0 --repo ydali950-design/SRnodes \
-    --pattern jz-node-linux-amd64.tar.gz \
-    --pattern jz-node-linux-amd64.tar.gz.sha256
-  sha256sum -c jz-node-linux-amd64.tar.gz.sha256
-  tar -xzf jz-node-linux-amd64.tar.gz
-)
-```
-
-下载命令的账号认证通过 GitHub CLI 管理，不把凭据放进站点配置。安装包已包含静态程序、受维护来源的 CA、Dockerfile 和安装脚本，无需编译 Rust 或拉取基础镜像。摘要用于完整性检查，不代替发布签名。
-
-用编辑器打开 `/root/srnodes-0.1.0/jznode-rust-bundle/configured-install.sh`，仅填写顶部 `SITE_URL`、`WEBAPI_TOKEN`、`NODE_ID`。文件保持 root:root/0600。填写的文件位于独立安装目录，不在 Git 工作区。然后二选一：
+本仓库为私有仓库。先在 root 会话使用 GitHub CLI 完成认证，克隆源码，再二选一执行：
 
 ```bash
-# 程序服务
-cd /root/srnodes-0.1.0/jznode-rust-bundle && bash ./configured-install.sh program
-
-# Docker 容器
-cd /root/srnodes-0.1.0/jznode-rust-bundle && bash ./configured-install.sh docker
+gh auth login
+umask 077
+gh repo clone ydali950-design/SRnodes /root/SRnodes
+cd /root/SRnodes
+bash ./deploy.sh program
+# 或：
+bash ./deploy.sh docker
 ```
 
-首次 API 预检失败会保留私有配置。网络故障使用相同输入重试；首次凭据填错不能直接覆盖，需先核验无管理记录和运行实例，再私有备份首次遗留配置并重新初始化。已有受管节点不适用该处理。完整配置、升级、回滚与旧容器迁移规则见 [部署说明](deploy/nodes/rust-deploy/README.md)。
+脚本默认下载固定版本 `v0.1.1`，校验摘要和归档成员后安装。终端会询问站点 HTTPS 根地址、API key（隐藏输入）和节点 ID；也兼容三行私有 stdin。凭据不进入命令参数或环境，下载包保存在 `/root/srnodes-releases/` 下0700私有目录。包内包含静态程序、CA、Dockerfile 和安装脚本，无需编译或拉取基础镜像。
+
+升级已有实例只传节点 ID，沿用受保护的已有配置：
+
+```bash
+bash ./deploy.sh program --node-id 17
+bash ./deploy.sh docker --node-id 18
+```
+
+如需预先填写站点和 key，下载后的私有包内仍保留 `configured-install.sh`。仅填写顶部 `SITE_URL`、`WEBAPI_TOKEN`、`NODE_ID`，文件保持 root:root/0600，然后执行 `bash ./configured-install.sh program` 或 `docker`；不要填写仓库中的模板。
+
+## 多实例与来源 IP
+
+不同节点 ID隔离配置、服务/容器、版本目录和控制端点。站点下发的用户端口保持不变；Docker 使用 host 网络，所以多实例需使用不同端口或不同本机绑定 IP。以下同机转发示例需分别输入不同节点 ID：
+
+```bash
+bash ./deploy.sh program --bind-ipv4 127.0.0.2 --bind-ipv6 off --proxy-protocol required
+bash ./deploy.sh docker --bind-ipv4 127.0.0.3 --bind-ipv6 off --proxy-protocol required
+```
+
+PROXY protocol 默认关闭。`required` 模式要求 TCP带v1/v2头，原生UDP每包带v2 DGRAM头，缺失或错误直接拒绝。按维护者确认不设上游白名单，声明 IP可能伪造；SSR账户认证仍独立执行，未认证流量不归属其他用户，PROXY头不计入上传流量。
+
+UDP响应返回实际传输对端，不带反向PROXY头。上游必须维护返回流量映射，通常每客户端使用独立上游UDP socket；不能直接复用一个上游socket并依赖响应中的PROXY头分流。
+
+首次预检失败会保留私有配置；相同输入可重试，不能直接覆盖已有受管配置。首次监听/PROXY参数不能与 `--node-id` 混用。完整配置、离线包、升级、回滚与旧容器迁移规则见 [部署说明](deploy/nodes/rust-deploy/README.md)。
 
 ## 从源码构建
 

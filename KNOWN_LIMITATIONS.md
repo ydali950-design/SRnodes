@@ -4,6 +4,9 @@
 
 - 支持 aes-128-cfb、aes-192-cfb、aes-256-cfb、chacha20-ietf，组合 auth_aes128_md5 与 tls1.2_ticket_auth；普通端口、Host/Protocol 多用户、TCP、原生 UDP 和 UDP-over-TCP。其他算法、非空协议/混淆参数、旧 SS 分支和中转节点不支持。
 - 即时发送大包仍观察到失败。100次AES专项85成功；另一轮40次AES28成功。异常样本在固定旧参考与Rust接收链中均被拒绝，但生成异常输入的具体原因尚未确定，未宣布问题修复。稳定功能路径的通过不能覆盖这个结果。
-- 尚未完成真实旧 Python/SQLite 状态迁移、legacy 专用失败回滚、主机或Docker daemon重启、掉电/SIGKILL、双节点并行、ARM64、真实生产网络和各平台客户端App全链路验收。
+- 尚未完成真实旧 Python/SQLite 状态迁移、legacy 专用失败回滚、主机或Docker daemon重启、掉电/SIGKILL、同一API origin双节点、删除/重装/升级其中一节点时另一节点保留、IPv6端到端、ARM64、真实生产网络和各平台客户端App全链路验收。
 - 普通上报失败不自动重放，丢失响应情况下不承诺零丢失或幂等计费。
 - 安装器跨模式转换不自动执行；旧节点迁移必须按准确身份和标签显式操作。保留的旧容器不能与新实例同时运行。
+
+- PROXY protocol不设上游白名单，传入IP可能伪造；默认关闭，启用后TCP严格要求v1/v2、UDP每包严格要求v2。v2 CRC32C TLV未实现并明确拒绝。UDP回包不带PROXY头，上游需独立维护返回映射；未证明共用一个上游UDP socket的通用分流。
+- 本轮已验证不同API origin的实际systemd/Docker双实例安装、停一保一及按ID幂等重装；真实GitHub交互登录/TTY仍未验收，安装节点运行日志未在双实例夹具中采集。
