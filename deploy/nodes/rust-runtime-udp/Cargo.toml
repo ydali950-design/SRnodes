@@ -1,0 +1,25 @@
+[package]
+name = "jz-runtime-udp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+jz-node-config = { path = "../rust-node-config" }
+jz-node-relay = { path = "../rust-relay" }
+jz-runtime-transport = { path = "../rust-runtime-transport" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+jz-runtime-core = { path = "../rust-runtime-core" }
+jz-runtime-net = { path = "../rust-runtime-net" }
+jz-runtime-session = { path = "../rust-runtime-session" }
+jz-ssr-cipher = { path = "../rust-ssr-cipher" }
+hmac = "0.12"
+md-5 = "=0.10.6"
+serde_json = "1"
+tokio = { version = "1", features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"

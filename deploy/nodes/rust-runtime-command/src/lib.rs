@@ -1,0 +1,122 @@
+//! Exact command-line syntax and private first-time configuration creation.
+//! No daemon, network requests, environment reads or logging live here.
+
+use std::ffi::OsString;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+
+use jz_node_runtime_host::RuntimeConfig;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+#[cfg(any(target_os = "linux", test))]
+mod input;
+#[cfg(target_os = "linux")]
+mod linux;
+
+/// Deliberately no Debug: a path supplied by the caller may contain secrets.
+#[derive(PartialEq, Eq)]
+pub enum Command {
+    Run(PathBuf),
+    Check(PathBuf),
+    Health(PathBuf),
+    Identity(PathBuf),
+    Configure(PathBuf),
+    Version,
+    Help,
+}
+
+/// Fixed categories only; no input, path, underlying IO error or secret.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CommandError {
+    #[error("runtime_command_arguments_invalid")]
+    InvalidArguments,
+    #[error("runtime_command_input_io_failed")]
+    InputIo,
+    #[error("runtime_command_input_too_large")]
+    InputTooLarge,
+    #[error("runtime_command_input_invalid")]
+    InvalidInput,
+    #[error("runtime_command_configuration_invalid")]
+    InvalidConfig,
+    #[error("runtime_command_path_invalid")]
+    InvalidPath,
+    #[error("runtime_command_permissions_invalid")]
+    InvalidPermissions,
+    #[error("runtime_command_file_invalid")]
+    InvalidFile,
+    #[error("runtime_command_configuration_exists")]
+    AlreadyExists,
+    #[error("runtime_command_path_conflict")]
+    PathConflict,
+    #[error("runtime_command_configuration_io_failed")]
+    ConfigIo,
+    #[error("runtime_command_unsupported")]
+    Unsupported,
+}
+
+/// `args` excludes argv[0]. No aliases, reordered flags or positional secrets.
+pub fn parse_args(args: &[OsString]) -> Result<Command, CommandError> {
+    match args {
+        [] => Ok(Command::Help),
+        [flag] if flag == "--help" => Ok(Command::Help),
+        [flag] if flag == "--version" => Ok(Command::Version),
+        [verb, flag, file]
+            if flag == "--config"
+                && !file.is_empty()
+                && !file.as_encoded_bytes().starts_with(b"-") =>
+        {
+            let path = PathBuf::from(file);
+            if verb == "run" {
+                Ok(Command::Run(path))
+            } else if verb == "check" {
+                Ok(Command::Check(path))
+            } else if verb == "health" {
+                Ok(Command::Health(path))
+            } else if verb == "identity" {
+                Ok(Command::Identity(path))
+            } else if verb == "configure" {
+                Ok(Command::Configure(path))
+            } else {
+                Err(CommandError::InvalidArguments)
+            }
+        }
+        _ => Err(CommandError::InvalidArguments),
+    }
+}
+
+/// Two newline-terminated, nonsecret lines: decimal node ID and lowercase
+/// SHA-256 of the stored site URL after removing at most one trailing slash.
+/// Callers load configuration through RuntimeConfig::load, then print verbatim.
+/// No URL reparsing, case conversion, token, path or configuration Debug output.
+pub fn identity_output(config: &RuntimeConfig) -> String {
+    format!(
+        "{}\n{}\n",
+        config.core().node_id(),
+        site_digest(config.core().site_url())
+    )
+}
+
+fn site_digest(site: &str) -> String {
+    let site = site.strip_suffix('/').unwrap_or(site);
+    format!("{:x}", Sha256::digest(site.as_bytes()))
+}
+
+/// Read WEBAPI_URL, WEBAPI_TOKEN and NODE_ID from three bounded stdin lines.
+/// The caller must provision the private 0700 parent directory first.
+/// Existing files are never replaced. Only Linux supports configuration writes.
+pub fn configure_from_reader(path: &Path, input: impl BufRead) -> Result<(), CommandError> {
+    #[cfg(target_os = "linux")]
+    {
+        let json = input::configuration_json(input)?;
+        linux::write_config(path, &json)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, input);
+        Err(CommandError::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests;

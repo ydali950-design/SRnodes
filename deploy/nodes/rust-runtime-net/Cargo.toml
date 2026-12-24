@@ -1,0 +1,24 @@
+[package]
+name = "jz-runtime-net"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+jz-node-config = { path = "../rust-node-config" }
+hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "system-config"] }
+# Hickory's once_cell dependency enables critical-section without std. This
+# Linux daemon must select its std implementation rather than embedded hooks.
+once_cell = { version = "=1.21.4", features = ["std"] }
+fancy-regex = { version = "=0.22.0", default-features = false, features = ["std", "unicode", "perf"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["test-util", "io-util", "process"] }
+
+[lints.rust]
+unsafe_code = "forbid"

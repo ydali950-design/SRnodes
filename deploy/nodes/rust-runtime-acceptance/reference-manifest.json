@@ -1,0 +1,13 @@
+{
+  "imageDigest": "sha256:82ad4d5c3aa3499ab137f6a7c95d2842a9ab6e9467ef2dee6620c1f9eaddd531",
+  "files": {
+    "shadowsocks/__init__.py": "ed1d0be028a68471d7a4ece5454ce88ac72f002329519cd689de59e6ae6fc7b5",
+    "shadowsocks/obfsplugin/__init__.py": "8859fbe6ad0afe4a388adf17dd2489558523921bd5af8d32807dacd4772ebe91",
+    "shadowsocks/obfsplugin/auth.py": "4415b18495e85ed4ed53a8501221d2b7a796298979b3fd5eaf46b3065d893db4",
+    "shadowsocks/obfsplugin/obfs_tls.py": "41085ed5d52c221e600476ee831d80e872da33fc81f3ed379ca061d69c912cfd",
+    "shadowsocks/obfsplugin/plain.py": "c606ce9305c898ac3914a7657696ff84b83dbc84d887b93cebf058a6328d1c2a",
+    "shadowsocks/common.py": "849e71d9bf3f427e14d4bd2ebf0a6c6a0d8f405f57af7811a4ddf0320e4128f4",
+    "shadowsocks/lru_cache.py": "a173bda70fe65c41f03ae16a082c5f91594a8e3297442e97e753a5b71d0b4497",
+    "shadowsocks/encrypt.py": "2d4fd3bd7673da633578984797a078eb0319c9ab5e04e842bd64718ef72a96fd"
+  }
+}

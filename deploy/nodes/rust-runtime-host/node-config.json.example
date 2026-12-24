@@ -1,0 +1,15 @@
+{
+  "WEBAPI_URL": "https://panel.example.test",
+  "WEBAPI_TOKEN": "replace-with-node-api-key",
+  "NODE_ID": 1,
+  "MU_REGEX": "%5m%id.%suffix",
+  "MU_SUFFIX": "microsoft.com",
+  "DNS1": "1.1.1.1",
+  "DNS2": "8.8.8.8",
+  "BIND_IPV4": "0.0.0.0",
+  "BIND_IPV6": "::",
+  "RUNTIME_DIR": "/run/jznode-rust",
+  "MAX_TCP_CONNECTIONS": 4096,
+  "MAX_UDP_ASSOCIATIONS": 4096,
+  "API_UPDATE_TIME": 60
+}

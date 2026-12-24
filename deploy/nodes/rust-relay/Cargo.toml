@@ -1,0 +1,17 @@
+[package]
+name = "jz-node-relay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+jz-node-control = { path = "../rust-control" }
+thiserror = "2"
+tokio = { version = "=1.55.0", features = ["net", "io-util", "macros"] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
+
+[dev-dependencies]
+tokio = { version = "=1.55.0", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[lints.rust]
+unsafe_code = "forbid"

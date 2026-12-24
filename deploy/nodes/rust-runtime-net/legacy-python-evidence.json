@@ -1,0 +1,13 @@
+{
+  "imageDigest": "sha256:82ad4d5c3aa3499ab137f6a7c95d2842a9ab6e9467ef2dee6620c1f9eaddd531",
+  "configDigest": "sha256:1c416fb78b14b22aae7c114f08fd7fce3473c2c4a12c49d6a686a9c79e83b5c3",
+  "configSize": 3672,
+  "pythonVersionEnvironmentPresent": false,
+  "pythonHeaderVersion": "3.7.9",
+  "pythonHeaderSha256": "5acb3c57fa6926b00a8aa1c0e7b33b279740201c20f2bb0b0cc9f13ee341a6af",
+  "pythonLayerDigest": "sha256:97f745e8365f6ca582b2bb49f5ef54564bd6618a5a521a91e3b13a4c1dde329e",
+  "pythonLayerSize": 12125398,
+  "python37RuntimePathsPresent": true,
+  "imageExecuted": false,
+  "method": "Read pinned manifest/config/layers from Docker registry; verify SHA-256 and declared sizes; inspect tar header and paths in memory. No raw environment exported."
+}

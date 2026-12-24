@@ -1,0 +1,23 @@
+[package]
+name = "jz-node"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+jz-node-runtime-host = { path = "../rust-runtime-host" }
+jz-runtime-command = { path = "../rust-runtime-command" }
+jz-runtime-daemon = { path = "../rust-runtime-daemon" }
+jz-runtime-tcp = { path = "../rust-runtime-tcp" }
+jz-runtime-udp = { path = "../rust-runtime-udp" }
+jz-runtime-transport = { path = "../rust-runtime-transport" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"

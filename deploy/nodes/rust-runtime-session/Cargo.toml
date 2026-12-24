@@ -1,0 +1,21 @@
+[package]
+name = "jz-runtime-session"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+jz-node-config = { path = "../rust-node-config" }
+jz-ssr-auth = { path = "../rust-ssr-auth" }
+jz-ssr-cipher = { path = "../rust-ssr-cipher" }
+jz-ssr-obfs = { path = "../rust-ssr-obfs" }
+thiserror = "2"
+
+[dev-dependencies]
+hmac = "0.12"
+md-5 = "=0.10.6"
+sha1 = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"

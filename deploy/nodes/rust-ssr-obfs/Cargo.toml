@@ -1,0 +1,16 @@
+[package]
+name = "jz-ssr-obfs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+getrandom = "=0.2.17"
+hmac = "=0.12.1"
+sha1 = "=0.10.6"
+subtle = "=2.6.1"
+zeroize = "=1.9.0"
+
+[lints.rust]
+unsafe_code = "forbid"

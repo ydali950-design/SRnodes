@@ -1,0 +1,165 @@
+# 真实 standalone 端到端验收夹具
+
+`run.py` 使用 Python3 标准库编排真实 `jz-node` 和 Mihomo，不实现或模拟 SSR 客户端协议。HTTPS 控制API、TCP/UDP echo目标是本地测试服务；所有监听均绑定127.0.0.1。Python只属于验收工具，不进入生产镜像或节点运行依赖。
+
+源码已做 AST 语法解析，**未在开发机运行夹具、程序或测试**。主任务负责在仅有lo的隔离Linux网络命名空间执行。结果不代表校园网、公网网络质量或真实生产站点验收。
+
+## 输入与环境
+
+入口参数严格为：
+
+```text
+python3 run.py --binary /绝对路径/jz-node --client /绝对路径/mihomo --output /绝对路径/新结果目录
+```
+
+- `--binary`：主任务构建的静态Linux amd64程序，包含 `run/check/health/identity/configure --config FILE` 和 `--version`。
+- `--client`：已有的真实Mihomo Linux amd64程序。本轮目标版本v1.19.34，使用已核实的 `-f FILE`、`-d DIR`、`-t`、`-v` 参数。
+- `--output`：必须尚不存在，父目录预先存在且属root或当前用户，不允许非sticky的组/其他用户可写祖先或符号链接祖先。夹具以0700创建输出目录，文件默认0600；拒绝覆盖旧结果。
+- Linux、Python3.9+和PATH中的OpenSSL，OpenSSL需要支持 `req -addext`。无pip依赖，无Docker依赖，不下载程序、镜像或证书。
+
+必须先由外层执行者创建独立网络命名空间并启用lo。夹具自身不修改路由或网络命名空间；启动任何程序前读取 `/proc/net/dev`、`/proc/net/route`、`/proc/net/ipv6_route`，要求接口仅lo、IPv4主路由为空、IPv6只含lo上的::1本地项或reject项，没有可用的外部路由。
+
+示例只展示已备妥二进制后的执行方式，所有路径均需替换为实际文件；输出目录必须新建：
+
+```bash
+sudo unshare --net /bin/bash -c '
+  ip link set lo up
+  exec python3 /root/fixture/run.py \
+    --binary /root/artifacts/jz-node \
+    --client /root/tools/mihomo \
+    --output /root/results/standalone-001
+'
+```
+
+脚本会生成随机synthetic API key、各用户及carrier密码。OpenSSL仅生成fixture私有CA和服务器证书；通过子进程 `SSL_CERT_FILE` 传给Rust测试程序，不修改系统CA。运行时配置使用 `API_UPDATE_TIME=1`、`BIND_IPV4=127.0.0.1`、`BIND_IPV6=null`、`MU_SUFFIX=fixture.test`、回环DNS，控制端点放在短路径0700临时目录中。
+
+## 覆盖与证据
+
+| 验收 | 实际证据 |
+| --- | --- |
+| CLI configure/identity/check/health | 0600配置、不覆盖已有内容、严格两行ID/站点摘要；check只发GET，未启动控制端点；health命令成功 |
+| 普通 chacha20-ietf / aes-256-cfb | 两个真实Mihomo进程分别进行大块TCP与UDP逐字节echo比对 |
+| Host / Protocol多用户 | 另外两个Mihomo进程分别使用carrier密码、逻辑 `id:password`、逻辑mu_host；TCP和UDP都实际往返 |
+| 稳定阶段上传计费 | API收到的全部 `u` 按逻辑UID求和，严格等于echo目标实际recv到的TCP+UDP字节；carrier ID不得计费 |
+| 无效认证 | 额外短时Mihomo进程使用随机错误密码，TCP/UDP都拒绝；目标收到字节及所有用户u/d都不增长 |
+| GET超时 | mock实际收到users请求并延迟11.5秒；Rust日志出现请求超时；已连echo在等待中和超时后继续成功 |
+| users成功 [] / null | 对应成功HTTP响应已发送，健康端点用户/监听归零，旧连接关闭；恢复完整配置后重新ready |
+| rules503与carrier删除/修改 | 同一代users成功和rules503实际命中，旧carrier监听和连接关闭，未改逻辑用户原连接继续echo |
+| rules503与逻辑用户删除 | 被删用户连接关闭，未改用户原连接继续echo |
+| 凭据轮换 | 旧连接关闭，旧Mihomo凭据不再触达目标，新凭据TCP/UDP及Host逻辑凭据工作 |
+| 无效更新/新端口占用 | 实际配置返回后出现configuration_preserved；旧连接仍echo，健康端点仍保留两用户四监听 |
+| 收体后断连/ret0拒绝 | API读完非零POST后实际断开或返回拒绝，记录完整普通行；安静周期累计上传不重复 |
+| 空流量周期 | 连续三个实际空流量POST，间隔符合1秒更新周期的有界调度 |
+| POST慢3秒 | 记录POST开始/完成，pending窗口内仍收到GET，health读取<1秒，配置revision继续增长 |
+| GET期间取消 | 收到延迟GET后向实际Rust PID发SIGTERM，8秒内退出；等待旧响应实际尝试写回，再确认端点和全部旧端口无复活 |
+| 请求契约和脱敏 | 每个API请求的路径/查询键/UA、每个上报body键和行键均验证；日志不得包含URL、令牌、代理密码或返回体随机哨兵 |
+
+稳定阶段仅对上传明文字节做精确相等断言。下载沿用运行时编码后计费口径，不能拿目标echo明文字节与 `d` 作相等比较。丢响应和拒绝场景按实际已收体的POST求和，不将“服务端没返回成功”误当成“请求未送达”。
+
+正常新建TCP连接在SOCKS请求前记录事件游标，等待相同UID的echo目标产生新 `target_accept` 事件后，再以一次 `sendall` 发送原有完整payload；不添加探针字节、不拆分payload、不重试连接。`tcp_target_barrier` 记录对应接入事件ID和原payload长度。错误密码、旧凭据负例显式使用 `wait_for_target=False`，立即发送并验证失败。该屏障只用于稳定验收，不证明即时大块发送的问题已经修复；即时发送诊断继续使用同一方法的 `wait_for_target=False` 路径。
+
+API请求精确来源为 `rust-api/src/lib.rs`、`rust-api/src/reports.rs`、`rust-node-config/src/lib.rs`。当前品牌UA严格为 `JZ-Speed-Cloud-Node/0.1.0`。流量请求只允许 `data`，行只允许 `u/d/user_id`，不接受序号、ACK或可靠上报端点。
+
+Mihomo的参数名依照[官方SSR配置](https://wiki.metacubex.one/en/config/proxies/ssr/)。MU主机名按现有服务端逻辑：MD5(`id + password + method + obfs + protocol`)的前5个十六进制字符，加十进制id和 `.fixture.test`。
+
+## 结果、失败和清理
+
+控制台只输出 `PASSED standalone_acceptance` 或 `FAILED 阶段名`。不要把完整私有输出直接粘贴到公开日志。
+
+- `result.json`：整体状态、逐项检查名称、命中证据、软件SHA256、Python版本、子进程退出码和清理状态。
+- `events.jsonl`：请求路径/查询键名/阶段代号、HTTP实际故障、普通上报行、目标接收字节和时点；不记录密钥或API返回的用户密码。
+- `*.stdout.log` / `*.stderr.log`：实际程序输出，最终统一检查敏感值是否泄漏。
+- `failure.private.txt`：失败时的私有Python堆栈；只供排查，不对外显示。
+- `runtime.json`、`configured.json`、客户端目录和 `tls/`：含随机测试凭据或测试私钥，全部留在私有结果目录，不提交Git。
+
+无论成功或失败，finally对本次记录的精确Popen实例逐个terminate/wait，超时才kill/wait；不使用pkill、进程名匹配或系统级清理。停止本次HTTP/echo服务、关闭套接字；仅删除dev/inode仍匹配本次创建目录的短路径runtime临时目录。输出目录保留用于复核。
+
+每次执行只运行一套测试，不并行操作生产配置、Docker或旧流量库。建议外层给完整测试保留约5分钟，并允许fixture正常SIGTERM清理；SIGKILL不能执行finally。若夹具失败，先检查 `result.json` 的 `failed_stage` / `failure_code`，再在私有环境查看对应日志。
+
+## 即时大块被动诊断
+
+`diagnose.py` 是独立入口，复用同目录 `run.py` 的Fixture，不执行完整验收矩阵。必需参数为 `--binary PATH --client PATH --output DIR`；可选 `--attempt-interval-seconds SECONDS`，默认0，仅接受有限的0至5秒（含边界），拒绝NaN/Inf与越界值。可选 `--profile aes256` 只选普通AES样本；省略时仍按四种profile轮换。`--attempts COUNT` 默认40，只接受1至100的规范十进制正整数，不接受正负号、前导零、小数或科学计数。同样要求仅lo隔离环境、私有新目录和已备妥的真实程序，额外需要创建AF_PACKET套接字的CAP_NET_RAW能力，以及扩大本socket接收缓冲区的CAP_NET_ADMIN能力：
+
+```sh
+python3 diagnose.py --binary /root/artifacts/jz-node \
+  --client /root/tools/mihomo --output /root/results/immediate-bulk-001 \
+  --attempt-interval-seconds 1.1
+```
+
+它启动四个真实Mihomo profile，默认依次轮换共40次，每个profile恰好10次。显式样本参数只改变选择和次数，结果保存 `requested_profiles`、`requested_attempts` 与实际 `completed_attempts`。每次新建SOCKS TCP连接后，立即以一次sendall发送原稳定验收相同的大块payload，明确关闭目标接入屏障；失败只记录，不重试、不拆块、不替换客户端或生产codec。每次发送前后等待抓包线程排空现有队列，仅用于把新SYN与本次连接精确关联，不在SOCKS完成与sendall之间添加操作。
+
+连接间隔只放在前一次 `Fixture.tcp` 返回与下一次调用之间；已有诊断处理时间计入间隔，不足指定秒数才等待。结果保存 `attempt_interval_seconds`、每次 `interval_wait_seconds` 和实际 `interval_after_previous_attempt_seconds`（首轮为null）。设为1.1秒用于跨过运行时连接错误日志的全局1秒限流；省略参数保留连续即时大块诊断。间隔不会改变同一次SOCKS完成至payload发送路径，也不会补发或重试。
+
+每次保存 `runtime.stderr.log` 的 `runtime_log_window.start/end` 字节范围，程序完全退出后再统一解析日志。`runtime_errors` 与 `runtime_fixed_reasons` 只输出已读源码中精确白名单的TransportError/DaemonError及嵌套固定原因；未知原因/阶段/格式仅标为 `unrecognized_error`，不复制原文。没有观察到错误时明确 `none_observed`，不能解释成没有发生错误。日志累计上限8MiB，文件缩短/窗口重叠或越界会使诊断失败。
+
+`runtime_log_observation.unattributed` 保留启动、连接间隔、清理期间以及跨窗口/未结束行的安全分类、字节位置和相邻attempt编号。窗口内日志也只是时间关联，没有连接ID，不能据此证明所属连接。限流日志的 `reported_failure_count` 是上次输出后累计失败数，当前reason只代表这次被输出的错误；不能将累计数量都归给该reason。白名单未覆盖的值和延迟到达日志不会被猜测归属。
+
+AF_PACKET使用SOCK_DGRAM并绑定lo，由内核移除链路头。它只保留源/目的均127.0.0.1、目的为本Fixture四个SSR端口的TCP数据；同时对精确反向tuple保留FIN/RST及客户端相对ACK终止元数据，不保留服务端载荷。不保存API、SOCKS或echo目标载荷，不代理、注入或重定向任何连接。重组身份是四元组加首次SYN序号；流中偏移按模2^32计算。乱序分片排序后逐字节比较重叠区间，去除lo双帧和重传；发现冲突不选择其中一份继续推断。
+
+证据限制明确写入结果：
+
+- 保留的匹配帧累计最多64MiB；所有收到帧累计处理最多256MiB或250000包。单流偏移上限2MiB，最多128条流。超限停止捕获，结果标为无效。
+- 启动时读取实际SO_RCVBUF，再以Linux amd64的SO_RCVBUFFORCE=0x21仅给当前socket请求32MiB；要求读回至少64MiB（Linux返回值包含加倍的管理空间）。`capture.receive_buffer`记录请求、初始实际值和最终实际值。权限不足或实际值不足即停止并报告固定错误，不降级到小缓冲区，不修改host sysctl。扩容后仍必须检查丢包。
+- 最后停止本次所有程序与测试服务，再排空接收队列，读取 `PACKET_STATISTICS`。内核丢包、MSG_TRUNC、缺失或歧义SYN、序号缺口、重叠冲突、未观察到连接终止、未知IP分片处理需求，均不能得出有效完整记录证据。
+- 客户端FIN/RST或精确反向连接的服务端RST可提供终止证据；服务端FIN只证明服务端停止发送，单独出现时不能认定客户端已传完。反向ACK证明但未捕获的客户端字节仍记为尾部缺口；仅在确实观察到客户端FIN时扣除它占用的一个序号。未知或歧义反向tuple明确无效。
+- 不校验内核卸载前的IP/TCP校验和，不将卸载行为误报为损坏。无法按明确IP长度解析的包会使证据无效。
+- 只解析从流偏移0开始的连续前缀，按服务端既有Hello/ChangeCipherSpec/Finished/Application记录边界规则检查。不会拼过缺口，也不验HMAC、不解密或查看SNI。记录格式有效不代表认证、协议内容或应用数据正确。
+- 被动观察仍有调度和CPU开销；40次均未复现不能证明竞态不存在。Mihomo共享sendBuf源码只能提供排查方向，`causation`固定为`not_established`。
+
+`result.json` 增加每次profile、成功/EOF/超时等固定结果类别、payload长度、目标实际收到字节与关联流编号。每流仅输出合法记录的type/version/length、阶段和偏移，以及首错分类、序号缺口和捕获有效性；不输出地址、端口、SYN原值、未知头数值、密文、密码、SNI或载荷。没有pcap或原始流转储。既有私有配置和CA仍是测试进程所需输入，不能公开；程序日志会检查已知测试秘密及MU主机名。
+
+退出码0表示所请求次数的echo和可用记录边界检查均通过；1表示观察到echo/记录边界失败或夹具执行失败；2表示捕获证据无效（包括运行中触及捕获预算）。控制台只输出固定状态与诊断阶段。所有结果都是隔离loopback诊断，不是生产/校园网结论。
+
+`test_diagnose.py` 提供不启动程序或套接字的纯解析与mock回归源码，覆盖乱序/重叠/重复/序号环绕、缺口、重叠冲突、未知头脱敏、缺少结束、端口过滤、服务端RST无客户端FIN、服务端FIN不能单独结束、反向ACK缺口、FIN序号、缓冲区实际读回/权限拒绝，以及间隔有限范围、日志固定白名单、未知内容脱敏、窗口/间隔/跨行归属和失效窗口。开发机仅做AST解析；主任务可在授权环境执行：
+
+```sh
+python3 -m unittest discover -s deploy/nodes/rust-runtime-acceptance -p test_diagnose.py
+```
+
+协议布局与捕获语义依据：[Linux packet(7)](https://man7.org/linux/man-pages/man7/packet.7.html)、[Linux socket(7)](https://man7.org/linux/man-pages/man7/socket.7.html)、[RFC 791](https://www.rfc-editor.org/rfc/rfc791)、[RFC 9293](https://www.rfc-editor.org/rfc/rfc9293)。Python AF_PACKET与recvmsg接口已对照本地Python3.14文档；Linux常量和结构体已对照本地Go模块缓存的x/sys/unix源码。
+
+## 普通AES完整接收链功能对照
+
+这是独立测试功能，不是生产组件，也不是对密码算法的分析。新增对照只选择普通 `aes256` profile；另外三个profile明确 `not_selected`。它使用本次Fixture新生成的合成密码，在所请求的连接全部结束、所有程序停止、捕获统计确定零丢包后，才对内存中的同一条完整上行流进行离线检查。没有额外业务连接、业务重试、生产站点请求或协议放宽。
+
+授权Linux环境先构建新增Rust接收器，并执行解析/mock回归：
+
+```sh
+cargo build --release --target x86_64-unknown-linux-musl \
+  --manifest-path deploy/nodes/rust-runtime-acceptance/receiver/Cargo.toml --locked --offline
+python3 -m unittest discover -s deploy/nodes/rust-runtime-acceptance -p 'test_*.py'
+```
+
+对照依然必须在仅lo、无外部路由的隔离环境运行，接收器参数与参考路径必须成对提供：
+
+```sh
+python3 deploy/nodes/rust-runtime-acceptance/diagnose.py \
+  --binary /root/artifacts/jz-node --client /root/tools/mihomo \
+  --output /root/results/receive-compare-001 --attempt-interval-seconds 1.1 \
+  --receiver /root/artifacts/jz-runtime-receiver-fixture \
+  --reference-root /runtime-auth-reference-v1
+```
+
+针对普通AES收集100次即时发送样本，在同一命令追加 `--profile aes256 --attempts 100`。100次AES业务净载荷为18,841,600字节，抓包预算还要计入协议开销、lo重复帧及其他流量；保持匹配帧64MiB、全部接收256MiB/250000包、128流和单流2MiB硬上限，任何超限都判无效。离线最多400次worker调用仍使用原120秒总截止；超时如实失败，不自动缩减样本或重试。
+
+`/runtime-auth-reference-v1` 是主任务已核对的隔离参考目录；其他机器需提供自己的已验证目录，脚本不会下载源码。源码根目录下必须具有 [reference-manifest.json](reference-manifest.json) 列出的8份精确文件。所有文件逐一核对SHA256后才从已验证内存字节加载；遇到遗漏、链接到根目录外或哈希不符直接失败。固定镜像digest与已有auth/obfs参考一致。除了Python标准库，参考worker需要系统OpenSSL `libcrypto`；不需要生产Python依赖。
+
+两条接收链如下：
+
+- `receiver/` 直接调用现有公开 `ListenerSecurity` / `SessionCodec`，执行生产使用的obfs、cipher、auth、身份映射与输入结束检查。没有复制或修改生产解析器。
+- `reference_receive.py` 加载固定旧 `obfs_tls.py` / `auth.py` 及其依赖，禁用网络创建和配置访问；原认证与混淆校验保持不变。外层AES-CFB调用系统OpenSSL EVP；旧auth所需单块CBC调用同一既有库，并保留已有参考披露的兼容适配：原 `EVP_BytesToKey` 加零IV、单块与旧接口的末尾占位字节。没有将密钥放在OpenSSL命令参数中，没有调用其损坏的旧 `Encryptor` 实现，也没有自行实现密码原语。
+
+接收器输入仅通过stdin进入短命子进程。每流最多2MiB，stdin JSON最多5MiB，最多4096片，每片最多65536字节；内存保留总量仍受原捕获64MiB上限约束。该上限明确容纳188,416字节AES业务载荷及协议开销，不再使用原131,072字节认证驱动上限。接收器、参考worker均只输出安全元数据；不输出或保存明文、密文、口令、IV、SNI或pcap。对照不新增凭据文件；实际Mihomo与runtime启动所需的原有0700/0600私有配置仍按本夹具既有机制保存，不能公开。对照结束清空保留流；启用对照时关闭测试进程core dump。
+
+每条符合条件的AES流检查两种完全确定的输入分片，两个接收器收到同一组分片长度和同一字节流：`bounded` 每片65536字节；`fragmented` 首片4096字节，随后循环1/7/31/257/4096/8191字节。每种方式使用独立的新测试会话与自己的正常重放状态，不修改认证或重放判断。参考时钟取本次连接记录的Unix秒。旧参考对极短Hello/Finished及首认证帧分片存在已知限制，此处不宣称其支持任意握手碎片；参考拒绝或异常保持失败分类，不能据此认定Rust有错。
+
+结果增加 `receiver_sha256`、`reference_sources_verified`、顶层及每attempt的 `receive_comparison`：
+
+- 捕获有效、非空的普通AES流均作同字节对照，包括已有外层记录错误的流；每次对照保留 `outer_record_status` / `outer_record_first_error`，离线通过也不覆盖原错误。`control_eligible` 仅限在线echo成功且外层记录边界有效的样本；只有这些样本的双通过结果计入控制。双方拒绝仍须分别查看具体分类，不能据 `both_reject` 推断同一原因。捕获无效时标 `not_run_capture_invalid`，保留原无效证据退出码2。
+- 每种分片分别输出Rust/参考的固定原因、已提交输入字节、成功调用实际返回的明文字节、连续匹配字节及验证过的业务字节。只有完整188,423字节（7字节目标头+188,416字节载荷）匹配且输入结束检查通过，才能标 `accepted`。
+- `first_difference` 是已返回明文中首个与已知期望不相同的位置；`first_missing` 是未返回的期望后缀起点。两者包含7字节目标头，均不输出该处字节值。解码调用失败可能丢弃本次调用内此前已处理的内容，因此这些计数不是内部已验证帧总数，也不是认证失败帧的位置；不同分片的计数可不同。
+- 每个接收器的 `failure_kind` 明确区分 `protocol_rejected`（接收器报告拒绝）、`content_mismatch`（已返回内容不符）、`input_incomplete`（协议输入未完整结束）、`content_incomplete`（协议结束但业务内容不足）和 `fixture_failed`（工具异常）。参考只有明确拒绝标志或源码中已核对的接收异常才记协议拒绝；控制回包异常、未知异常和适配失败均记工具失败，不把它们伪装成旧协议拒绝。
+- `both_accept` / `both_reject` / `rust_reject_reference_accept` / `rust_accept_reference_reject` 必须结合双方 `failure_kind` 阅读；工具异常标为 `comparison_unavailable`。这些仅报告功能对照结果，`causation`仍为`not_established`。每种分片至少要有一个双通过控制，否则整个对照标为失败；不会用一个失败参考替Rust定责。
+- `online_tcp_summary` 单独统计在线echo成功/失败；对照汇总 `rejected_runs`、`fixture_failed_runs` 和 `online_success_offline_rejections`。任意工具异常或未完成对照都不能得到总 `passed`。在线echo全部成功但离线接收器存在拒绝时，至少记为 `observed_failure`；缺少对应风格的双通过控制则为夹具失败。
+
+单worker最多10秒，全部离线对照最多120秒；所有子进程由创建它们的调用负责退出/超时kill并wait。既有抓包有效性、日志脱敏与程序清理判据继续生效。源码中的解析/mock回归不是实际功能互操作已通过的证据；开发机只执行AST、fmt/check，实际结果由主任务在隔离Linux取得。
