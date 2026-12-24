@@ -34,6 +34,11 @@ struct Peer {
 // transport return path separate and never merge equal claims from two proxies.
 type PeerKey = (SocketAddr, SocketAddr);
 
+struct ReturnPath {
+    socket: Arc<UdpSocket>,
+    transport_peer: SocketAddr,
+}
+
 struct FinishedPeer {
     peer: PeerKey,
     generation: u64,
@@ -127,8 +132,9 @@ pub async fn run_listener(
                 let (sender, receiver) = mpsc::channel(DATAGRAM_QUEUE);
                 let task_cancel = children.child_token();
                 let worker = peer_worker(
-                    socket.clone(), factory.clone(), packet.session.clone(), channel,
-                    receiver, task_cancel.clone(), transport_peer,
+                    ReturnPath { socket: socket.clone(), transport_peer },
+                    factory.clone(), packet.session.clone(), channel,
+                    receiver, task_cancel.clone(),
                 );
                 let finished = FinishedPeer {
                     peer,
@@ -197,13 +203,12 @@ fn same_account(left: &SessionContext, right: &SessionContext) -> bool {
 }
 
 async fn peer_worker(
-    socket: Arc<UdpSocket>,
+    return_path: ReturnPath,
     factory: Arc<UdpFactory>,
     mut session: SessionContext,
     mut channel: DatagramChannel,
     mut packets: mpsc::Receiver<Packet>,
     cancel: CancellationToken,
-    transport_peer: SocketAddr,
 ) {
     loop {
         tokio::select! {
@@ -260,7 +265,7 @@ async fn peer_worker(
                 // UDP: exactly one full encoded response, even if send fails.
                 let sent = guarded(&session, &cancel, async {
                     tokio::time::timeout(UDP_IDLE_TIMEOUT,
-                        session.account.send_encoded_datagram(&socket, &wire, transport_peer))
+                        session.account.send_encoded_datagram(&return_path.socket, &wire, return_path.transport_peer))
                         .await.map_err(|_| TransportError::Timeout)?
                         .map_err(TransportError::from)
                 }).await;
