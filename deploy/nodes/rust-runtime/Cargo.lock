@@ -1036,6 +1036,7 @@ version = "0.1.0"
 dependencies = [
  "jz-node-config",
  "jz-node-relay",
+ "jz-runtime-net",
  "jz-runtime-session",
  "jz-runtime-transport",
  "socket2",
@@ -1062,6 +1063,7 @@ version = "0.1.0"
 dependencies = [
  "jz-node-config",
  "jz-node-relay",
+ "jz-runtime-net",
  "jz-runtime-transport",
  "tokio",
  "tokio-util",

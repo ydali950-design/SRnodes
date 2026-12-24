@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+jz-runtime-net = { path = "../rust-runtime-net" }
 jz-node-config = { path = "../rust-node-config" }
 jz-node-relay = { path = "../rust-relay" }
 jz-runtime-transport = { path = "../rust-runtime-transport" }
@@ -13,7 +14,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
 jz-runtime-core = { path = "../rust-runtime-core" }
-jz-runtime-net = { path = "../rust-runtime-net" }
 jz-runtime-session = { path = "../rust-runtime-session" }
 jz-ssr-cipher = { path = "../rust-ssr-cipher" }
 hmac = "0.12"
