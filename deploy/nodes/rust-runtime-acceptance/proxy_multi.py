@@ -275,7 +275,7 @@ class Forwarder:
 
 class Harness:
     def __init__(self, binary, client, output):
-        self.binary, self.client, self.output = binary, client, output
+        self.binary, self.client_binary, self.output = binary, client, output
         self.fixtures, self.forwarders = [], []
         self.shared_runtime = None
         self.shared_identity = None
@@ -297,7 +297,7 @@ class Harness:
         folder = self.output / ("node-" + str(node_id))
         folder.mkdir(mode=0o700)
         module = load_fixture(node_id)
-        fixture = module.Fixture(self.binary, self.client, folder)
+        fixture = module.Fixture(self.binary, self.client_binary, folder)
         fixture.expected_source = source
         fixture.proxy_node_id, fixture.proxy_bind, fixture.proxy_module = node_id, bind, module
         self.fixtures.append(fixture)
