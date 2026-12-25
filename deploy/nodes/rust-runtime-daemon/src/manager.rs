@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jz_node_config::{ListenerConfig, MultiUserMode, NodeSnapshot};
 use jz_node_control::TrafficRequest;
@@ -404,8 +404,13 @@ async fn accept(
                 continue;
             }
         };
+        let setup_started = Instant::now();
         let view = views.borrow().clone();
         if view.cancel.is_cancelled() {
+            diagnostics.record(
+                ConnectionStage::TcpSetup,
+                &TransportError::Cancelled.at(ConnectionStage::TcpSetup, setup_started.elapsed()),
+            );
             continue;
         }
         let Ok(permit) = services.tcp_slots.clone().try_acquire_owned() else {
@@ -413,16 +418,20 @@ async fn accept(
             continue;
         };
         let operation = driver.tcp(stream, peer, view.clone(), services.clone());
-        let diagnostics = diagnostics.clone();
+        let connection_diagnostics = diagnostics.clone();
         let task = view.tasks.track_future(async move {
             let _permit = permit;
             if let Err(error) = operation.await {
-                diagnostics.record(ConnectionStage::TcpSession, &error);
+                connection_diagnostics.record(ConnectionStage::TcpSession, &error);
             }
         });
         // Registration precedes the final check, so cancel+wait cannot miss a
         // session accepted concurrently from an old immutable view.
         if view.cancel.is_cancelled() || cancel.is_cancelled() {
+            diagnostics.record(
+                ConnectionStage::TcpSetup,
+                &TransportError::Cancelled.at(ConnectionStage::TcpSetup, setup_started.elapsed()),
+            );
             drop(task);
             continue;
         }

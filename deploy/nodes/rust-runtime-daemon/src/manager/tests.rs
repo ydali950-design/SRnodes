@@ -563,6 +563,77 @@ async fn shutdown_tracks_accepted_connection_until_cancellation_and_returns_perm
 }
 
 #[tokio::test]
+async fn cancellation_after_registration_is_counted_without_polling_the_connection() {
+    struct CancelBeforePoll;
+    impl TransportDriver for CancelBeforePoll {
+        fn tcp(
+            &self,
+            stream: TcpStream,
+            _peer: SocketAddr,
+            view: Arc<ListenerView>,
+            _services: Arc<Services>,
+        ) -> DriverFuture {
+            // Deterministically reach the final registration/cancellation check.
+            view.cancel.cancel();
+            Box::pin(async move {
+                let _stream = stream;
+                panic!("cancelled connection must not be polled");
+            })
+        }
+
+        fn udp(
+            &self,
+            socket: Arc<UdpSocket>,
+            views: watch::Receiver<Arc<ListenerView>>,
+            services: Arc<Services>,
+            cancel: CancellationToken,
+        ) -> DriverFuture {
+            Driver.udp(socket, views, services, cancel)
+        }
+    }
+
+    let services = services();
+    let mut registry = AccountRegistry::new().unwrap();
+    let mut manager = ListenerManager::new(Arc::new(CancelBeforePoll));
+    let port = free_port().await;
+    let plan = manager
+        .prepare(
+            snapshot(json!([user(7, port, 0)]), -1),
+            audit(),
+            &config(),
+            &services,
+        )
+        .unwrap();
+    manager
+        .publish(plan, &mut registry, &services)
+        .await
+        .unwrap();
+    let mut client = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), client.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    manager.stop_all().await.unwrap();
+    services.tasks.close();
+    services.tasks.wait().await;
+    assert_eq!(services.tcp_slots.available_permits(), 4);
+    let summaries = manager.diagnostics.take();
+    assert_eq!(summaries.len(), 1);
+    let line = summaries[0].to_string();
+    assert!(line.starts_with(
+        "event=connection_summary stage=tcp_setup outcome=cancelled count=1 timed_count=1 "
+    ));
+    assert!(line.ends_with(" reason=transport_cancelled"));
+    assert!(manager.diagnostics.take().is_empty());
+    assert!(registry.capture().unwrap().data.is_empty());
+}
+
+#[tokio::test]
 async fn stopped_connections_from_all_listeners_remain_in_the_final_summary() {
     struct CancelledDriver;
     impl TransportDriver for CancelledDriver {
