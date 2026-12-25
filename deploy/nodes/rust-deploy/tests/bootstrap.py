@@ -188,8 +188,16 @@ def terminal_state(fd):
     return attributes
 
 
+def save_redacted_transcript(folder, transcript, secret_values):
+    redacted = transcript
+    for value in sorted(set(secret_values), key=len, reverse=True):
+        if value:
+            redacted = redacted.replace(value, b"[REDACTED_SECRET]")
+    (folder / "transcript.redacted.txt").write_bytes(redacted)
+
+
 def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_input=False,
-                    check_terminal=False):
+                    check_terminal=False, evidence=None):
     """Use a real controlling TTY; secrets are supplied only after the hidden prompt."""
     state_reader, state_writer = os.pipe()
     pid, terminal = pty.fork()
@@ -240,6 +248,8 @@ def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_inpu
                     if interrupt and not interrupted and interrupt[0].encode() in transcript:
                         if interrupt[1] == "ctrl_c":
                             os.write(terminal, b"\x03")
+                        elif interrupt[1] == "eof":
+                            os.write(terminal, b"\x04")
                         elif interrupt[1] == "parent_term":
                             os.kill(pid, signal.SIGTERM)
                         else:
@@ -276,6 +286,8 @@ def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_inpu
             _, status = os.waitpid(pid, 0)
         raise
     finally:
+        if evidence is not None:
+            save_redacted_transcript(evidence[0], bytes(transcript), evidence[1])
         os.close(terminal)
 
 
@@ -385,22 +397,20 @@ def batch_cases(output, command_prefix, base_env, key, result):
                    SRNODES_TEST_REGISTER_WAIT="1" if case.get("register_wait") else "0")
         mode = case.get("mode", "program")
         command = [*command_prefix, mode, "--batch-add", *case.get("extra", [])]
+        entered_secret = case.get("secret", secret)
+        transcript_secrets = [entered_secret, entered_secret.strip(), key.encode()]
         if case.get("tty", True):
             inputs = [case.get("site", site), case.get("secret", secret),
                       case.get("ids", "17").encode(), case.get("confirm", "确认").encode()]
             steps = case.get("steps", 4)
             completed = interactive_run(command, env, inputs[:steps], prompts[:steps], case.get("interrupt"),
-                                        case.get("raw_input", False), check_terminal=True)
+                                        case.get("raw_input", False), check_terminal=True,
+                                        evidence=(folder, transcript_secrets))
         else:
             completed = subprocess.run(command, input=b"", env=env, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, timeout=45, check=False)
         transcript = completed.stdout + completed.stderr
-        redacted = transcript
-        entered_secret = case.get("secret", secret)
-        for value in sorted({entered_secret, entered_secret.strip(), key.encode()}, key=len, reverse=True):
-            if value:
-                redacted = redacted.replace(value, b"[REDACTED_SECRET]")
-        (folder / "transcript.redacted.txt").write_bytes(redacted)
+        save_redacted_transcript(folder, transcript, transcript_secrets)
         require(completed.returncode == case.get("code", 0), name + "_exit_status")
         require(key.encode() not in transcript, name + "_credential_hidden")
         records = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
@@ -490,6 +500,17 @@ def main():
         cases += [(kind, kind, ["program"], data, False)
                   for kind in ("download", "checksum_download", "checksum", "extra", "traversal",
                                "duplicate", "symlink", "hardlink")]
+        single_tty_cases = {
+            "tty_chinese_initial": None,
+            "tty_chinese_site_ctrl_c": (0, "ctrl_c"),
+            "tty_chinese_key_ctrl_c": (1, "ctrl_c"),
+            "tty_chinese_node_ctrl_c": (2, "ctrl_c"),
+            "tty_chinese_key_term": (1, "term"),
+            "tty_chinese_key_parent_term": (1, "parent_term"),
+            "tty_chinese_key_eof": (1, "eof"),
+        }
+        cases += [(name, "valid", [], data, False) for name, interrupt in single_tty_cases.items()
+                  if interrupt is not None]
         source_digest = hashlib.sha256(args.script.read_bytes()).hexdigest()
         for name, variant, arguments, stdin, success in cases:
             folder = output / name
@@ -513,8 +534,14 @@ def main():
                 env.update(GH_TOKEN="synthetic-unused-gh-token", GITHUB_TOKEN="synthetic-unused-github-token")
             command = ["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
                        "bootstrap-fixture", str(args.script), *arguments]
-            if name == "tty_chinese_initial":
-                completed = interactive_run(command, env, stdin.splitlines())
+            if name in single_tty_cases:
+                interruption = single_tty_cases[name]
+                single_prompts = ("请输入站点 HTTPS 地址：", "请输入 API 密钥（输入不显示）：", "请输入节点 ID：")
+                steps = interruption[0] if interruption else 3
+                interrupt = (single_prompts[steps], interruption[1]) if interruption else None
+                completed = interactive_run(command, env, stdin.splitlines()[:steps],
+                                            single_prompts[:steps], interrupt, check_terminal=True,
+                                            evidence=(folder, [key.encode()]))
                 result["tty_tested"] = True
             else:
                 completed = subprocess.run(command, input=stdin, env=env, stdout=subprocess.PIPE,
