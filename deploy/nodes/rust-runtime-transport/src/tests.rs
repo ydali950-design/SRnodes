@@ -61,11 +61,45 @@ async fn account_revocation_cancels_pending_work_without_listener_replacement() 
             .await
     });
     registry.retire_all().unwrap();
-    assert!(tokio::time::timeout(Duration::from_secs(1), task)
+    let error = tokio::time::timeout(Duration::from_secs(1), task)
         .await
         .unwrap()
         .unwrap()
-        .is_err());
+        .unwrap_err();
+    assert!(matches!(error, TransportError::Cancelled));
+    assert_eq!(error.outcome(), ConnectionOutcome::Cancelled);
+    assert!(!session.view.cancel.is_cancelled());
+}
+
+#[tokio::test]
+async fn already_revoked_account_cancels_before_polling_operation() {
+    let (mut registry, _, session) = setup();
+    registry.retire_all().unwrap();
+    let error = session
+        .guard(async {
+            panic!("revoked operation must not be polled");
+            #[allow(unreachable_code)]
+            Ok::<(), TransportError>(())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TransportError::Cancelled));
+    assert_eq!(error.outcome(), ConnectionOutcome::Cancelled);
+    assert!(!session.view.cancel.is_cancelled());
+}
+
+#[tokio::test]
+async fn account_retired_during_operation_is_cancelled_before_returning_result() {
+    let (mut registry, _, session) = setup();
+    let error = session
+        .guard(async {
+            registry.retire_all().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TransportError::Cancelled));
+    assert_eq!(error.outcome(), ConnectionOutcome::Cancelled);
     assert!(!session.view.cancel.is_cancelled());
 }
 

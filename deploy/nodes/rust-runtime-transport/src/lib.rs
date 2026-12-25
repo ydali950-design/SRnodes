@@ -255,7 +255,15 @@ impl SessionContext {
         if self.view.cancel.is_cancelled() {
             return Err(TransportError::Cancelled);
         }
-        self.account.ensure_active()?;
+        // This method's PermissionDenied comes only from account retirement;
+        // do not apply the mapping to general socket or policy I/O errors.
+        self.account.ensure_active().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                TransportError::Cancelled
+            } else {
+                TransportError::from(error)
+            }
+        })?;
         Ok(())
     }
     pub async fn guard<T>(

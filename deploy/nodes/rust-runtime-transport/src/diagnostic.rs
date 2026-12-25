@@ -135,6 +135,10 @@ mod tests {
             );
         }
         assert_eq!(TransportError::Header.outcome(), ConnectionOutcome::Failure);
+        assert_eq!(
+            TransportError::Io(std::io::ErrorKind::PermissionDenied).outcome(),
+            ConnectionOutcome::Failure
+        );
         assert_eq!(TransportError::Header.location(), None);
     }
 }
