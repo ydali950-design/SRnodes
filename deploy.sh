@@ -20,7 +20,7 @@ usage() {
         '       bash deploy.sh program|docker --batch-add（交互批量添加，最多100个节点）' \
         '       [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off]' \
         '       [--proxy-protocol off|required]' \
-        '首次安装会依次询问站点地址、API 密钥和节点 ID，也支持三行私有标准输入。' \
+        '首次安装会依次询问站点地址、API 密钥（输入可见）和节点 ID，也支持三行私有标准输入。' \
         '需要 root、Linux amd64 和 curl 7.61+，无需登录 GitHub。'
 }
 safe_directory() {
@@ -127,10 +127,8 @@ deployment_finish() {
 }
 trap deployment_finish EXIT
 batch_read() {
-    local name=$1 hidden=$2
-    local -a options=(-r -n 4097)
-    [[ $hidden == 0 ]] || options+=(-s)
-    IFS= read "${options[@]}" "$name" <&"$tty_fd" || fail '输入已取消，未执行安装。'
+    local name=$1
+    IFS= read -r -n 4097 "$name" <&"$tty_fd" || fail '输入已取消，未执行安装。'
     [[ ${#input_site} -le 4096 && ${#input_key} -le 4096 && ${#input_nodes} -le 4096 ]] || fail '单项输入不得超过4096字节，未执行安装。'
 }
 if [[ $batch_add == 1 ]]; then
@@ -140,16 +138,15 @@ if [[ $batch_add == 1 ]]; then
     input_tty_state=$(stty -g <&"$tty_fd") || fail '无法读取终端设置，未执行安装。'
     [[ -n $input_tty_state ]] || fail '终端设置为空，未执行安装。'
     builtin printf '%s' '请输入站点 HTTPS 地址：' >&"$tty_fd"
-    batch_read input_site 0
+    batch_read input_site
     [[ -n $input_site ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
-    stty -echo <&"$tty_fd" || fail '无法关闭终端回显，未执行安装。'
-    builtin printf '%s' '请输入 API 密钥（输入不显示）：' >&"$tty_fd"
-    batch_read input_key 1
+    stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
+    builtin printf '%s' '请输入 API 密钥（输入可见）：' >&"$tty_fd"
+    batch_read input_key
     restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
-    builtin printf '\n' >&"$tty_fd"
     [[ -n $input_key ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
     builtin printf '%s' '请输入节点 ID 列表（空格或英文逗号分隔，最多100个）：' >&"$tty_fd"
-    batch_read input_nodes 0
+    batch_read input_nodes
     [[ -n $input_nodes ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
     declare -A batch_seen=()
     IFS=' ' read -r -a batch_parts <<< "${input_nodes//,/ }"
@@ -209,6 +206,7 @@ if [[ $manager_only == 1 ]]; then
     exit 0
 fi
 
+builtin printf '安装包版本：%s\n' "$version" >&3
 archive=jz-node-linux-amd64.tar.gz
 release_url=https://github.com/ydali950-design/SRnodes/releases/download/$version
 # Disable curlrc before all other options. No netrc, authentication option or
@@ -309,11 +307,11 @@ if [[ -z $requested_id && -t 0 ]]; then
     export -n input_site input_key input_node
     builtin printf '%s' '请输入站点 HTTPS 地址：' >&"$tty_fd"
     IFS= read -r input_site <&"$tty_fd" || fail '输入已取消。'
-    stty -echo <&"$tty_fd" || fail '无法关闭终端回显，未执行安装。'
-    builtin printf '%s' '请输入 API 密钥（输入不显示）：' >&"$tty_fd"
-    IFS= read -r -s input_key <&"$tty_fd" || fail '输入已取消。'
+    stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
+    builtin printf '%s' '请输入 API 密钥（输入可见）：' >&"$tty_fd"
+    IFS= read -r input_key <&"$tty_fd" || fail '输入已取消。'
     restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
-    builtin printf '\n%s' '请输入节点 ID：' >&"$tty_fd"
+    builtin printf '%s' '请输入节点 ID：' >&"$tty_fd"
     IFS= read -r input_node <&"$tty_fd" || fail '输入已取消。'
     restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
     input_tty_state=
