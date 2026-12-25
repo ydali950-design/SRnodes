@@ -80,12 +80,14 @@ done
 for utility in curl stat mktemp mkdir chmod sha256sum tar awk; do
     command -v "$utility" >/dev/null || fail "缺少部署依赖：$utility。"
 done
+if [[ $batch_add == 1 ]]; then command -v stty >/dev/null || fail '缺少部署依赖：stty。'; fi
 safe_directory /root || fail 'root 私有目录权限不安全。'
 
 # Batch state contains only node IDs and status. Credentials remain unexported
 # shell variables and are sent to the existing installer exclusively on stdin.
 batch_ids=() batch_success=() batch_failed=() batch_skipped=()
 batch_next=0 batch_cancelled=0 batch_summary_enabled=0
+batch_tty_state=
 input_site= input_key= input_node= input_nodes=
 export -n input_site input_key input_node input_nodes
 batch_summary() {
@@ -106,10 +108,18 @@ batch_summary() {
         else builtin printf '%s\n' '无' >&3; fi
     done
 }
+batch_restore_terminal() {
+    [[ -n $batch_tty_state ]] || return 0
+    stty "$batch_tty_state" <&"$tty_fd" || return 1
+}
 batch_finish() {
     local code=$?
     trap - EXIT
     unset input_site input_key input_node input_nodes
+    if ! batch_restore_terminal; then
+        builtin printf '%s\n' '终端设置恢复失败，请重新打开终端。' >&3
+        [[ $code != 0 ]] || code=1
+    fi
     if [[ $batch_summary_enabled == 1 ]]; then batch_summary; fi
     exit "$code"
 }
@@ -125,11 +135,15 @@ if [[ $batch_add == 1 ]]; then
     trap 'exit 130' INT
     trap 'exit 143' TERM
     exec {tty_fd}<> /dev/tty || fail '无法打开交互终端。'
+    batch_tty_state=$(stty -g <&"$tty_fd") || fail '无法读取终端设置，未执行安装。'
+    [[ -n $batch_tty_state ]] || fail '终端设置为空，未执行安装。'
     builtin printf '%s' '请输入站点 HTTPS 地址：' >&"$tty_fd"
     batch_read input_site 0
     [[ -n $input_site ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
+    stty -echo <&"$tty_fd" || fail '无法关闭终端回显，未执行安装。'
     builtin printf '%s' '请输入 API 密钥（输入不显示）：' >&"$tty_fd"
     batch_read input_key 1
+    batch_restore_terminal || fail '无法恢复终端设置，未执行安装。'
     builtin printf '\n' >&"$tty_fd"
     [[ -n $input_key ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
     builtin printf '%s' '请输入节点 ID 列表（空格或英文逗号分隔，最多100个）：' >&"$tty_fd"
@@ -151,6 +165,8 @@ if [[ $batch_add == 1 ]]; then
     builtin printf ' %s' "${batch_ids[@]}" >&"$tty_fd"
     builtin printf '\n%s' '输入“确认”开始，其余输入取消：' >&"$tty_fd"
     IFS= read -r -n 64 confirmation <&"$tty_fd" || fail '输入已取消，未执行安装。'
+    batch_restore_terminal || fail '无法恢复终端设置，未执行安装。'
+    batch_tty_state=
     exec {tty_fd}>&-
     [[ $confirmation == 确认 ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
 fi

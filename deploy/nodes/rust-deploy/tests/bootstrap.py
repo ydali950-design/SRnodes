@@ -182,25 +182,40 @@ sys.exit(code)
 '''
 
 
-def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_input=False):
+def terminal_state(fd):
+    attributes = termios.tcgetattr(fd)
+    attributes[6] = [value[0] if isinstance(value, bytes) else value for value in attributes[6]]
+    return attributes
+
+
+def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_input=False,
+                    check_terminal=False):
     """Use a real controlling TTY; secrets are supplied only after the hidden prompt."""
+    state_reader, state_writer = os.pipe()
     pid, terminal = pty.fork()
     if pid == 0:
         try:
+            os.close(state_reader)
             if raw_input:
                 attributes = termios.tcgetattr(0)
                 attributes[3] &= ~termios.ICANON
                 termios.tcsetattr(0, termios.TCSANOW, attributes)
+            os.write(state_writer, json.dumps(terminal_state(0)).encode())
+            os.close(state_writer)
             os.execvpe(command[0], command, env)
         except BaseException:
             os._exit(127)
     transcript = bytearray()
+    os.close(state_writer)
     if prompts is None:
         prompts = ("请输入站点 HTTPS 地址：", "请输入 API 密钥（输入不显示）：", "请输入节点 ID：")
     interrupted = False
+    echo_checked = False
     sent, status, eof = 0, None, False
     deadline = time.monotonic() + 45
     try:
+        with os.fdopen(state_reader, "r") as state_stream:
+            original_terminal = json.load(state_stream)
         while not (eof and status is not None):
             require(time.monotonic() < deadline, "chinese_tty_timeout")
             if not eof and select.select([terminal], [], [], 0.1)[0]:
@@ -215,6 +230,10 @@ def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_inpu
                 else:
                     transcript.extend(chunk)
                     require(len(transcript) <= 1024 * 1024, "chinese_tty_output_limit")
+                    if check_terminal and not echo_checked and "请输入 API 密钥（输入不显示）：".encode() in transcript:
+                        require(not terminal_state(terminal)[3] & termios.ECHO,
+                                "credential_prompt_requires_echo_disabled")
+                        echo_checked = True
                     while sent < len(prompts) and prompts[sent].encode() in transcript:
                         os.write(terminal, inputs[sent] + b"\n")
                         sent += 1
@@ -234,6 +253,8 @@ def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_inpu
                 time.sleep(0.02)
         require(sent == len(prompts), "chinese_tty_prompts")
         require(not interrupt or interrupted, "tty_interrupt_reached")
+        if check_terminal:
+            require(terminal_state(terminal) == original_terminal, "terminal_settings_restored")
         return subprocess.CompletedProcess(command, os.waitstatus_to_exitcode(status), b"", bytes(transcript))
     except BaseException:
         try:
@@ -341,6 +362,9 @@ def batch_cases(output, command_prefix, base_env, key, result):
         cases.append({"name": "batch_input_ctrl_c_" + str(step), "ids": "17 18", "nodes": [],
                       "steps": step, "interrupt": (prompts[step], "ctrl_c"), "code": 130,
                       "downloads": [], **({"pending": ["17", "18"]} if step == 3 else {})})
+    for kind in ("term", "parent_term"):
+        cases.append({"name": "batch_key_input_" + kind, "nodes": [], "steps": 1,
+                      "interrupt": (prompts[1], kind), "code": 143, "downloads": []})
     for kind in ("ctrl_c", "term", "parent_term"):
         cases.append({"name": "batch_register_" + kind, "ids": "17", "nodes": ["17"],
                       "register_wait": True, "interrupt": ("synthetic_registration_waiting", kind),
@@ -366,7 +390,7 @@ def batch_cases(output, command_prefix, base_env, key, result):
                       case.get("ids", "17").encode(), case.get("confirm", "确认").encode()]
             steps = case.get("steps", 4)
             completed = interactive_run(command, env, inputs[:steps], prompts[:steps], case.get("interrupt"),
-                                        case.get("raw_input", False))
+                                        case.get("raw_input", False), check_terminal=True)
         else:
             completed = subprocess.run(command, input=b"", env=env, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, timeout=45, check=False)
