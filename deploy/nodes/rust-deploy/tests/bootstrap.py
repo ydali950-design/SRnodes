@@ -230,7 +230,7 @@ def rendered_readline_lines(value):
             cursor = max(0, cursor - 1)
         else:
             require(byte != 27, "credential_render_unsupported_escape")
-            require(byte >= 32 and byte != 127, "credential_render_unsupported_control")
+            require(32 <= byte <= 126, "credential_render_unsupported_byte")
             if cursor >= len(line):
                 line.extend(b" " * (cursor - len(line) + 1))
             line[cursor] = byte
