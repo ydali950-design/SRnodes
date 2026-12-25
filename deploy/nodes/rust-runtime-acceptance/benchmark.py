@@ -36,7 +36,7 @@ def exchange(fixture, name, payload):
     return (time.perf_counter() - started) * 1000
 
 
-def transfer(fixture, name, size=4 * 1024 * 1024):
+def transfer(fixture, name, size=4 * 1024 * 1024, half_close_after_send=False):
     info = fixture.client_info[name]
     marker = fixture.mark()
     stream, _ = socks_open(info["port"], 1, fixture.targets[info["uid"]]["tcp"])
@@ -52,7 +52,8 @@ def transfer(fixture, name, size=4 * 1024 * 1024):
         def send():
             try:
                 stream.sendall(payload)
-                stream.shutdown(socket.SHUT_WR)
+                if half_close_after_send:
+                    stream.shutdown(socket.SHUT_WR)
             except Exception as error:
                 errors.append(type(error).__name__)
 
@@ -88,7 +89,7 @@ def attempt(operation):
         return {"status": "failed", "error_type": type(error).__name__}
 
 
-def round_run(binary, client, output):
+def round_run(binary, client, output, half_close_after_send=False):
     output.mkdir(mode=0o700)
     fixture = Fixture(binary, client, output)
     metrics = {}
@@ -132,7 +133,9 @@ def round_run(binary, client, output):
                 "concurrent_connections": 16,
                 "concurrent_elapsed_seconds": time.perf_counter() - started,
                 "concurrent_results": concurrent,
-                "sustained_transfer": attempt(lambda: transfer(fixture, name)),
+                "sustained_transfer": attempt(lambda: transfer(
+                    fixture, name, half_close_after_send=half_close_after_send)),
+                "half_close_after_send": half_close_after_send,
                 "udp_echo": attempt(lambda: fixture.udp(name, b"udp-regression")),
             }
         fixture.check("health_after_load", bool(fixture.ready()))
@@ -194,6 +197,7 @@ def main():
     parser.add_argument("--updated", type=Path, required=True)
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--half-close-after-send", action="store_true")
     args = parser.parse_args()
     paths = {name: getattr(args, name).resolve(strict=True)
              for name in ("baseline", "updated", "client")}
@@ -211,10 +215,12 @@ def main():
     args.output.mkdir(mode=0o700)
     rounds = []
     for index, label in enumerate(("baseline", "updated", "updated", "baseline")):
-        result = round_run(paths[label], paths["client"], args.output / f"{index}-{label}")
+        result = round_run(paths[label], paths["client"], args.output / f"{index}-{label}",
+                           half_close_after_send=args.half_close_after_send)
         rounds.append({"label": label, "result": result})
         private_write(args.output / f"round-{index}.json", json.dumps(rounds[-1], indent=2))
     summary = {"scope": "isolated_loopback_actual_mihomo_ABBA",
+               "half_close_after_send": args.half_close_after_send,
                "limitations": ["includes_client_and_echo_fixture_overhead",
                                "not_internet_bandwidth", "not_maximum_runtime_throughput"],
                "rounds": rounds}
