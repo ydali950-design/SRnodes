@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the real download script with a local gh fixture, on isolated Linux only."""
+"""Exercise the real download script with a local curl fixture, on isolated Linux only."""
 import argparse
 import hashlib
 import importlib.util
@@ -57,19 +57,47 @@ class Probe:
         require(condition, name)
 
 
-GH_FIXTURE = r'''
+CURL_FIXTURE = r'''
 gh() {
-    [[ ${GH_HOST-} == github.com ]] || return 81
-    if [[ $# == 4 && $1 == auth && $2 == status && $3 == --hostname && $4 == github.com ]]; then return 0; fi
-    [[ ${SRNODES_TEST_FAILURE-} != download ]] || return 82
-    [[ $# == 11 && $1 == release && $2 == download && $3 == v0.1.1 &&
-       $4 == --repo && $5 == ydali950-design/SRnodes &&
-       $6 == --pattern && $7 == jz-node-linux-amd64.tar.gz &&
-       $8 == --pattern && $9 == jz-node-linux-amd64.tar.gz.sha256 && ${10} == --dir ]] || return 83
-    cp -- "$SRNODES_TEST_ARCHIVE" "${11}/jz-node-linux-amd64.tar.gz" || return
-    cp -- "$SRNODES_TEST_ARCHIVE.sha256" "${11}/jz-node-linux-amd64.tar.gz.sha256"
+    builtin printf '%s\n' gh_called > "$SRNODES_TEST_GH_CALL"
+    return 89
 }
-export -f gh
+curl() {
+    local argument limit destination url file
+    local -a expected=(--disable --fail --silent --show-error --location
+        --proto '=https' --proto-redir '=https' --disallow-username-in-url
+        --max-redirs 5 --connect-timeout 15 --max-time 180 --max-filesize)
+    for argument in "${expected[@]}"; do
+        [[ $# -gt 0 && $1 == "$argument" ]] || return 81
+        shift
+    done
+    [[ $# == 5 && $2 == --output && $4 == --url ]] || return 82
+    limit=$1
+    destination=$3
+    url=$5
+    case $url in
+        "https://github.com/ydali950-design/SRnodes/releases/download/$SRNODES_TEST_VERSION/jz-node-linux-amd64.tar.gz")
+            file=jz-node-linux-amd64.tar.gz ;;
+        "https://github.com/ydali950-design/SRnodes/releases/download/$SRNODES_TEST_VERSION/jz-node-linux-amd64.tar.gz.sha256")
+            file=jz-node-linux-amd64.tar.gz.sha256 ;;
+        *) return 83 ;;
+    esac
+    if [[ $file == *.sha256 ]]; then
+        [[ $limit == 256 ]] || return 87
+    else
+        [[ $limit == 134217728 ]] || return 87
+    fi
+    [[ $destination == "/root/srnodes-releases/release-$SRNODES_TEST_VERSION."*"/$file" ]] || return 84
+    builtin printf '%s\n' "$file" >> "$SRNODES_TEST_DOWNLOADS"
+    [[ ${SRNODES_TEST_FAILURE-} != download ]] || return 85
+    if [[ ${SRNODES_TEST_FAILURE-} == checksum_download && $file == *.sha256 ]]; then return 86; fi
+    if [[ $file == *.sha256 ]]; then
+        cp -- "$SRNODES_TEST_ARCHIVE.sha256" "$destination"
+    else
+        cp -- "$SRNODES_TEST_ARCHIVE" "$destination"
+    fi
+}
+export -f curl gh
 exec /bin/bash "$@"
 '''
 
@@ -123,7 +151,7 @@ def main():
     output = None
     cache_identity = None
     result = {"status": "failed", "checks": [], "mock_download": True,
-              "real_github_authentication_tested": False, "tty_tested": False}
+              "real_github_download_tested": False, "tty_tested": False}
     try:
         parser = Parser(allow_abbrev=False, add_help=False)
         for name in ("script", "fixture", "output"):
@@ -152,13 +180,17 @@ def main():
             ("initial_options", "valid", ["program", "--bind-ipv4", "127.0.0.2",
                 "--bind-ipv6", "off", "--proxy-protocol", "required"], data, True),
             ("upgrade_without_credentials", "valid", ["docker", "--node-id", "17"], b"", True),
+            ("explicit_release_version", "valid", ["program", "--version", "v0.1.0"], data, True),
+            ("inherited_github_tokens", "valid", ["program"], data, True),
             ("node_id_settings_conflict", "valid", ["program", "--node-id", "17",
                 "--proxy-protocol", "required"], data, False),
             ("duplicate_option", "valid", ["program", "--bind-ipv4", "127.0.0.2",
                 "--bind-ipv4", "127.0.0.3"], data, False),
+            ("version_path_rejected", "valid", ["program", "--version", "../v0.1.1"], data, False),
         ]
         cases += [(kind, kind, ["program"], data, False)
-                  for kind in ("download", "checksum", "extra", "traversal", "duplicate", "symlink", "hardlink")]
+                  for kind in ("download", "checksum_download", "checksum", "extra", "traversal",
+                               "duplicate", "symlink", "hardlink")]
         source_digest = hashlib.sha256(args.script.read_bytes()).hexdigest()
         for name, variant, arguments, stdin, success in cases:
             folder = output / name
@@ -166,11 +198,19 @@ def main():
             archive = folder / ARCHIVE
             build_archive(archive, variant)
             record = folder / "invocation.json"
+            downloads = folder / "downloads.txt"
+            gh_call = folder / "gh-called.txt"
             env = dict(os.environ)
+            for variable in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+                env.pop(variable, None)
             env.update(SRNODES_TEST_ARCHIVE=str(archive), SRNODES_TEST_RECORDER=str(recorder),
                        SRNODES_TEST_RESULT=str(record), SRNODES_TEST_FAILURE=variant,
+                       SRNODES_TEST_DOWNLOADS=str(downloads), SRNODES_TEST_GH_CALL=str(gh_call),
+                       SRNODES_TEST_VERSION="v0.1.0" if name == "explicit_release_version" else "v0.1.1",
                        GH_HOST="wrong-host.example.test")
-            completed = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", GH_FIXTURE,
+            if name == "inherited_github_tokens":
+                env.update(GH_TOKEN="synthetic-unused-gh-token", GITHUB_TOKEN="synthetic-unused-github-token")
+            completed = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
                                         "bootstrap-fixture", str(args.script), *arguments],
                                        input=stdin, env=env, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, timeout=45, check=False)
@@ -179,9 +219,18 @@ def main():
             require((completed.returncode == 0) == success, name + "_exit_status")
             require(record.exists() == success, name + "_installer_reachability")
             require(key.encode() not in completed.stdout + completed.stderr, name + "_credential_output")
+            require(not gh_call.exists(), name + "_github_cli_not_used")
+            expected_downloads = [ARCHIVE, ARCHIVE + ".sha256"]
+            if name in ("node_id_settings_conflict", "duplicate_option", "version_path_rejected"):
+                expected_downloads = []
+            elif variant == "download":
+                expected_downloads = [ARCHIVE]
+            require((downloads.read_text().splitlines() if downloads.exists() else []) == expected_downloads,
+                    name + "_anonymous_download_contract")
             if success:
                 item = json.loads(record.read_text())
-                require(item == {"args": arguments, "stdin_sha256": hashlib.sha256(stdin).hexdigest(),
+                installer_arguments = ["program"] if name == "explicit_release_version" else arguments
+                require(item == {"args": installer_arguments, "stdin_sha256": hashlib.sha256(stdin).hexdigest(),
                                  "credential_in_environment": False}, name + "_arguments_or_stdin")
                 require(b"synthetic_installer_reached" in completed.stderr, name + "_installer_stderr")
             result["checks"].append({"name": name, "status": "passed", "exit_code": completed.returncode})

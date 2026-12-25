@@ -6,8 +6,7 @@ set -o noclobber
 umask 077
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 LC_ALL=C
-GH_HOST=github.com
-export PATH LC_ALL GH_HOST
+export PATH LC_ALL
 unset TAR_OPTIONS GZIP
 exec 3>&2
 exec 2>/dev/null
@@ -19,7 +18,7 @@ usage() {
         '       [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off]' \
         '       [--proxy-protocol off|required]' \
         'Initial installation reads three private stdin lines, or prompts on a terminal.' \
-        'Requires root, Linux amd64 and GitHub CLI authenticated for ydali950-design/SRnodes.'
+        'Requires root, Linux amd64 and curl 7.61+; GitHub login is not required.'
 }
 safe_directory() {
     local path=$1 part cursor= uid mode
@@ -68,10 +67,9 @@ done
 [[ -z $requested_id || $settings_count == 0 ]] || fail '--node-id reuses existing configuration and cannot change listener or PROXY protocol settings.'
 [[ $EUID == 0 ]] || fail 'Run as root.'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail 'Linux amd64 is required.'
-for utility in gh stat mktemp mkdir chmod sha256sum tar awk; do
+for utility in curl stat mktemp mkdir chmod sha256sum tar awk; do
     command -v "$utility" >/dev/null || fail "Missing deployment dependency: $utility."
 done
-gh auth status --hostname github.com </dev/null >/dev/null 2>&1 || fail 'GitHub authentication is unavailable. Run gh auth login first; do not place a token in this script.'
 safe_directory /root || fail 'The root private directory is unsafe.'
 cache=/root/srnodes-releases
 if [[ ! -e $cache && ! -L $cache ]]; then mkdir -m 700 -- "$cache" || fail 'Could not create the private release directory.'; fi
@@ -80,9 +78,19 @@ stage=$(mktemp -d "$cache/release-$version.XXXXXXXX") || fail 'Could not create 
 trap 'unset input_site input_key input_node; fail "Deployment interrupted or failed; private release files have been retained."' ERR INT TERM
 
 archive=jz-node-linux-amd64.tar.gz
-gh release download "$version" --repo ydali950-design/SRnodes \
-    --pattern "$archive" --pattern "$archive.sha256" --dir "$stage" </dev/null >/dev/null \
-    || fail 'Release download failed. Verify access and the exact release version; nothing was installed.'
+release_url=https://github.com/ydali950-design/SRnodes/releases/download/$version
+# Disable curlrc before all other options. No netrc, authentication option or
+# GitHub token is used; redirects remain HTTPS and cannot contain a username.
+for file in "$archive" "$archive.sha256"; do
+    download_limit=134217728
+    if [[ $file == "$archive.sha256" ]]; then download_limit=256; fi
+    curl --disable --fail --silent --show-error --location \
+        --proto '=https' --proto-redir '=https' --disallow-username-in-url \
+        --max-redirs 5 --connect-timeout 15 --max-time 180 \
+        --max-filesize "$download_limit" \
+        --output "$stage/$file" --url "$release_url/$file" </dev/null >/dev/null \
+        || fail 'Release download failed. Verify HTTPS access and the exact release version; nothing was installed.'
+done
 for file in "$archive" "$archive.sha256"; do
     [[ -f $stage/$file && ! -L $stage/$file && $(stat -c '%u:%h' -- "$stage/$file") == 0:1 ]] || fail 'Downloaded release file is unsafe.'
     chmod 600 -- "$stage/$file"

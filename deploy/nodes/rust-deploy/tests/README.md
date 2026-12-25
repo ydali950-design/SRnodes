@@ -32,7 +32,7 @@ Docker 模式仅把 `--mode` 改为 `docker`，使用另一套干净环境和全
 
 ## 计划、依据与验证
 
-下载入口另有 `bootstrap.py`，只在 Linux amd64/root且回环隔离网络、全新 `/root/srnodes-releases` 环境运行。它使用导出的 Bash `gh` 函数模拟下载，不修改系统 GitHub CLI；真实 `deploy.sh` 源文件不变。通过合成安装器核验初装参数、私有stdin、无密钥升级、stderr可见性、参数冲突，以及下载失败/摘要错误/额外成员/目录穿越/重复成员/符号链接/硬链接的拒绝。结果明确标记为模拟下载，不代表真实GitHub认证、交互TTY或产品安装已通过。它只清理本轮身份一致的下载缓存，保留输出中的合成归档与摘要结果。
+下载入口另有 `bootstrap.py`，只在 Linux amd64/root且回环隔离网络、全新 `/root/srnodes-releases` 环境运行。它使用导出的 Bash `curl` 函数模拟下载，`gh` 函数若被调用则记录并失败，不修改系统 curl 或 GitHub CLI；真实 `deploy.sh` 源文件不变。模拟器严格核对首参数禁用curlrc、HTTPS与重定向限制、超时、大小上限、固定仓库URL和目标文件，不接受额外认证参数。通过合成安装器核验初装参数、私有stdin、无密钥升级、显式发布版本、继承GitHub Token时仍不使用认证、stderr可见性、参数冲突，以及归档/摘要下载失败、摘要错误、额外成员、目录穿越、重复成员、符号链接、硬链接的拒绝。结果明确标记为模拟下载，不代表真实GitHub匿名下载、实际curl配置行为、交互TTY或产品安装已通过；这些需要独立验收。它只清理本轮身份一致的下载缓存，保留输出中的合成归档与摘要结果。
 
 ```bash
 python3 /root/source/deploy/nodes/rust-deploy/tests/bootstrap.py \

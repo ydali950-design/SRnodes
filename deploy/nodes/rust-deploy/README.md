@@ -8,13 +8,12 @@
 
 ## GitHub 一键下载部署
 
-仓库根目录 `deploy.sh` 是下载入口，默认固定发布 `v0.1.1`，仓库固定为 `ydali950-design/SRnodes`。它使用当前 root 会话已认证的 GitHub CLI，不写入或保存 GitHub Token。私有仓库必须先完成 `gh auth login`；不接受 Token 参数，也不要把 Token 填入脚本。
+仓库根目录 `deploy.sh` 是公开 Release 的匿名 HTTPS 下载入口，默认固定发布 `v0.1.1`，仓库固定为 `ydali950-design/SRnodes`。它使用 curl，不需要 GitHub CLI、GitHub 登录或 Token；不接受 Token 参数，也不要把 Token 填入脚本。
 
 ```bash
-# 在 root 会话中执行，先按 GitHub CLI 提示完成认证。
-gh auth login
+# 在 root 会话中执行，无需 GitHub 登录。
 umask 077
-gh repo clone ydali950-design/SRnodes /root/SRnodes
+git clone https://github.com/ydali950-design/SRnodes.git /root/SRnodes
 cd /root/SRnodes
 bash ./deploy.sh program
 # 或部署 Docker 实例：
@@ -30,7 +29,7 @@ bash ./deploy.sh docker --node-id 18
 bash ./deploy.sh program --version v0.1.1 --node-id 17
 ```
 
-下载目录为 `/root/srnodes-releases/release-版本.随机后缀`，权限0700，每次创建新目录，不覆盖旧包。先校验下载的 `.sha256`，再核验归档固定成员名、唯一性、普通文件类型及大小，逐个固定文件流式解包；不应用归档路径、链接、属主或权限。下载、校验、解包任一步失败都不执行安装器。保留私有包供后续检查及回退。需要 GitHub CLI、GNU tar/awk/coreutils，以及下述安装器依赖；脚本不自动安装依赖。
+下载目录为 `/root/srnodes-releases/release-版本.随机后缀`，权限0700，每次创建新目录，不覆盖旧包。curl 首参数禁用 `.curlrc`，不使用 netrc 或 GitHub Token，不接受 URL 中的用户名，仅允许 HTTPS 和 HTTPS 重定向；最多5次重定向、15秒连接超时、每个文件180秒总超时，归档和摘要分别限制为128MiB和256字节，不自动重试。先校验下载的 `.sha256`，再核验归档固定成员名、唯一性、普通文件类型及大小，逐个固定文件流式解包；不应用归档路径、链接、属主或权限。下载、校验、解包任一步失败都不执行安装器。保留私有包供后续检查及回退。需要 curl 7.61+、系统 CA 证书、GNU tar/awk/coreutils，以及下述安装器依赖；拉取源码另需 Git，脚本不自动安装依赖。
 
 ## 多实例与 PROXY protocol
 

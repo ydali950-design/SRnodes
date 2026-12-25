@@ -6,32 +6,31 @@ SSR 节点的 Rust 运行时，支持 Linux amd64 独立程序/systemd 与 Docke
 
 ## 拉取源码
 
-本仓库为私有仓库，需要当前账号或获授权的账号。使用已登录的 GitHub CLI：
+本仓库公开，可直接通过 HTTPS 拉取，无需 GitHub 账号、Token 或 SSH 密钥：
 
 ```bash
-gh repo clone ydali950-design/SRnodes
+git clone https://github.com/ydali950-design/SRnodes.git
 cd SRnodes
 ```
 
-也可使用 Git 已配置的凭据管理器或 SSH 密钥。不要把访问 Token 写进 URL、脚本、命令历史或仓库。
+部署入口也使用匿名 HTTPS 下载公开 Release，无需安装 GitHub CLI 或执行登录。
 
 ## 脚本部署
 
-目标系统需要 Linux amd64、root、Bash 4.3+、GitHub CLI、GNU tar/awk/coreutils、GNU diffutils（提供 cmp）和 util-linux（提供 flock）。程序模式需要 systemd 235+；Docker 模式需要已安装且可用的本机 Docker Engine。脚本不安装这些依赖。
+目标系统需要 Linux amd64、root、Bash 4.3+、curl 7.61+、系统 CA 证书、GNU tar/awk/coreutils、GNU diffutils（提供 cmp）和 util-linux（提供 flock）。拉取源码需要 Git。程序模式需要 systemd 235+；Docker 模式需要已安装且可用的本机 Docker Engine。脚本不安装这些依赖。
 
-本仓库为私有仓库。先在 root 会话使用 GitHub CLI 完成认证，克隆源码，再二选一执行：
+在 root 会话克隆源码，再二选一执行：
 
 ```bash
-gh auth login
 umask 077
-gh repo clone ydali950-design/SRnodes /root/SRnodes
+git clone https://github.com/ydali950-design/SRnodes.git /root/SRnodes
 cd /root/SRnodes
 bash ./deploy.sh program
 # 或：
 bash ./deploy.sh docker
 ```
 
-脚本默认下载固定版本 `v0.1.1`，校验摘要和归档成员后安装。终端会询问站点 HTTPS 根地址、API key（隐藏输入）和节点 ID；也兼容三行私有 stdin。凭据不进入命令参数或环境，下载包保存在 `/root/srnodes-releases/` 下0700私有目录。包内包含静态程序、CA、Dockerfile 和安装脚本，无需编译或拉取基础镜像。
+脚本默认匿名下载固定版本 `v0.1.1`，校验摘要和归档成员后安装。下载忽略 `.curlrc`，不使用 GitHub Token，仅允许 HTTPS 及 HTTPS 重定向，并限制超时和文件大小。终端会询问站点 HTTPS 根地址、API key（隐藏输入）和节点 ID；也兼容三行私有 stdin。凭据不进入命令参数或环境，下载包保存在 `/root/srnodes-releases/` 下0700私有目录。包内包含静态程序、CA、Dockerfile 和安装脚本，无需编译或拉取基础镜像。
 
 升级已有实例只传节点 ID，沿用受保护的已有配置：
 
