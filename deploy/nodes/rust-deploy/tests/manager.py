@@ -108,6 +108,9 @@ if args[0]=='curl':
 if args[0]=='install':
     state['installer_args']=args[1:]
     if state.get('batch_wait') and '--batch-add' in args:
+        state['installer_process']={'pid':os.getpid(),'ppid':os.getppid(),
+                                    'pgid':os.getpgrp(),'sid':os.getsid(0),
+                                    'sigint_handler':str(signal.getsignal(signal.SIGINT))}
         path.write_text(json.dumps(state))
         signal.signal(signal.SIGTERM, lambda *_: done('synthetic_batch_cancelled',143))
         print('synthetic_batch_waiting',flush=True)
@@ -229,6 +232,7 @@ class Harness:
         self.env = dict(os.environ, SR_MANAGER_BACKEND=str(self.output / 'backend.py'),
                         SR_MANAGER_STATE=str(self.state), SR_MANAGER_CALLS=str(self.calls))
         self.secret = 'synthetic-config-content-private'
+        self.menu_count = 0
 
     def check(self, name, condition=True):
         require(condition, name)
@@ -263,6 +267,12 @@ class Harness:
         return json.loads(self.state.read_text())[key]
 
     def menu(self, steps, interrupt=None, expected=0):
+        self.menu_count += 1
+        name = 'pty-' + str(self.menu_count).zfill(2)
+        evidence = {'name': name, 'interrupt': interrupt, 'expected_exit': expected,
+                    'actual_exit': None, 'interrupted': False, 'phase': 'starting',
+                    'transcript': name + '.txt'}
+        self.result.setdefault('pty_sessions', []).append(evidence)
         pid, fd = pty.fork()
         if pid == 0:
             os.execve('/bin/bash', ['/bin/bash', '--noprofile', '--norc', '-c', WRAPPER,
@@ -270,8 +280,10 @@ class Harness:
         output = bytearray()
         transcript = bytearray()
         interrupted = False
+        evidence['manager_pid'] = pid
         try:
-            for marker, answer in steps:
+            for prompt_index, (marker, answer) in enumerate(steps):
+                evidence.update(phase='waiting_prompt', prompt_index=prompt_index, prompt=marker)
                 deadline = time.monotonic() + 15
                 while marker.encode() not in output:
                     require(time.monotonic() < deadline, 'pty_prompt_timeout')
@@ -282,6 +294,7 @@ class Harness:
                 os.write(fd, answer)
                 output.clear()
             deadline = time.monotonic() + 15
+            evidence['phase'] = 'waiting_exit'
             while True:
                 child, status = os.waitpid(pid, os.WNOHANG)
                 if child:
@@ -293,11 +306,14 @@ class Harness:
                         if not chunk:
                             break
                         transcript.extend(chunk)
-                    require(os.waitstatus_to_exitcode(status) == expected, 'pty_exit_status')
+                    evidence['actual_exit'] = os.waitstatus_to_exitcode(status)
+                    evidence['phase'] = 'checking_exit'
+                    require(evidence['actual_exit'] == expected, 'pty_exit_status')
                     require(not interrupt or interrupted, 'pty_interrupt_reached')
                     require(not interrupt or b'synthetic_batch_cancelled' in transcript,
                             'pty_child_cancellation_observed')
                     require(self.secret.encode() not in transcript, 'menu_configuration_leaked')
+                    evidence['phase'] = 'passed'
                     return
                 require(time.monotonic() < deadline, 'pty_exit_timeout')
                 if select.select([fd], [], [], 0.2)[0]:
@@ -313,15 +329,33 @@ class Harness:
                     else:
                         os.kill(pid, signal.SIGTERM)
                     interrupted = True
+                    evidence['interrupted'] = True
+        except BaseException as error:
+            evidence['failure_type'] = type(error).__name__
+            if isinstance(error, Failure):
+                evidence['failure_code'] = str(error)
+            raise
         finally:
-            os.close(fd)
+            evidence['child_cancellation_observed'] = b'synthetic_batch_cancelled' in transcript
             try:
-                os.kill(pid, 15)
-                os.waitpid(pid, 0)
-            except ProcessLookupError:
-                pass
-            except ChildProcessError:
-                pass
+                try:
+                    state = json.loads(self.state.read_text())
+                    evidence['installer_process'] = state.get('installer_process')
+                    evidence['installer_continued'] = state.get('installer_continued')
+                except (OSError, ValueError) as error:
+                    evidence['backend_state_error'] = type(error).__name__
+                write(self.output / evidence['transcript'],
+                      bytes(transcript).replace(self.secret.encode(), b'[redacted]'))
+                write(self.output / (name + '.json'), json.dumps(evidence, indent=2))
+            finally:
+                os.close(fd)
+                try:
+                    os.kill(pid, 15)
+                    os.waitpid(pid, 0)
+                except ProcessLookupError:
+                    pass
+                except ChildProcessError:
+                    pass
 
     def setup(self):
         for path in (CONFIG, PROGRAM, REGISTRY, COMMAND, SOCKET):
