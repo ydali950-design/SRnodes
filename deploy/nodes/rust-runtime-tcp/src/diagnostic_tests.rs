@@ -252,10 +252,9 @@ async fn actual_dns_failure_is_located_at_target_dns_after_a_query_was_received(
     writer.bind_authenticated(&context.account).unwrap();
     let mut output = Queue::default();
     let target = TargetHeader {
-        address: header::TargetAddress::Domain(format!(
-            "dns-failure-{}.invalid.",
-            dns_address.port()
-        )),
+        // Hickory answers .invalid locally; reuse the net fixture's queryable
+        // domain so this test reaches the loopback DNS fault.
+        address: header::TargetAddress::Domain("dns-fixture.example".into()),
         port: 443,
         connect_type: ConnectType::Tcp,
     };
