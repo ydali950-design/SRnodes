@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import shutil
@@ -15,6 +16,7 @@ import socket
 import stat
 import subprocess
 import sys
+import termios
 import time
 
 
@@ -396,10 +398,20 @@ class Harness:
                     'actual_exit': None, 'interrupted': False, 'phase': 'starting',
                     'transcript': name + '.txt'}
         self.result.setdefault('pty_sessions', []).append(evidence)
+        gate_read, gate_write = os.pipe()
         pid, fd = pty.fork()
         if pid == 0:
+            os.close(gate_write)
+            ready = os.read(gate_read, 1)
+            os.close(gate_read)
+            if ready != b'1':
+                os._exit(1)
             os.execve('/bin/bash', ['/bin/bash', '--noprofile', '--norc', '-c', WRAPPER,
                                    'manager-fixture', str(self.args.script)], self.env if env is None else env)
+        os.close(gate_read)
+        initial_terminal = termios.tcgetattr(fd)
+        os.write(gate_write, b'1')
+        os.close(gate_write)
         output = bytearray()
         transcript = bytearray()
         interrupted = False
@@ -408,13 +420,20 @@ class Harness:
             for prompt_index, (marker, answer) in enumerate(steps):
                 evidence.update(phase='waiting_prompt', prompt_index=prompt_index, prompt=marker)
                 deadline = time.monotonic() + 15
-                while marker.encode() not in output:
+                # Wait for the ASCII Readline prompt after the Chinese label,
+                # not merely the label printed before Readline owns the TTY.
+                while (marker.encode() not in output or
+                       b'> ' not in output[output.index(marker.encode()) + len(marker.encode()):]):
                     require(time.monotonic() < deadline, 'pty_prompt_timeout')
                     if select.select([fd], [], [], 0.2)[0]:
                         chunk = os.read(fd, 65536)
                         output.extend(chunk)
                         transcript.extend(chunk)
-                os.write(fd, answer)
+                if answer is None:
+                    os.kill(pid, signal.SIGTERM)
+                    evidence['input_parent_term_sent'] = True
+                else:
+                    os.write(fd, answer)
                 output.clear()
             deadline = time.monotonic() + 15
             evidence['phase'] = 'waiting_exit'
@@ -436,6 +455,8 @@ class Harness:
                     require(not interrupt or b'synthetic_batch_cancelled' in transcript,
                             'pty_child_cancellation_observed')
                     require(self.secret.encode() not in transcript, 'menu_configuration_leaked')
+                    evidence['terminal_restored'] = termios.tcgetattr(fd) == initial_terminal
+                    require(evidence['terminal_restored'], 'menu_terminal_state_not_restored')
                     evidence['phase'] = 'passed'
                     return bytes(transcript).decode('utf-8')
                 require(time.monotonic() < deadline, 'pty_exit_timeout')
@@ -550,6 +571,57 @@ class Harness:
         self.sock.bind(str(SOCKET))
         self.files[SOCKET] = identity(SOCKET)
 
+    def confirmation_input_checks(self):
+        select_node = [('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n')]
+        confirm = '[Y/n]（回车执行）：'
+        for answer, name in ((b'\n', 'enter'), (b'y\n', 'lower_y'), (b'Y\n', 'upper_y'),
+                             (b'yes\n', 'lower_yes'), (b'YES\n', 'upper_yes')):
+            self.menu(select_node + [('请输入选项：', b'4\n'), (confirm, answer),
+                                     ('请输入选项：', b'0\n')])
+            self.check('confirmation_' + name + '_stops_selected_node',
+                       self.state_value('901') == 'inactive' and self.state_value('902') == 'active')
+            self.execute(['启动', '901'])
+        for answer, name in ((b'n\n', 'lower_n'), (b'N\n', 'upper_n'),
+                             (b'no\n', 'lower_no'), (b'NO\n', 'upper_no')):
+            self.menu(select_node + [('请输入选项：', b'4\n'), (confirm, answer),
+                                     ('请输入选项：', b'0\n')])
+            self.check('confirmation_' + name + '_cancels', self.state_value('901') == 'active')
+        for answer, name in ((b'wrong\n', 'invalid_ascii'), ('确认\n'.encode(), 'invalid_utf8'),
+                             (b'y\t\n', 'literal_tab')):
+            transcript = self.menu(select_node + [('请输入选项：', b'4\n'), (confirm, answer),
+                                                   (confirm, b'n\n'), ('请输入选项：', b'0\n')])
+            self.check('confirmation_' + name + '_reprompts_without_action',
+                       '请输入 Y 或 N；直接回车执行。' in transcript
+                       and self.state_value('901') == 'active')
+        transcript = self.menu([('请输入选项：', b'10\x7f\n'),
+                                ('请输入节点 ID', b'91\x1b[D0\n'),
+                                ('请输入选项：', b'4x\x7f\n'),
+                                (confirm, b'yx\x7f\n'), ('请输入选项：', b'bad\x150\n')])
+        self.check('readline_arrows_backspace_and_clear_line',
+                   '已选择节点 901。' in transcript and self.state_value('901') == 'inactive')
+        self.execute(['启动', '901'])
+        transcript = self.menu([('请输入选项：', b'0\t\n'), ('请输入选项：', b'0\n')])
+        self.check('menu_literal_tab_remains_invalid', '选项无效' in transcript)
+        for choice, name in ((b'4\n', 'stop'), (b'5\n', 'restart'),
+                             (b'11\n', 'uninstall_node'), (b'10\n', 'update'),
+                             (b'12\n', 'uninstall_manager')):
+            for answer, signal_name, expected in ((b'\x04', 'eof', 0), (b'\x03', 'ctrl_c', 130),
+                                                  (None, 'parent_term', 143),
+                                                  (b'x' * 65 + b'\n\n', 'too_long', 1)):
+                before_calls = len(self.calls.read_text().splitlines())
+                before_files = {path: (identity(path), sha(path)) for path in
+                                (COMMAND, CONFIG / '901/config.json', CONFIG / '901/managed',
+                                 UNIT_ROOT / 'jznode-rust-901.service')}
+                self.menu(select_node + [('请输入选项：', choice), (confirm, answer)], expected=expected)
+                calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
+                self.check('confirmation_' + name + '_' + signal_name + '_never_executes',
+                           all(present(path) and (identity(path), sha(path)) == saved
+                               for path, saved in before_files.items())
+                           and self.state_value('901') == 'active' and self.state_value('902') == 'active'
+                           and self.state_value('903') == 'running'
+                           and not any(value in call for call in calls for value in
+                                       ('start', 'stop', 'restart', 'enable', 'disable', 'rename', 'curl', 'install')))
+
     def run(self):
         self.setup()
         self.check('list_three_nodes', all(str(node) in self.execute(['列表']) for node in NODE_IDS))
@@ -578,14 +650,21 @@ class Harness:
         self.patch_state(enabled_failure=False)
         transcript = self.menu([('请输入选项：', b'0\n')])
         self.check('grouped_colored_menu_and_overview',
-                   all(label in transcript for label in ('管理脚本 v0.1.4', '安装与更新', '卸载与退出',
-                                                         '9. 更新程序', '[自启：是]',
+                   all(label in transcript for label in ('管理脚本 v0.1.5', '安装与更新', '卸载与退出',
+                                                         '10. 更新程序', '[自启：是]',
                                                          '/etc/jznode-rust/901/config.json'))
                    and '13.' not in transcript and '\x1b[1;36m' in transcript)
+        options = re.findall(r'^  ([0-9]+)\. ([^\r\n]+)', transcript, re.MULTILINE)
+        self.check('menu_single_column_strict_numeric_order_and_mapping', options == [
+            ('1', '查看节点列表 / 选择节点'), ('2', '查看节点状态与详情'),
+            ('3', '启动节点'), ('4', '停止节点'), ('5', '重启节点'), ('6', '查看最近日志'),
+            ('7', '新增独立程序节点'), ('8', '新增 Docker 节点'), ('9', '批量添加节点'),
+            ('10', '更新程序'), ('11', '卸载当前节点（保留配置和日志）'),
+            ('12', '卸载 SR 管理命令（保留运行中的节点）'), ('0', '退出')])
         for name, environment in (('no_color', dict(self.env, NO_COLOR='1')),
                                   ('dumb_terminal', dict(self.env, TERM='dumb'))):
             transcript = self.menu([('请输入选项：', b'0\n')], env=environment)
-            self.check(name + '_plain_text_menu', '\x1b[' not in transcript)
+            self.check(name + '_plain_text_menu', not re.search(r'\x1b\[[0-9;]*m', transcript))
         self.patch_state(read_failure='--property=ActiveState')
         transcript = self.menu([('请输入选项：', b'0\n')])
         self.check('failed_state_query_overview_is_unknown',
@@ -646,25 +725,26 @@ class Harness:
             self.check('busy_deployment_lock_rejected', self.state_value('901') == 'active')
         self.execute(['停止', '../901'], success=False)
         self.check('invalid_node_id_rejected')
+        self.confirmation_input_checks()
         self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
-                   ('请输入选项：', b'4\n'), ('输入“确认”继续', b'\n'), ('请输入选项：', b'0\n')])
+                   ('请输入选项：', b'4\n'), ('[Y/n]（回车执行）：', b'n\n'), ('请输入选项：', b'0\n')])
         self.check('interactive_stop_cancel_preserved', self.state_value('901') == 'active')
         self.menu([('请输入选项：', b'7\n'), ('请输入选项：', b'0\n')])
         self.check('download_fallback_install_program', self.state_value('installer_args') == ['program'])
         for choice, mode in ((b'1\n', 'program'), (b'2\n', 'docker')):
             self.patch_state(installer_args=[])
-            self.menu([('请输入选项：', b'12\n'), ('请选择部署模式：', choice),
+            self.menu([('请输入选项：', b'9\n'), ('请选择部署模式：', choice),
                        ('请输入选项：', b'0\n')])
             self.check('batch_menu_' + mode,
                        self.state_value('installer_args') == [mode, '--batch-add'])
         for choice, name in ((b'\n', 'cancel'), (b'3\n', 'invalid')):
             self.patch_state(installer_args=[])
-            self.menu([('请输入选项：', b'12\n'), ('请选择部署模式：', choice),
+            self.menu([('请输入选项：', b'9\n'), ('请选择部署模式：', choice),
                        ('请输入选项：', b'0\n')])
             self.check('batch_menu_' + name + '_does_not_install', self.state_value('installer_args') == [])
         for kind, expected in (('ctrl_c', 130), ('parent_term', 143)):
             self.patch_state(batch_wait=True, installer_continued=False, installer_args=[])
-            self.menu([('请输入选项：', b'12\n'), ('请选择部署模式：', b'1\n')],
+            self.menu([('请输入选项：', b'9\n'), ('请选择部署模式：', b'1\n')],
                       interrupt=kind, expected=expected)
             self.check('batch_menu_' + kind + '_stops_child', not self.state_value('installer_continued'))
         self.patch_state(batch_wait=False)
@@ -676,7 +756,7 @@ class Harness:
         old_command = (identity(COMMAND), sha(COMMAND))
         configs_before = {str(node): (CONFIG / str(node) / 'config.json').read_bytes() for node in NODE_IDS}
         transcript = self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
-                                ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())])
+                                ('请输入选项：', b'10\n'), ('[Y/n]（回车执行）：', b'\n')])
         self.check('update_reuses_node_without_credentials', self.state_value('installer_args') == ['program', '--node-id', '901'])
         self.check('selected_program_update_registers_new_manager_and_exits',
                    self.registered_update(old_command) and '程序更新完成。请重新输入 SR' in transcript
@@ -685,7 +765,7 @@ class Harness:
                    and self.state_value('902') == 'active' and self.state_value('903') == 'running')
         self.patch_state(installer_args=[])
         transcript = self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
-                                ('请输入选项：', b'9\n'), ('输入“确认”继续', b'\n'),
+                                ('请输入选项：', b'10\n'), ('[Y/n]（回车执行）：', b'n\n'),
                                 ('请输入选项：', b'0\n')])
         self.check('program_update_confirmation_explains_installer_effect',
                    '目标版本：官方当前发布版' in transcript
@@ -695,7 +775,7 @@ class Harness:
         self.next_manager('docker-update')
         old_command = (identity(COMMAND), sha(COMMAND))
         transcript = self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'903\n'),
-                                ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())])
+                                ('请输入选项：', b'10\n'), ('[Y/n]（回车执行）：', b'\n')])
         self.check('docker_update_reuses_node_without_credentials',
                    self.state_value('installer_args') == ['docker', '--node-id', '903'])
         self.check('selected_docker_update_registers_new_manager_and_exits',
@@ -705,22 +785,22 @@ class Harness:
                    and self.state_value('901') == 'active' and self.state_value('902') == 'active')
         self.patch_state(installer_args=[])
         before_calls = len(self.calls.read_text().splitlines())
-        self.menu([('请输入选项：', b'9\n'), ('输入“确认”继续', b'\n'),
+        self.menu([('请输入选项：', b'10\n'), ('[Y/n]（回车执行）：', b'n\n'),
                    ('请输入选项：', b'0\n')])
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
         self.check('manager_update_cancel_does_not_download_or_install',
                    self.state_value('installer_args') == [] and not any(call[0] == 'curl' for call in calls))
         for setting, failure_name in (({'download': 'fail'}, 'download'), ({'installer_fail': True}, 'installer')):
             self.patch_state(installer_args=[], **setting)
-            transcript = self.menu([('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode()),
+            transcript = self.menu([('请输入选项：', b'10\n'), ('[Y/n]（回车执行）：', b'\n'),
                                     ('请输入选项：', b'0\n')])
             self.check('manager_update_' + failure_name + '_failure_not_success',
                        '程序更新完成。' not in transcript)
             self.patch_state(download=None, installer_fail=False)
         for action, steps in (
                 ('program_update', [('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
-                                    ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())]),
-                ('manager_update', [('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())])):
+                                    ('请输入选项：', b'10\n'), ('[Y/n]（回车执行）：', b'\n')]),
+                ('manager_update', [('请输入选项：', b'10\n'), ('[Y/n]（回车执行）：', b'\n')])):
             for kind, expected in (('ctrl_c', 130), ('parent_term', 143)):
                 self.patch_state(deployment_wait=True, installer_continued=False, installer_args=[])
                 self.menu(steps, interrupt=kind, expected=expected)
@@ -730,7 +810,7 @@ class Harness:
         configs_before = {str(node): (CONFIG / str(node) / 'config.json').read_bytes() for node in NODE_IDS}
         old_command = (identity(COMMAND), sha(COMMAND))
         before_calls = len(self.calls.read_text().splitlines())
-        transcript = self.menu([('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())])
+        transcript = self.menu([('请输入选项：', b'10\n'), ('[Y/n]（回车执行）：', b'\n')])
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
         self.check('manager_update_only_updates_script_and_exits_old_menu',
                    self.state_value('installer_args') == ['--install-manager']
@@ -766,7 +846,8 @@ class Harness:
         self.check('docker_failed_rename_restores_actual_name_and_policy', '已复核恢复' in output
                    and self.state_value('container_name') == 'jznode-903'
                    and self.state_value('policy') == 'unless-stopped' and self.state_value('903') == 'running')
-        self.execute(['卸载节点', '901', '确认'])
+        self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
+                   ('请输入选项：', b'11\n'), ('[Y/n]（回车执行）：', b'\n'), ('请输入选项：', b'0\n')])
         removed_unit = UNIT_ROOT / 'jznode-rust-901.service'
         self.check('program_uninstall_preserves_configuration_and_second_node', not present(removed_unit)
                    and not present(PROGRAM / 'nodes/901/current')
@@ -775,7 +856,7 @@ class Harness:
         self.files.pop(removed_unit)
         self.check('uninstalled_program_status', '已卸载，配置已保留' in self.execute(['状态', '901']))
         self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
-                   ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())])
+                   ('请输入选项：', b'10\n'), ('[Y/n]（回车执行）：', b'\n')])
         self.check('uninstalled_node_reinstall_uses_saved_identity', self.state_value('installer_args') == ['program', '--node-id', '901'])
         self.execute(['卸载节点', '903', '确认'])
         self.check('docker_uninstall_retains_stopped_backup', self.state_value('903') == 'exited'
@@ -785,12 +866,17 @@ class Harness:
         self.check('uninstalled_node_list', '已卸载，配置已保留' in self.execute(['列表']))
         self.execute(['卸载管理命令'], success=False)
         self.check('manager_uninstall_requires_confirmation', present(COMMAND))
-        self.execute(['卸载管理命令', '确认'])
+        self.menu([('请输入选项：', b'12\n'), ('[Y/n]（回车执行）：', b'\n')])
         self.files.pop(COMMAND)
         self.check('manager_uninstall_preserves_nodes', not present(COMMAND) and not present(REGISTRY / 'managed')
                    and self.state_value('902') == 'active' and (CONFIG / '902/config.json').exists())
         self.execute(['--register'])
         self.check('manager_reinstall_after_uninstall', sha(COMMAND) == sha(self.args.script))
+        self.execute(['卸载管理命令', '确认'])
+        self.files.pop(COMMAND)
+        self.check('manager_uninstall_cli_confirmation_remains_compatible', not present(COMMAND)
+                   and self.state_value('902') == 'active')
+        self.execute(['--register'])
         self.result['status'] = 'passed'
 
     def cleanup(self):

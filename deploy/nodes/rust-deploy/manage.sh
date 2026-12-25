@@ -61,7 +61,7 @@ bounded() {
     if [[ $readonly_query == 1 ]]; then timeout_options+=(--foreground); fi
     timeout "${timeout_options[@]}" --kill-after=2s "$budget" "$@" </dev/null
 }
-manager_version=v0.1.4
+manager_version=v0.1.5
 paint() {
     if [[ -t 1 && -n ${TERM-} && ${TERM-} != dumb && ! -v NO_COLOR ]]; then
         builtin printf '\033[%sm%s\033[0m\n' "$1" "$2"
@@ -80,7 +80,7 @@ usage() {
     note '  SR 卸载节点 节点ID 确认   卸载指定节点，保留配置、版本和日志'
     note '  SR 卸载管理命令 确认     仅移除 SR 命令，保留所有节点'
     note '  SR --help          显示帮助'
-    note '菜单9更新程序：已选择节点时同步更新该节点，未选择节点时仅更新管理程序。'
+    note '菜单10更新程序：已选择节点时同步更新该节点，未选择节点时仅更新管理程序。'
 }
 [[ $# == 1 && $1 == --help ]] && { usage; exit 0; }
 [[ ${BASH_VERSINFO[0]} -gt 4 || ( ${BASH_VERSINFO[0]} == 4 && ${BASH_VERSINFO[1]} -ge 3 ) ]] || fail '需要 Bash 4.3 或更新版本。'
@@ -559,7 +559,7 @@ node_details() (
 )
 node_overview() (
     local directory id count=0 mode_name label enabled state=
-    if ! present "$base"; then note '  尚未安装节点，可选择7、8或12添加。'; return; fi
+    if ! present "$base"; then note '  尚未安装节点，可选择7、8或9添加。'; return; fi
     lock_node
     for directory in "$base"/*; do
         id=${directory##*/}
@@ -605,17 +605,21 @@ render_menu() {
     note ''
     paint '36' '节点管理'
     note '  1. 查看节点列表 / 选择节点'
-    note '  2. 查看节点状态与详情     6. 查看最近日志'
-    note '  3. 启动节点     4. 停止节点     5. 重启节点'
+    note '  2. 查看节点状态与详情'
+    note '  3. 启动节点'
+    note '  4. 停止节点'
+    note '  5. 重启节点'
+    note '  6. 查看最近日志'
     note ''
     paint '36' '安装与更新'
-    note '  7. 新增独立程序节点     8. 新增 Docker 节点'
-    note '  9. 更新程序'
-    note '  12. 批量添加节点'
+    note '  7. 新增独立程序节点'
+    note '  8. 新增 Docker 节点'
+    note '  9. 批量添加节点'
+    note '  10. 更新程序'
     note ''
     paint '36' '卸载与退出'
-    note '  10. 卸载当前节点（保留配置和日志）'
-    note '  11. 卸载 SR 管理命令（保留运行中的节点）'
+    note '  11. 卸载当前节点（保留配置和日志）'
+    note '  12. 卸载 SR 管理命令（保留运行中的节点）'
     note '  0. 退出'
     note ''
     paint '36' '节点概览'
@@ -743,35 +747,59 @@ if (( $# > 0 )); then
     fail '命令无效，请输入 SR --help 查看中文帮助。'
 fi
 [[ -t 0 && -t 1 ]] || fail '交互菜单需要终端；自动化操作请使用 SR --help 中的中文子命令。'
+menu_read() {
+    local code limit=${3:-4096} menu_value=
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    # Keep UTF-8 and Tab as input under LC_ALL=C, so invalid confirmation text
+    # cannot be discarded by Readline and mistaken for the default empty answer.
+    bind 'set input-meta on' 'set convert-meta off' 'set output-meta on' \
+        '"\C-i": self-insert' 2>/dev/null || fail '无法设置终端输入编辑。'
+    # A separate ASCII prompt avoids cutting a Chinese prompt mid-byte during
+    # horizontal scrolling. Stdout is the verified TTY, unlike original stderr.
+    note "$1"
+    if IFS= read -e -r -n "$((limit + 1))" -p '> ' menu_value 2>&1; then code=0; else code=$?; fi
+    trap - INT TERM
+    (( code != 0 )) || (( ${#menu_value} <= limit )) || fail '输入过长，操作未执行。'
+    builtin printf -v "$2" '%s' "$menu_value"
+    return "$code"
+}
+menu_confirm() {
+    local answer
+    while true; do
+        menu_read "$1 [Y/n]（回车执行）：" answer 64 || { note ''; exit 0; }
+        case $answer in
+            ''|[Yy]|[Yy][Ee][Ss]) return 0 ;;
+            [Nn]|[Nn][Oo]) return 1 ;;
+            *) note '请输入 Y 或 N；直接回车执行。' ;;
+        esac
+    done
+}
 selected=
 while true; do
     render_menu
-    builtin printf '%s' '请输入选项：'
-    IFS= read -r choice || { note ''; note '已退出 SR 管理菜单。'; exit 0; }
+    menu_read '请输入选项：' choice || { note ''; note '已退出 SR 管理菜单。'; exit 0; }
     case $choice in
         0) note '已退出 SR 管理菜单。'; exit 0 ;;
         1)
             if ! list_nodes; then continue; fi
-            builtin printf '%s' '请输入节点 ID（直接回车取消）：'
-            IFS= read -r input || { note ''; exit 0; }
+            menu_read '请输入节点 ID（直接回车取消）：' input || { note ''; exit 0; }
             [[ -n $input ]] || continue
             if (lock_node; read_node "$input"; verify_backend); then selected=$input; note "已选择节点 $selected。"; fi ;;
-        2|3|4|5|6|10)
+        2|3|4|5|6|11)
             [[ -n $selected ]] || { note '请先选择节点。'; continue; }
-            case $choice in 2) action=状态 ;; 3) action=启动 ;; 4) action=停止 ;; 5) action=重启 ;; 6) action=日志 ;; 10) action=卸载 ;; esac
-            if [[ $choice == 4 || $choice == 5 || $choice == 10 ]]; then
-                builtin printf '确认%s节点 %s？输入“确认”继续，其余输入取消：' "$action" "$selected"
-                IFS= read -r confirmation || { note ''; exit 0; }
-                [[ $confirmation == 确认 ]] || { note '操作已取消。'; continue; }
+            case $choice in 2) action=状态 ;; 3) action=启动 ;; 4) action=停止 ;; 5) action=重启 ;; 6) action=日志 ;; 11) action=卸载 ;; esac
+            if [[ $choice == 4 || $choice == 5 || $choice == 11 ]]; then
+                menu_confirm "是否${action}节点 $selected？" || { note '操作已取消。'; continue; }
             fi
-            if [[ $choice == 10 ]]; then uninstall_node "$selected" || :
+            if [[ $choice == 11 ]]; then uninstall_node "$selected" || :
             elif [[ $choice == 2 ]]; then
                 details_with_timeout "$selected" || :
                 node_action "$action" "$selected" || :
             else node_action "$action" "$selected" || :; fi ;;
         7) menu_deploy program || : ;;
         8) menu_deploy docker || : ;;
-        9)
+        10)
             paint '36' '更新程序'
             note "当前管理脚本：$manager_version"
             update_action=
@@ -785,26 +813,22 @@ while true; do
                 note '当前未选择节点，本次仅更新 SR 管理程序；所有节点保持不变。'
             fi
             note '目标版本：官方当前发布版（由官方部署入口提供）。'
-            builtin printf '%s' '输入“确认”继续，其余输入取消：'
-            IFS= read -r confirmation || { note ''; exit 0; }
-            [[ $confirmation == 确认 ]] || { note '操作已取消。'; continue; }
+            menu_confirm '是否开始更新？' || { note '操作已取消。'; continue; }
             if menu_deploy "$selected_mode" "$selected" "$update_action"; then
                 note '程序更新完成。请重新输入 SR 打开新版本菜单。'
                 exit 0
             fi ;;
-        12)
-            builtin printf '%s' '请选择部署模式：1. 独立程序  2. Docker（直接回车取消）：'
-            IFS= read -r input || { note ''; exit 0; }
+        9)
+            menu_read '请选择部署模式：1. 独立程序  2. Docker（直接回车取消）：' input || { note ''; exit 0; }
             case $input in
                 1) menu_deploy program '' batch || : ;;
                 2) menu_deploy docker '' batch || : ;;
                 '') note '操作已取消。' ;;
                 *) note '部署模式无效，未执行安装。' ;;
             esac ;;
-        11)
-            builtin printf '%s' '仅卸载 SR 管理命令，运行中的节点保持不变。输入“确认”继续：'
-            IFS= read -r confirmation || { note ''; exit 0; }
-            [[ $confirmation == 确认 ]] || { note '操作已取消。'; continue; }
+        12)
+            note '仅卸载 SR 管理命令，运行中的节点保持不变。'
+            menu_confirm '是否卸载 SR 管理命令？' || { note '操作已取消。'; continue; }
             if uninstall_manager; then exit 0; fi ;;
         *) note '选项无效，请输入菜单中的数字。' ;;
     esac
