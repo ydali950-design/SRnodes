@@ -21,6 +21,24 @@ python3 /root/source/deploy/nodes/rust-deploy/tests/manager.py \
 
 输出只含检查类别；合成配置与后端调用记录保留在root私有结果目录，不进入Git。清理仅处理该次登记dev/inode的对象；若身份变化则保留现场并报告失败。
 
+## 批量添加回归
+
+`bootstrap.py` 增加真实PTY交互的批量流程：程序/Docker选择、空格/逗号列表、保序去重、100/101节点边界、非法ID、4096字节输入边界、取消确认、不完整输入、冲突参数及无终端拒绝。合成安装器验证每个节点收到准确的三行输入和 `--create-only`；密钥原始空白保留，终端输出、argv及环境中均不得出现密钥。整个批次只下载一次包；模拟普通失败继续、20跳过、130/143停止、输入和运行中Ctrl-C、进程组TERM以及直接向部署进程发送TERM，核对四类结果和未执行列表。下载失败不得执行任何节点。
+
+```bash
+python3 /root/source/deploy/nodes/rust-deploy/tests/bootstrap.py \
+  --script /root/source/deploy.sh \
+  --manager /root/source/deploy/nodes/rust-deploy/manage.sh \
+  --fixture /root/source/deploy/nodes/rust-runtime-acceptance/run.py \
+  --output /root/results/bootstrap-batch-new
+```
+
+该测试仍使用模拟下载及模拟安装器，要求下载入口的固定manager摘要与所传管理脚本一致。`manager.py` 另外覆盖菜单12的两种部署模式、取消/非法选择，以及菜单Ctrl-C和直接向SR父进程发送TERM后下层部署确实收到终止。
+
+真实安装由 `tests/run.py` 继续负责：首次通过 `--create-only` 成功安装；重复批量请求退出20，配置/DNS的inode和摘要、管理记录及实际运行实例保持不变；错误新密钥也在账户API预检前跳过。已有空目录、符号链接和普通文件均保持原样；与更新和旧容器替换的参数组合必须拒绝。程序和Docker分别在独立环境执行；这组断言不替代真实系统的测试结果。
+
+这些新增项目必须在授权隔离Linux环境运行，不在开发者本机运行。下方历史验收数量不包含本次新增项；本次是否通过以新的私有 `result.json` 为准。
+
 ## 真实安装接入
 
 `manager_real.py` 复用 `multi_instance.py` 的 `Harness`，在授权环境真实安装901/902，然后执行中文管理命令。程序和Docker分别使用独立、干净的隔离环境：

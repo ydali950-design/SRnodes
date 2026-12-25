@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import termios
 import time
 
 
@@ -69,6 +70,14 @@ CURL_FIXTURE = r'''
 gh() {
     builtin printf '%s\n' gh_called > "$SRNODES_TEST_GH_CALL"
     return 89
+}
+flock() {
+    if [[ ${SRNODES_TEST_REGISTER_WAIT-} == 1 && $# == 2 && $1 == -n &&
+          $(readlink -- "/proc/$BASHPID/fd/$2") == /usr/local/lib/srnodes-manager/register.lock ]]; then
+        builtin printf '%s\n' synthetic_registration_waiting >&3
+        sleep 1
+    fi
+    command flock "$@"
 }
 curl() {
     local argument limit destination url file duration api=0
@@ -136,7 +145,7 @@ curl() {
         cp -- "$SRNODES_TEST_ARCHIVE" "$destination"
     fi
 }
-export -f curl gh
+export -f curl gh flock
 exec /bin/bash "$@"
 '''
 
@@ -146,27 +155,49 @@ set -eu
 exec python3 "$SRNODES_TEST_RECORDER" "$@"
 '''
 
-RECORDER = '''import hashlib,json,os,pathlib,sys
+RECORDER = '''import hashlib,json,os,pathlib,signal,sys,time
 data=sys.stdin.buffer.read()
 lines=data.splitlines()
 key=lines[1] if len(lines)>1 else b''
 record={'args':sys.argv[1:],'stdin_sha256':hashlib.sha256(data).hexdigest(),
         'credential_in_environment':bool(key) and any(key in value.encode() for value in os.environ.values())}
-pathlib.Path(os.environ['SRNODES_TEST_RESULT']).write_text(json.dumps(record))
+target=pathlib.Path(os.environ['SRNODES_TEST_RESULT'])
+if '--create-only' in sys.argv:
+    node=lines[2].decode()
+    record['node']=node
+    record['credential_in_arguments']=bool(key) and any(key in value.encode() for value in sys.argv)
+    with target.open('a') as stream:
+        stream.write(json.dumps(record)+'\\n')
+    if os.environ.get('SRNODES_TEST_BATCH_HOLD')==node:
+        signal.signal(signal.SIGINT,lambda *_:sys.exit(130))
+        signal.signal(signal.SIGTERM,lambda *_:sys.exit(143))
+        print('synthetic_installer_waiting',file=sys.stderr,flush=True)
+        time.sleep(1)
+    code=json.loads(os.environ.get('SRNODES_TEST_BATCH_EXITS','{}')).get(node,0)
+else:
+    target.write_text(json.dumps(record))
+    code=0
 print('synthetic_installer_reached',file=sys.stderr)
+sys.exit(code)
 '''
 
 
-def interactive_run(command, env, inputs):
-    """Use a real controlling TTY, responding only to the three Chinese prompts."""
+def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_input=False):
+    """Use a real controlling TTY; secrets are supplied only after the hidden prompt."""
     pid, terminal = pty.fork()
     if pid == 0:
         try:
+            if raw_input:
+                attributes = termios.tcgetattr(0)
+                attributes[3] &= ~termios.ICANON
+                termios.tcsetattr(0, termios.TCSANOW, attributes)
             os.execvpe(command[0], command, env)
         except BaseException:
             os._exit(127)
     transcript = bytearray()
-    prompts = ("请输入站点 HTTPS 地址：", "请输入 API 密钥（输入不显示）：", "请输入节点 ID：")
+    if prompts is None:
+        prompts = ("请输入站点 HTTPS 地址：", "请输入 API 密钥（输入不显示）：", "请输入节点 ID：")
+    interrupted = False
     sent, status, eof = 0, None, False
     deadline = time.monotonic() + 45
     try:
@@ -187,6 +218,14 @@ def interactive_run(command, env, inputs):
                     while sent < len(prompts) and prompts[sent].encode() in transcript:
                         os.write(terminal, inputs[sent] + b"\n")
                         sent += 1
+                    if interrupt and not interrupted and interrupt[0].encode() in transcript:
+                        if interrupt[1] == "ctrl_c":
+                            os.write(terminal, b"\x03")
+                        elif interrupt[1] == "parent_term":
+                            os.kill(pid, signal.SIGTERM)
+                        else:
+                            os.killpg(pid, signal.SIGTERM if interrupt[1] == "term" else signal.SIGINT)
+                        interrupted = True
             if status is None:
                 reaped, value = os.waitpid(pid, os.WNOHANG)
                 if reaped:
@@ -194,6 +233,7 @@ def interactive_run(command, env, inputs):
             if eof and status is None:
                 time.sleep(0.02)
         require(sent == len(prompts), "chinese_tty_prompts")
+        require(not interrupt or interrupted, "tty_interrupt_reached")
         return subprocess.CompletedProcess(command, os.waitstatus_to_exitcode(status), b"", bytes(transcript))
     except BaseException:
         try:
@@ -246,6 +286,114 @@ def build_archive(path, variant):
     path.with_name(path.name + ".sha256").write_text(checksum + "  " + ARCHIVE + "\n")
 
 
+def batch_cases(output, command_prefix, base_env, key, result):
+    site = b"https://bootstrap.example.test"
+    secret = b"  " + key.encode() + b"  "
+    prompts = ("请输入站点 HTTPS 地址：", "请输入 API 密钥（输入不显示）：",
+               "请输入节点 ID 列表", "输入“确认”开始")
+    all_ids = [str(node) for node in range(1, 101)]
+    cases = [
+        {"name": "batch_program_deduplicates", "ids": "17,18 17,19", "nodes": ["17", "18", "19"]},
+        {"name": "batch_docker", "mode": "docker", "ids": "19,17", "nodes": ["19", "17"]},
+        {"name": "batch_partial_failure", "ids": "17 18 19", "nodes": ["17", "18", "19"],
+         "exits": {"18": 1}, "code": 1, "failed": ["18"]},
+        {"name": "batch_existing_skip", "ids": "17 18 19", "nodes": ["17", "18", "19"],
+         "exits": {"18": 20}, "skipped": ["18"]},
+        {"name": "batch_limit_100", "ids": " ".join(all_ids), "nodes": all_ids},
+        {"name": "batch_confirm_cancel", "ids": "17 18", "confirm": "取消", "nodes": [],
+         "pending": ["17", "18"], "downloads": []},
+        {"name": "batch_empty_site", "site": b"", "nodes": [], "steps": 1, "downloads": []},
+        {"name": "batch_empty_key", "secret": b"", "nodes": [], "steps": 2, "downloads": []},
+        {"name": "batch_empty_ids", "ids": "", "nodes": [], "steps": 3, "downloads": []},
+        {"name": "batch_download_failure", "ids": "17 18", "nodes": [], "code": 1,
+         "variant": "download", "pending": ["17", "18"], "downloads": ["manager_raw", ARCHIVE]},
+        {"name": "batch_non_terminal", "tty": False, "nodes": [], "code": 1, "downloads": []},
+        {"name": "batch_site_over_4096", "site": b"s" * 4097, "nodes": [], "steps": 1,
+         "raw_input": True, "code": 1, "downloads": []},
+        {"name": "batch_key_over_4096", "secret": b"k" * 4097, "nodes": [], "steps": 2,
+         "raw_input": True, "code": 1, "downloads": []},
+        {"name": "batch_ids_over_4096", "ids": "1 " * 2048 + "1", "nodes": [], "steps": 3,
+         "raw_input": True, "code": 1, "downloads": []},
+        {"name": "batch_key_exact_4096", "secret": b" " * (4096 - len(secret)) + secret,
+         "ids": "17", "nodes": ["17"], "raw_input": True},
+    ]
+    for invalid in ("0", "01", "2147483648", "17-19", "17;18", "17\t18", ", ,"):
+        cases.append({"name": "batch_invalid_ids_" + str(len(cases)), "ids": invalid,
+                      "steps": 3, "nodes": [], "code": 1, "downloads": []})
+    cases.append({"name": "batch_limit_101", "ids": " ".join(all_ids + ["101"]),
+                  "steps": 3, "nodes": [], "code": 1, "downloads": []})
+    for extra in (["--node-id", "17"], ["--version", "v0.1.2"], ["--replace-legacy"],
+                  ["--bind-ipv4", "127.0.0.1"], ["--bind-ipv6", "off"],
+                  ["--proxy-protocol", "required"], ["--batch-add"]):
+        cases.append({"name": "batch_conflict_" + str(len(cases)), "extra": extra,
+                      "steps": 0, "nodes": [], "code": 1, "downloads": []})
+    for code in (130, 143):
+        cases.append({"name": "batch_child_exit_" + str(code), "ids": "17 18 19",
+                      "nodes": ["17"], "exits": {"17": code}, "code": code,
+                      "failed": ["17"], "pending": ["18", "19"]})
+    for kind in ("ctrl_c", "term", "parent_term"):
+        code = 130 if kind == "ctrl_c" else 143
+        cases.append({"name": "batch_active_" + kind, "ids": "17 18 19", "nodes": ["17"],
+                      "hold": "17", "interrupt": ("synthetic_installer_waiting", kind),
+                      "code": code, "failed": [] if kind == "parent_term" else ["17"],
+                      "pending": ["18", "19"]})
+    for step in range(4):
+        cases.append({"name": "batch_input_ctrl_c_" + str(step), "ids": "17 18", "nodes": [],
+                      "steps": step, "interrupt": (prompts[step], "ctrl_c"), "code": 130,
+                      "downloads": [], **({"pending": ["17", "18"]} if step == 3 else {})})
+    for kind in ("ctrl_c", "term", "parent_term"):
+        cases.append({"name": "batch_register_" + kind, "ids": "17", "nodes": ["17"],
+                      "register_wait": True, "interrupt": ("synthetic_registration_waiting", kind),
+                      "code": 130 if kind == "ctrl_c" else 143})
+
+    for case in cases:
+        name = case["name"]
+        folder = output / name
+        folder.mkdir(mode=0o700)
+        archive = folder / ARCHIVE
+        build_archive(archive, "valid")
+        record, downloads = folder / "invocations.jsonl", folder / "downloads.txt"
+        env = dict(base_env)
+        env.update(SRNODES_TEST_ARCHIVE=str(archive), SRNODES_TEST_RESULT=str(record),
+                   SRNODES_TEST_DOWNLOADS=str(downloads), SRNODES_TEST_FAILURE=case.get("variant", "valid"),
+                   SRNODES_TEST_BATCH_EXITS=json.dumps(case.get("exits", {})),
+                   SRNODES_TEST_BATCH_HOLD=case.get("hold", ""),
+                   SRNODES_TEST_REGISTER_WAIT="1" if case.get("register_wait") else "0")
+        mode = case.get("mode", "program")
+        command = [*command_prefix, mode, "--batch-add", *case.get("extra", [])]
+        if case.get("tty", True):
+            inputs = [case.get("site", site), case.get("secret", secret),
+                      case.get("ids", "17").encode(), case.get("confirm", "确认").encode()]
+            steps = case.get("steps", 4)
+            completed = interactive_run(command, env, inputs[:steps], prompts[:steps], case.get("interrupt"),
+                                        case.get("raw_input", False))
+        else:
+            completed = subprocess.run(command, input=b"", env=env, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, timeout=45, check=False)
+        require(completed.returncode == case.get("code", 0), name + "_exit_status")
+        transcript = completed.stdout + completed.stderr
+        require(key.encode() not in transcript, name + "_credential_hidden")
+        records = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
+        require([item["node"] for item in records] == case["nodes"], name + "_serial_node_order")
+        for item in records:
+            data = site + b"\n" + case.get("secret", secret) + b"\n" + item["node"].encode() + b"\n"
+            require(item == {"node": item["node"], "args": [mode, "--create-only"],
+                             "stdin_sha256": hashlib.sha256(data).hexdigest(),
+                             "credential_in_environment": False, "credential_in_arguments": False},
+                    name + "_private_input_contract")
+        expected_downloads = case.get("downloads", ["manager_raw", ARCHIVE, ARCHIVE + ".sha256"])
+        require((downloads.read_text().splitlines() if downloads.exists() else []) == expected_downloads,
+                name + "_single_download")
+        if records or "pending" in case:
+            failed, skipped = case.get("failed", []), case.get("skipped", [])
+            success = [node for node in case["nodes"] if node not in failed and node not in skipped]
+            for label, ids in (("成功", success), ("失败", failed), ("跳过", skipped),
+                               ("未执行", case.get("pending", []))):
+                line = label + "（" + str(len(ids)) + "）：" + (" " + " ".join(ids) if ids else "无")
+                require(line.encode() in transcript, name + "_summary_" + label)
+        result["checks"].append({"name": name, "status": "passed", "exit_code": completed.returncode})
+
+
 def main():
     os.umask(0o077)
     output = None
@@ -267,6 +415,8 @@ def main():
         source = args.script.read_text()
         manager_commit = re.search(r"^manager_commit=([0-9a-f]{40})$", source, re.M)
         require(manager_commit is not None, "pinned_manager_commit")
+        default_version = re.search(r"^version=(v[0-9]+\.[0-9]+\.[0-9]+)$", source, re.M)
+        require(default_version is not None, "default_release_version")
         manager_sha = hashlib.sha256(args.manager.read_bytes()).hexdigest()
         require("manager_sha256=" + manager_sha + "\n" in source, "pinned_manager_digest")
         spec = importlib.util.spec_from_file_location("srnodes_bootstrap_fixture", args.fixture)
@@ -327,7 +477,7 @@ def main():
                        SRNODES_TEST_DOWNLOADS=str(downloads), SRNODES_TEST_GH_CALL=str(gh_call),
                        SRNODES_TEST_MANAGER=str(args.manager),
                        SRNODES_TEST_MANAGER_COMMIT=manager_commit.group(1),
-                       SRNODES_TEST_VERSION="v0.1.0" if name == "explicit_release_version" else "v0.1.2",
+                       SRNODES_TEST_VERSION="v0.1.0" if name == "explicit_release_version" else default_version.group(1),
                        GH_HOST="wrong-host.example.test")
             if name == "inherited_github_tokens":
                 env.update(GH_TOKEN="synthetic-unused-gh-token", GITHUB_TOKEN="synthetic-unused-github-token")
@@ -373,6 +523,8 @@ def main():
                                  "credential_in_environment": False}, name + "_arguments_or_stdin")
                 require(b"synthetic_installer_reached" in completed.stderr, name + "_installer_stderr")
             result["checks"].append({"name": name, "status": "passed", "exit_code": completed.returncode})
+        batch_cases(output, ["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
+                             "bootstrap-fixture", str(args.script)], env, key, result)
         require(hashlib.sha256(args.script.read_bytes()).hexdigest() == source_digest, "source_changed")
         require(not (CACHE / "bootstrap-traversal-marker").exists(), "archive_traversal")
         result["status"] = "passed"

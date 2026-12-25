@@ -17,6 +17,7 @@ usage() {
         '用法：bash deploy.sh（无参数默认独立程序/systemd 部署）' \
         '       bash deploy.sh --install-manager（只安装 SR 中文管理命令）' \
         '       bash deploy.sh program|docker [--version v0.1.2] [--node-id ID]' \
+        '       bash deploy.sh program|docker --batch-add（交互批量添加，最多100个节点）' \
         '       [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off]' \
         '       [--proxy-protocol off|required]' \
         '首次安装会依次询问站点地址、API 密钥和节点 ID，也支持三行私有标准输入。' \
@@ -47,12 +48,15 @@ mode=${1-program}
 [[ $mode == program || $mode == docker ]] || fail '部署模式无效，请用 --help 查看中文说明。'
 if (( $# > 0 )); then shift; fi
 version=v0.1.2
-requested_id= version_seen=0 replace_seen=0
+requested_id= version_seen=0 replace_seen=0 batch_add=0
 settings_count=0
 declare -A setting_seen=()
 install_args=("$mode")
 while (( $# )); do
     case $1 in
+        --batch-add)
+            [[ $batch_add == 0 ]] || fail '部署参数无效。'
+            batch_add=1; shift ;;
         --version)
             [[ $# -ge 2 && $version_seen == 0 && $2 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '部署参数无效。'
             version=$2; version_seen=1; shift 2 ;;
@@ -69,17 +73,95 @@ while (( $# )); do
     esac
 done
 [[ -z $requested_id || $settings_count == 0 ]] || fail '--node-id 仅复用已有配置，不能同时修改监听或 PROXY protocol 设置。'
+[[ $batch_add == 0 || ( -z $requested_id && $version_seen == 0 && $replace_seen == 0 && $settings_count == 0 ) ]] || fail '--batch-add 使用当前发布的默认设置，不能与版本、更新、替换或监听参数组合。'
 [[ $EUID == 0 ]] || fail '请使用 root 运行。'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail '仅支持 Linux amd64。'
+[[ $batch_add == 0 || ( -t 0 && -t 1 ) ]] || fail '批量添加需要交互终端。'
 for utility in curl stat mktemp mkdir chmod sha256sum tar awk; do
     command -v "$utility" >/dev/null || fail "缺少部署依赖：$utility。"
 done
 safe_directory /root || fail 'root 私有目录权限不安全。'
+
+# Batch state contains only node IDs and status. Credentials remain unexported
+# shell variables and are sent to the existing installer exclusively on stdin.
+batch_ids=() batch_success=() batch_failed=() batch_skipped=()
+batch_next=0 batch_cancelled=0 batch_summary_enabled=0
+input_site= input_key= input_node= input_nodes=
+export -n input_site input_key input_node input_nodes
+batch_summary() {
+    local label item
+    local -a values=()
+    builtin printf '\n%s\n' '========== 批量添加结果 ==========' >&3
+    for label in 成功 失败 跳过 未执行; do
+        case $label in
+            成功) values=("${batch_success[@]}") ;;
+            失败) values=("${batch_failed[@]}") ;;
+            跳过) values=("${batch_skipped[@]}") ;;
+            未执行) values=("${batch_ids[@]:batch_next}") ;;
+        esac
+        builtin printf '%s（%s）：' "$label" "${#values[@]}" >&3
+        if (( ${#values[@]} )); then
+            for item in "${values[@]}"; do builtin printf ' %s' "$item" >&3; done
+            builtin printf '\n' >&3
+        else builtin printf '%s\n' '无' >&3; fi
+    done
+}
+batch_finish() {
+    local code=$?
+    trap - EXIT
+    unset input_site input_key input_node input_nodes
+    if [[ $batch_summary_enabled == 1 ]]; then batch_summary; fi
+    exit "$code"
+}
+batch_read() {
+    local name=$1 hidden=$2
+    local -a options=(-r -n 4097)
+    [[ $hidden == 0 ]] || options+=(-s)
+    IFS= read "${options[@]}" "$name" <&"$tty_fd" || fail '输入已取消，未执行安装。'
+    [[ ${#input_site} -le 4096 && ${#input_key} -le 4096 && ${#input_nodes} -le 4096 ]] || fail '单项输入不得超过4096字节，未执行安装。'
+}
+if [[ $batch_add == 1 ]]; then
+    trap batch_finish EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    exec {tty_fd}<> /dev/tty || fail '无法打开交互终端。'
+    builtin printf '%s' '请输入站点 HTTPS 地址：' >&"$tty_fd"
+    batch_read input_site 0
+    [[ -n $input_site ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
+    builtin printf '%s' '请输入 API 密钥（输入不显示）：' >&"$tty_fd"
+    batch_read input_key 1
+    builtin printf '\n' >&"$tty_fd"
+    [[ -n $input_key ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
+    builtin printf '%s' '请输入节点 ID 列表（空格或英文逗号分隔，最多100个）：' >&"$tty_fd"
+    batch_read input_nodes 0
+    [[ -n $input_nodes ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
+    declare -A batch_seen=()
+    IFS=' ' read -r -a batch_parts <<< "${input_nodes//,/ }"
+    for input_node in "${batch_parts[@]}"; do
+        valid_id "$input_node" || fail '节点 ID 列表无效：请填写1至2147483647之间的整数，不使用前导零或区间。'
+        if [[ ! -v batch_seen[$input_node] ]]; then
+            (( ${#batch_ids[@]} < 100 )) || fail '每批最多100个不同节点，未执行安装。'
+            batch_seen[$input_node]=1; batch_ids+=("$input_node")
+        fi
+    done
+    (( ${#batch_ids[@]} )) || fail '节点 ID 列表不能为空，未执行安装。'
+    unset input_nodes input_node batch_parts batch_seen
+    batch_summary_enabled=1
+    builtin printf '将按 %s 模式依次添加 %s 个节点，已有节点跳过。\n节点 ID：' "$mode" "${#batch_ids[@]}" >&"$tty_fd"
+    builtin printf ' %s' "${batch_ids[@]}" >&"$tty_fd"
+    builtin printf '\n%s' '输入“确认”开始，其余输入取消：' >&"$tty_fd"
+    IFS= read -r -n 64 confirmation <&"$tty_fd" || fail '输入已取消，未执行安装。'
+    exec {tty_fd}>&-
+    [[ $confirmation == 确认 ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
+fi
 cache=/root/srnodes-releases
 if [[ ! -e $cache && ! -L $cache ]]; then mkdir -m 700 -- "$cache" || fail '无法创建私有下载目录。'; fi
 safe_directory "$cache" && [[ $(stat -c '%a' -- "$cache") == 700 ]] || fail '私有下载目录权限不安全。'
 stage=$(mktemp -d "$cache/release-$version.XXXXXXXX") || fail '无法创建私有下载目录。'
-trap 'unset input_site input_key input_node; fail "部署中断或失败，私有下载文件已保留。"' ERR INT TERM
+trap 'unset input_site input_key input_node input_nodes; fail "部署失败，私有下载文件已保留。"' ERR
+if [[ $batch_add == 0 ]]; then
+    trap 'unset input_site input_key input_node; fail "部署中断，私有下载文件已保留。"' INT TERM
+fi
 
 # Pin the management script independently of the unchanged runtime release.
 manager_commit=ce7285991af0acc0893699a2fa4ad10268f99397
@@ -165,6 +247,41 @@ for file in "${files[@]}"; do
     chmod 600 -- "$bundle/$file"
 done
 chmod 700 -- "$bundle/jz-node"
+
+run_batch() {
+    local code=0 result=0 node
+    trap 'batch_cancelled=130' INT
+    trap 'batch_cancelled=143' TERM
+    for node in "${batch_ids[@]}"; do
+        (( batch_cancelled == 0 )) || break
+        builtin printf '\n正在添加节点 %s（%s/%s）……\n' "$node" "$((batch_next + 1))" "${#batch_ids[@]}" >&3
+        if builtin printf '%s\n' "$input_site" "$input_key" "$node" | /bin/bash "$bundle/install.sh" "$mode" --create-only 2>&3; then code=0
+        else code=$?; fi
+        batch_next=$((batch_next + 1))
+        case $code in
+            0) batch_success+=("$node") ;;
+            20) batch_skipped+=("$node") ;;
+            130|143) batch_failed+=("$node"); batch_cancelled=$code ;;
+            *) batch_failed+=("$node"); result=1 ;;
+        esac
+        (( batch_cancelled == 0 )) || break
+    done
+    unset input_site input_key
+    if (( batch_cancelled != 0 )); then
+        builtin printf '%s\n' '批量添加已中断，后续节点未执行。' >&3
+        return "$batch_cancelled"
+    fi
+    if /bin/bash "$stage/manage.sh" --register 2>&3; then code=0; else code=$?; fi
+    (( batch_cancelled == 0 )) || return "$batch_cancelled"
+    [[ $code != 130 && $code != 143 ]] || return "$code"
+    [[ $code == 0 ]] || { builtin printf '%s\n' '节点处理结束，但 SR 管理命令注册失败；请用 --install-manager 重试。' >&3; return 1; }
+    builtin printf '%s\n' '批量添加结束。输入 SR 可打开中文管理菜单。' >&3
+    return "$result"
+}
+if [[ $batch_add == 1 ]]; then
+    if run_batch; then batch_result=0; else batch_result=$?; fi
+    exit "$batch_result"
+fi
 
 if [[ -z $requested_id && -t 0 ]]; then
     exec {tty_fd}<> /dev/tty || fail '无法打开交互终端，请通过私有标准输入提供三行配置。'

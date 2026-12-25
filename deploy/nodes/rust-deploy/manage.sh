@@ -472,8 +472,10 @@ list_nodes() (
     [[ $found == 1 ]] || note '尚未安装受管节点。'
 )
 download_deploy() (
-    local requested_mode=$1 requested_node=${2-} stage stage_inode script
+    local requested_mode=$1 requested_node=${2-} requested_action=${3-} stage stage_inode script code
+    local deploy_pid= cancelled=0
     [[ $requested_mode == program || $requested_mode == docker ]] || fail '部署模式无效。'
+    [[ -z $requested_action || ( $requested_action == batch && -z $requested_node ) ]] || fail '部署操作无效。'
     command -v curl >/dev/null || fail '缺少 curl，无法下载部署入口。'
     safe_chain /root || fail 'root 私有目录权限不安全。'
     stage=$(mktemp -d /root/srnodes-manager.XXXXXXXX) || fail '下载临时目录创建失败。'
@@ -482,8 +484,13 @@ download_deploy() (
         if [[ -d $stage && ! -L $stage && $(inode "$stage") == "$stage_inode" ]]; then rm -rf --one-file-system -- "$stage"; fi
     }
     trap cleanup_download EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    if [[ $requested_action == batch ]]; then
+        trap 'cancelled=130; [[ -z $deploy_pid ]] || kill -TERM "$deploy_pid" 2>/dev/null || :' INT
+        trap 'cancelled=143; [[ -z $deploy_pid ]] || kill -TERM "$deploy_pid" 2>/dev/null || :' TERM
+    else
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+    fi
     script=$stage/deploy.sh
     local -a options=(--disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https'
         --disallow-username-in-url --max-redirs 5 --connect-timeout 15 --max-time 60 --max-filesize 131072 --output "$script")
@@ -493,14 +500,48 @@ download_deploy() (
         curl "${options[@]}" --header 'Accept: application/vnd.github.raw+json' --url 'https://api.github.com/repos/ydali950-design/SRnodes/contents/deploy.sh?ref=main' </dev/null || fail '两个下载入口均失败，未执行安装。'
     fi
     private_file "$script" && [[ -s $script ]] && /bin/bash -n "$script" || fail '下载的部署脚本无效，未执行安装。'
+    (( cancelled == 0 )) || exit "$cancelled"
     if [[ -n $requested_node ]]; then
         # This subshell closes the validation lock before invoking the installer.
         (lock_node; read_node "$requested_node"; [[ $mode == "$requested_mode" ]] || fail '节点部署模式已变化。'; verify_backend) || fail '更新前节点身份复核失败。'
         /bin/bash "$script" "$requested_mode" --node-id "$requested_node" 2>&3 || fail '节点更新未完成，请查看上方原因。'
+    elif [[ $requested_action == batch ]]; then
+        # Wait on an asynchronous child so a signal to SR itself can be forwarded.
+        # Explicit stdin keeps the child's controlling terminal available.
+        /bin/bash "$script" "$requested_mode" --batch-add <&0 2>&3 &
+        deploy_pid=$!
+        if (( cancelled != 0 )); then kill -TERM "$deploy_pid" 2>/dev/null || :; fi
+        if wait "$deploy_pid"; then code=0; else code=$?; fi
+        if (( cancelled != 0 )); then
+            trap '' INT TERM
+            wait "$deploy_pid" 2>/dev/null || :
+            exit "$cancelled"
+        fi
+        deploy_pid=
+        [[ $code != 0 ]] || return 0
+        [[ $code != 130 && $code != 143 ]] || return "$code"
+        fail '批量添加未全部完成，请查看上方结果。'
     else
         /bin/bash "$script" "$requested_mode" 2>&3 || fail '节点安装未完成，请查看上方原因。'
     fi
 )
+
+batch_menu_deploy() {
+    local child= code=0 cancelled=0
+    trap 'cancelled=130; [[ -z $child ]] || kill -TERM "$child" 2>/dev/null || :' INT
+    trap 'cancelled=143; [[ -z $child ]] || kill -TERM "$child" 2>/dev/null || :' TERM
+    download_deploy "$1" '' batch <&0 &
+    child=$!
+    if (( cancelled != 0 )); then kill -TERM "$child" 2>/dev/null || :; fi
+    if wait "$child"; then code=0; else code=$?; fi
+    if (( cancelled != 0 )); then
+        trap '' INT TERM
+        wait "$child" 2>/dev/null || :
+        exit "$cancelled"
+    fi
+    trap - INT TERM
+    return "$code"
+}
 if (( $# > 0 )); then
     if [[ $# == 3 && $1 == 卸载节点 && $3 == 确认 ]]; then uninstall_node "$2"; exit $?; fi
     if [[ $# == 2 && $1 == 卸载管理命令 && $2 == 确认 ]]; then uninstall_manager; exit $?; fi
@@ -527,6 +568,7 @@ while true; do
     note '9. 更新当前节点'
     note '10. 卸载当前节点（保留配置和日志）'
     note '11. 卸载 SR 管理命令（保留运行中的节点）'
+    note '12. 批量添加节点'
     note '0. 退出'
     builtin printf '%s' '请输入选项：'
     IFS= read -r choice || { note ''; note '已退出 SR 管理菜单。'; exit 0; }
@@ -553,6 +595,15 @@ while true; do
             else node_action "$action" "$selected" || :; fi ;;
         7) download_deploy program || : ;;
         8) download_deploy docker || : ;;
+        12)
+            builtin printf '%s' '请选择部署模式：1. 独立程序  2. Docker（直接回车取消）：'
+            IFS= read -r input || { note ''; exit 0; }
+            case $input in
+                1) batch_menu_deploy program || : ;;
+                2) batch_menu_deploy docker || : ;;
+                '') note '操作已取消。' ;;
+                *) note '部署模式无效，未执行安装。' ;;
+            esac ;;
         11)
             builtin printf '%s' '仅卸载 SR 管理命令，运行中的节点保持不变。输入“确认”继续：'
             IFS= read -r confirmation || { note ''; exit 0; }

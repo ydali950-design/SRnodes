@@ -47,14 +47,17 @@ safe_file() {
 private_file() { safe_file "$1" && [[ $(stat -c '%a' -- "$1") == 600 ]]; }
 
 mode=${1-}
-[[ $mode == program || $mode == docker ]] || fail '用法错误：install.sh program|docker [--node-id ID] [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol off|required]'
+[[ $mode == program || $mode == docker ]] || fail '用法错误：install.sh program|docker [--node-id ID] [--create-only] [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol off|required]'
 shift
-requested_id= replace_legacy=0
+requested_id= replace_legacy=0 create_only=0 creation_skipped=0
 declare -A setting_seen=()
 configure_args=()
 configure_count=0
 while (( $# )); do
     case $1 in
+        --create-only)
+            [[ $create_only == 0 ]] || fail '参数无效。'
+            create_only=1; shift ;;
         --node-id)
             [[ -z $requested_id && $# -ge 2 ]] || fail '参数无效。'
             valid_id "$2" || fail '参数无效。'
@@ -70,6 +73,7 @@ while (( $# )); do
     esac
 done
 [[ -z $requested_id || $configure_count == 0 ]] || fail '--node-id 仅复用已确认配置，不能同时修改监听或 PROXY protocol 设置。'
+[[ $create_only == 0 || ( -z $requested_id && $replace_legacy == 0 ) ]] || fail '--create-only 仅用于首次配置，不能更新或替换已有节点。'
 [[ $EUID == 0 ]] || fail '必须以 root 运行。'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail '仅支持 Linux amd64。'
 for utility in stat realpath dirname readlink sha256sum cmp ln mv mkdir chmod cp rm mktemp flock timeout sleep; do
@@ -216,7 +220,7 @@ finish() {
             rm -rf --one-file-system -- "$transaction"
         fi
     fi
-    if [[ $code != 0 && $rollback_failed == 0 ]]; then note '安装失败；已有配置和原实例已保留。'; fi
+    if [[ $code != 0 && $rollback_failed == 0 && $creation_skipped == 0 ]]; then note '安装失败；已有配置和原实例已保留。'; fi
     exit "$code"
 }
 trap finish EXIT
@@ -240,6 +244,13 @@ else
     [[ $node_id == "$requested_id" ]] || fail '配置节点身份不匹配。'
 fi
 config_dir=$base/$node_id
+# This decision is made while holding deploy.lock, after decoding the real
+# configuration identity and before touching the node directory or remote API.
+if [[ $create_only == 1 ]] && present "$config_dir"; then
+    creation_skipped=1
+    note '节点配置目录已存在，已跳过；未修改已有节点。'
+    exit 20
+fi
 make_private "$config_dir" || fail '节点配置目录权限不安全。'
 config=$config_dir/config.json
 managed=$config_dir/managed

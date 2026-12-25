@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import signal
 import shutil
 import socket
 import stat
@@ -80,7 +81,7 @@ export -f timeout curl
 exec /bin/bash "$@"
 '''
 
-BACKEND = r'''import json,os,pathlib,sys
+BACKEND = r'''import json,os,pathlib,signal,sys,time
 path=pathlib.Path(os.environ['SR_MANAGER_STATE'])
 state=json.loads(path.read_text())
 args=sys.argv[1:]
@@ -102,10 +103,16 @@ if args[0]=='curl':
         done(code=22)
     assert args[args.index('--header')+1]=='Accept: application/vnd.github.raw+json'
     assert url=='https://api.github.com/repos/ydali950-design/SRnodes/contents/deploy.sh?ref=main'
-    out.write_text('#!/bin/bash\npython3 "$SR_MANAGER_BACKEND" install "$@"\n')
+    out.write_text('#!/bin/bash\nexec python3 "$SR_MANAGER_BACKEND" install "$@"\n')
     done()
 if args[0]=='install':
     state['installer_args']=args[1:]
+    if state.get('batch_wait') and '--batch-add' in args:
+        path.write_text(json.dumps(state))
+        signal.signal(signal.SIGTERM, lambda *_: done('synthetic_batch_cancelled',143))
+        print('synthetic_batch_waiting',flush=True)
+        time.sleep(1)
+        state['installer_continued']=True
     done('synthetic_installer_reached')
 assert args[0]=='--kill-after=2s' and args[1].endswith('s')
 args=args[2:]
@@ -255,33 +262,57 @@ class Harness:
     def state_value(self, key):
         return json.loads(self.state.read_text())[key]
 
-    def menu(self, steps):
+    def menu(self, steps, interrupt=None, expected=0):
         pid, fd = pty.fork()
         if pid == 0:
             os.execve('/bin/bash', ['/bin/bash', '--noprofile', '--norc', '-c', WRAPPER,
                                    'manager-fixture', str(self.args.script)], self.env)
         output = bytearray()
+        transcript = bytearray()
+        interrupted = False
         try:
             for marker, answer in steps:
                 deadline = time.monotonic() + 15
                 while marker.encode() not in output:
                     require(time.monotonic() < deadline, 'pty_prompt_timeout')
                     if select.select([fd], [], [], 0.2)[0]:
-                        output.extend(os.read(fd, 65536))
+                        chunk = os.read(fd, 65536)
+                        output.extend(chunk)
+                        transcript.extend(chunk)
                 os.write(fd, answer)
                 output.clear()
             deadline = time.monotonic() + 15
             while True:
                 child, status = os.waitpid(pid, os.WNOHANG)
                 if child:
-                    require(os.waitstatus_to_exitcode(status) == 0, 'pty_exit_status')
+                    while select.select([fd], [], [], 0)[0]:
+                        try:
+                            chunk = os.read(fd, 65536)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        transcript.extend(chunk)
+                    require(os.waitstatus_to_exitcode(status) == expected, 'pty_exit_status')
+                    require(not interrupt or interrupted, 'pty_interrupt_reached')
+                    require(not interrupt or b'synthetic_batch_cancelled' in transcript,
+                            'pty_child_cancellation_observed')
+                    require(self.secret.encode() not in transcript, 'menu_configuration_leaked')
                     return
                 require(time.monotonic() < deadline, 'pty_exit_timeout')
                 if select.select([fd], [], [], 0.2)[0]:
                     try:
-                        output.extend(os.read(fd, 65536))
+                        chunk = os.read(fd, 65536)
+                        output.extend(chunk)
+                        transcript.extend(chunk)
                     except OSError:
                         pass
+                if interrupt and not interrupted and b'synthetic_batch_waiting' in output:
+                    if interrupt == 'ctrl_c':
+                        os.write(fd, b'\x03')
+                    else:
+                        os.kill(pid, signal.SIGTERM)
+                    interrupted = True
         finally:
             os.close(fd)
             try:
@@ -406,6 +437,23 @@ class Harness:
         self.check('interactive_stop_cancel_preserved', self.state_value('901') == 'active')
         self.menu([('请输入选项：', b'7\n'), ('请输入选项：', b'0\n')])
         self.check('download_fallback_install_program', self.state_value('installer_args') == ['program'])
+        for choice, mode in ((b'1\n', 'program'), (b'2\n', 'docker')):
+            self.patch_state(installer_args=[])
+            self.menu([('请输入选项：', b'12\n'), ('请选择部署模式：', choice),
+                       ('请输入选项：', b'0\n')])
+            self.check('batch_menu_' + mode,
+                       self.state_value('installer_args') == [mode, '--batch-add'])
+        for choice, name in ((b'\n', 'cancel'), (b'3\n', 'invalid')):
+            self.patch_state(installer_args=[])
+            self.menu([('请输入选项：', b'12\n'), ('请选择部署模式：', choice),
+                       ('请输入选项：', b'0\n')])
+            self.check('batch_menu_' + name + '_does_not_install', self.state_value('installer_args') == [])
+        for kind, expected in (('ctrl_c', 130), ('parent_term', 143)):
+            self.patch_state(batch_wait=True, installer_continued=False, installer_args=[])
+            self.menu([('请输入选项：', b'12\n'), ('请选择部署模式：', b'1\n')],
+                      interrupt=kind, expected=expected)
+            self.check('batch_menu_' + kind + '_stops_child', not self.state_value('installer_continued'))
+        self.patch_state(batch_wait=False)
         self.patch_state(download='fail', installer_args=[])
         self.menu([('请输入选项：', b'7\n'), ('请输入选项：', b'0\n')])
         self.check('failed_download_never_executes', self.state_value('installer_args') == [])

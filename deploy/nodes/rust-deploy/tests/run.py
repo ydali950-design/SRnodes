@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real, isolated installation tests. Importing this module starts nothing."""
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -545,14 +546,14 @@ class Harness:
         self.save()
 
     def install(self, name, by_id=False, expected=0, mode=None, bundle=None, wrong_token=False,
-                legacy=False, extra_options=(), omit_listener_options=False):
+                legacy=False, extra_options=(), omit_listener_options=False, node="901"):
         args = ["/bin/bash", (bundle or self.bundle) / "install.sh", mode or self.args.mode]
         data = None
         if by_id:
-            args += ["--node-id", "901"]
+            args += ["--node-id", node]
         else:
             token = self.fixture.secret() if wrong_token else self.fixture.api_key
-            data = (self.fixture.url + "\n" + token + "\n901\n").encode()
+            data = (self.fixture.url + "\n" + token + "\n" + node + "\n").encode()
             if self.args.listener_options and not omit_listener_options:
                 args += ["--bind-ipv4", "127.0.0.1", "--bind-ipv6", "off",
                          "--proxy-protocol", "off"]
@@ -563,7 +564,10 @@ class Harness:
         self.diagnostic_monitors.append(monitor)
         monitor.start()
         try:
-            return self.command(name, args, data=data, expected=expected, seconds=150, log=True)
+            result = self.command(name, args, data=data, expected=expected, seconds=150, log=True)
+            if "--create-only" in extra_options and expected is not None:
+                require(result[0].returncode == expected, name + "_exact_create_only_exit")
+            return result
         finally:
             stopped = monitor.stop()
             summary = monitor.summary if stopped else {"operation": name, "directory": monitor.folder.name,
@@ -716,6 +720,74 @@ class Harness:
     def negative_cases(self):
         self.phase = "idempotence"
         before = self.snapshot()
+        response, _ = self.install("create_only_existing", expected=20,
+                                   extra_options=("--create-only",))
+        require("节点配置目录已存在，已跳过；未修改已有节点。".encode() in response.stderr
+                and "安装失败".encode() not in response.stderr, "create_only_skip_message")
+        self.same_instance(before, "create_only_preserves_config_dns_and_running_instance")
+        self.install("create_only_wrong_token", expected=20, wrong_token=True,
+                     extra_options=("--create-only",))
+        self.same_instance(before, "create_only_skips_before_api_authentication")
+        self.install("create_only_node_id_rejected", by_id=True, expected=1,
+                     extra_options=("--create-only",))
+        self.same_instance(before, "create_only_never_enters_update_path")
+        if self.args.mode == "docker":
+            self.install("create_only_legacy_rejected", legacy=True, expected=1,
+                         extra_options=("--create-only",))
+            self.same_instance(before, "create_only_never_enters_legacy_replacement")
+        residue = CONFIG_ROOT / "902"
+        require(not residue.exists() and not residue.is_symlink(), "create_only_residue_path_absent")
+        lock_path = CONFIG_ROOT / "deploy.lock"
+        safe_path(lock_path)
+        lock_identity = identity(lock_path)
+        start = self.fixture.mark()
+        with lock_path.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require(identity(lock_path) == lock_identity, "create_only_lock_identity")
+            response, _ = self.install("create_only_lock_busy", expected=1, node="902", wrong_token=True,
+                                       extra_options=("--create-only",))
+            require("已有安装正在进行。".encode() in response.stderr and not present(residue),
+                    "create_only_busy_lock_precedes_new_directory")
+            residue.mkdir(mode=0o700)
+            old_identity = identity(residue)
+        try:
+            self.install("create_only_after_lock_release", expected=20, node="902", wrong_token=True,
+                         extra_options=("--create-only",))
+            require(identity(residue) == old_identity and list(residue.iterdir()) == [],
+                    "create_only_rechecks_existing_directory_after_lock")
+            self.check("create_only_lock_and_skip_make_no_account_requests",
+                       all(event["contract"] for event in self.fixture.event_list("request", start)))
+            self.same_instance(before, "create_only_lock_interleaving_preserves_running_node")
+        finally:
+            require(identity(residue) == old_identity, "create_only_lock_residue_cleanup_identity")
+            residue.rmdir()
+        for kind in ("directory", "symlink", "file"):
+            if kind == "directory":
+                residue.mkdir(mode=0o700)
+            elif kind == "symlink":
+                residue.symlink_to(self.output / "absent-residue-target")
+            else:
+                private_write(residue, b"synthetic retained state\n")
+            old_identity = identity(residue)
+            try:
+                self.install("create_only_residue_" + kind, expected=20, node="902",
+                             extra_options=("--create-only",))
+                require(identity(residue) == old_identity, "create_only_residue_identity")
+                if kind == "directory":
+                    require(list(residue.iterdir()) == [], "create_only_residue_directory_unchanged")
+                elif kind == "symlink":
+                    require(os.readlink(residue) == str(self.output / "absent-residue-target"),
+                            "create_only_residue_link_unchanged")
+                else:
+                    require(residue.read_bytes() == b"synthetic retained state\n",
+                            "create_only_residue_file_unchanged")
+                self.same_instance(before, "create_only_" + kind + "_preserves_existing_node")
+            finally:
+                require(identity(residue) == old_identity, "create_only_residue_cleanup_identity")
+                if kind == "directory":
+                    residue.rmdir()
+                else:
+                    residue.unlink()
         self.install("same_stdin")
         self.same_instance(before, "same_stdin_does_not_restart_or_change_config")
         self.install("same_node_id", by_id=True)
@@ -996,7 +1068,7 @@ class Harness:
         self.baseline()
         self.setup()
         self.phase = "first_install"
-        self.install("first_install")
+        self.install("first_install", extra_options=("--create-only",))
         health = self.health()
         self.check("first_install_healthy", health=health)
         self.phase = "installed_permissions"
