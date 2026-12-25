@@ -14,7 +14,8 @@ exec 2>/dev/null
 fail() { builtin printf '%s\n' "$1" >&3; exit 1; }
 usage() {
     builtin printf '%s\n' \
-        'Usage: bash deploy.sh program|docker [--version v0.1.1] [--node-id ID]' \
+        'Usage: bash deploy.sh (no arguments defaults to program deployment)' \
+        '       bash deploy.sh program|docker [--version v0.1.1] [--node-id ID]' \
         '       [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off]' \
         '       [--proxy-protocol off|required]' \
         'Initial installation reads three private stdin lines, or prompts on a terminal.' \
@@ -39,9 +40,9 @@ valid_id() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( 10#$1 <= 2147483647 )); }
 
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
 [[ ${BASH_VERSINFO[0]} -gt 4 || ( ${BASH_VERSINFO[0]} == 4 && ${BASH_VERSINFO[1]} -ge 3 ) ]] || fail 'Bash 4.3 or newer is required.'
-mode=${1-}
+mode=${1-program}
 [[ $mode == program || $mode == docker ]] || fail 'Invalid deployment mode; use --help.'
-shift
+if (( $# > 0 )); then shift; fi
 version=v0.1.1
 requested_id= version_seen=0 replace_seen=0
 settings_count=0

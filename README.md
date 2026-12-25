@@ -19,13 +19,19 @@ cd SRnodes
 
 目标系统需要 Linux amd64、root、Bash 4.3+、curl 7.61+、系统 CA 证书、GNU tar/awk/coreutils、GNU diffutils（提供 cmp）和 util-linux（提供 flock）。拉取源码需要 Git。程序模式需要 systemd 235+；Docker 模式需要已安装且可用的本机 Docker Engine。脚本不安装这些依赖。
 
-在 root 会话克隆源码，再二选一执行：
+在 root 会话中一键执行，无参数默认独立程序/systemd 部署：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/ydali950-design/SRnodes/main/deploy.sh)
+```
+
+Docker 部署在命令末尾加 `docker`。也可以克隆源码后执行：
 
 ```bash
 umask 077
 git clone https://github.com/ydali950-design/SRnodes.git /root/SRnodes
 cd /root/SRnodes
-bash ./deploy.sh program
+bash ./deploy.sh
 # 或：
 bash ./deploy.sh docker
 ```

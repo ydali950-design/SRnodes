@@ -10,12 +10,20 @@
 
 仓库根目录 `deploy.sh` 是公开 Release 的匿名 HTTPS 下载入口，默认固定发布 `v0.1.1`，仓库固定为 `ydali950-design/SRnodes`。它使用 curl，不需要 GitHub CLI、GitHub 登录或 Token；不接受 Token 参数，也不要把 Token 填入脚本。
 
+无参数默认独立程序/systemd 部署，在 root 会话执行：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/ydali950-design/SRnodes/main/deploy.sh)
+```
+
+Docker 部署在命令末尾加 `docker`。需要其他选项时，继续显式指定 `program` 或 `docker`。也可以克隆源码后执行：
+
 ```bash
 # 在 root 会话中执行，无需 GitHub 登录。
 umask 077
 git clone https://github.com/ydali950-design/SRnodes.git /root/SRnodes
 cd /root/SRnodes
-bash ./deploy.sh program
+bash ./deploy.sh
 # 或部署 Docker 实例：
 bash ./deploy.sh docker
 ```

@@ -177,6 +177,9 @@ def main():
         key = secrets.token_hex(24)
         data = ("https://bootstrap.example.test\n" + key + "\n17\n").encode()
         cases = [
+            ("default_program", "valid", [], data, True),
+            ("invalid_mode", "valid", ["invalid"], data, False),
+            ("empty_mode", "valid", [""], data, False),
             ("initial_options", "valid", ["program", "--bind-ipv4", "127.0.0.2",
                 "--bind-ipv6", "off", "--proxy-protocol", "required"], data, True),
             ("upgrade_without_credentials", "valid", ["docker", "--node-id", "17"], b"", True),
@@ -221,7 +224,8 @@ def main():
             require(key.encode() not in completed.stdout + completed.stderr, name + "_credential_output")
             require(not gh_call.exists(), name + "_github_cli_not_used")
             expected_downloads = [ARCHIVE, ARCHIVE + ".sha256"]
-            if name in ("node_id_settings_conflict", "duplicate_option", "version_path_rejected"):
+            if name in ("invalid_mode", "empty_mode", "node_id_settings_conflict",
+                        "duplicate_option", "version_path_rejected"):
                 expected_downloads = []
             elif variant == "download":
                 expected_downloads = [ARCHIVE]
@@ -229,7 +233,7 @@ def main():
                     name + "_anonymous_download_contract")
             if success:
                 item = json.loads(record.read_text())
-                installer_arguments = ["program"] if name == "explicit_release_version" else arguments
+                installer_arguments = ["program"] if name in ("default_program", "explicit_release_version") else arguments
                 require(item == {"args": installer_arguments, "stdin_sha256": hashlib.sha256(stdin).hexdigest(),
                                  "credential_in_environment": False}, name + "_arguments_or_stdin")
                 require(b"synthetic_installer_reached" in completed.stderr, name + "_installer_stderr")
