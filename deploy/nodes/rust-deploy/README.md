@@ -8,7 +8,7 @@
 
 ## GitHub 一键下载部署
 
-仓库根目录 `deploy.sh` 是公开 Release 的匿名 HTTPS 下载入口，默认固定发布 `v0.1.1`，仓库固定为 `ydali950-design/SRnodes`。它使用 curl，不需要 GitHub CLI、GitHub 登录或 Token；不接受 Token 参数，也不要把 Token 填入脚本。
+仓库根目录 `deploy.sh` 是公开 Release 的匿名 HTTPS 下载入口，默认固定发布 `v0.1.2`，仓库固定为 `ydali950-design/SRnodes`。它使用 curl，不需要 GitHub CLI、GitHub 登录或 Token；不接受 Token 参数，也不要把 Token 填入脚本。此发布复用已验收的原始安装包，内部程序版本仍为0.1.1，准确源码和程序身份以 Release 的提交及SHA256为准。
 
 无参数默认独立程序/systemd 部署，在 root 会话执行：
 

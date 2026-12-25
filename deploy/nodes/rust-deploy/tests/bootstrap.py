@@ -327,7 +327,7 @@ def main():
                        SRNODES_TEST_DOWNLOADS=str(downloads), SRNODES_TEST_GH_CALL=str(gh_call),
                        SRNODES_TEST_MANAGER=str(args.manager),
                        SRNODES_TEST_MANAGER_COMMIT=manager_commit.group(1),
-                       SRNODES_TEST_VERSION="v0.1.0" if name == "explicit_release_version" else "v0.1.1",
+                       SRNODES_TEST_VERSION="v0.1.0" if name == "explicit_release_version" else "v0.1.2",
                        GH_HOST="wrong-host.example.test")
             if name == "inherited_github_tokens":
                 env.update(GH_TOKEN="synthetic-unused-gh-token", GITHUB_TOKEN="synthetic-unused-github-token")

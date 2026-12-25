@@ -36,7 +36,9 @@ bash ./deploy.sh
 bash ./deploy.sh docker
 ```
 
-脚本默认匿名下载固定版本 `v0.1.1`，校验摘要和归档成员后安装。下载忽略 `.curlrc`，不使用 GitHub Token，仅允许 HTTPS 及 HTTPS 重定向，并限制超时和文件大小。终端会询问站点 HTTPS 根地址、API key（隐藏输入）和节点 ID；也兼容三行私有 stdin。凭据不进入命令参数或环境，下载包保存在 `/root/srnodes-releases/` 下0700私有目录。包内包含静态程序、CA、Dockerfile 和安装脚本，无需编译或拉取基础镜像。
+脚本默认匿名下载固定版本 `v0.1.2`，校验摘要和归档成员后安装。下载忽略 `.curlrc`，不使用 GitHub Token，仅允许 HTTPS 及 HTTPS 重定向，并限制超时和文件大小。终端会询问站点 HTTPS 根地址、API key（隐藏输入）和节点 ID；也兼容三行私有 stdin。凭据不进入命令参数或环境，下载包保存在 `/root/srnodes-releases/` 下0700私有目录。包内包含静态程序、CA、Dockerfile 和安装脚本，无需编译或拉取基础镜像。
+
+`v0.1.2` 发布 DNS 配置、TCP 竞争拨号和连接开销优化，复用已完成真机验收的原始安装包；程序内部 `--version` 仍显示 `0.1.1`。以 Release 中的源码提交和 SHA256 识别产物，程序摘要为 `f445f485ad7723e31254834b033675f1872ff52aafccb0b13efac303072b8146`。该包内说明保留构建时的默认版本文字，在线一键入口以本仓库 `main` 的 `deploy.sh` 为准。
 
 ## SR 中文管理菜单
 
