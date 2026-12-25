@@ -359,6 +359,30 @@ impl SessionContext {
         Ok(self.view.config.policy.allows_tcp(self.peer.ip(), target)
             && self.user.config.policy.allows_tcp(self.peer.ip(), target))
     }
+    /// The listener view and its applicable user rates are immutable for this
+    /// session. Callers may cache this choice, but must still check account and
+    /// listener cancellation at every processing and socket boundary.
+    pub fn throttle_is_unlimited(&self, upload: bool) -> Result<bool, TransportError> {
+        let listener = if upload {
+            &self.view.listener_rates.upload
+        } else {
+            &self.view.listener_rates.download
+        };
+        if self.view.config.mode == MultiUserMode::Ordinary {
+            return Ok(listener.is_unlimited());
+        }
+        let rates = self
+            .view
+            .user_rates
+            .get(&self.user.config.id)
+            .ok_or(TransportError::Identity)?;
+        let user = if upload {
+            &rates.upload
+        } else {
+            &rates.download
+        };
+        Ok(listener.is_unlimited() && user.is_unlimited())
+    }
     /// Upload throttles actual client wire reads; download throttles target reads.
     /// These debts never become accounting counters.
     pub async fn throttle(&self, bytes: usize, upload: bool) -> Result<(), TransportError> {

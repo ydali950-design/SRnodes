@@ -34,6 +34,12 @@ impl TcpRateLimiter {
         })
     }
 
+    /// Immutable configuration only; this does not authorize any I/O or bypass
+    /// the caller's cancellation and input-size checks.
+    pub fn is_unlimited(&self) -> bool {
+        self.rate == 0.0
+    }
+
     /// Call once for each already-read block before forwarding it. As in the
     /// old isExceed()+add(), the prior debt gates admission, then this block is
     /// added. The first block can burst beyond the one-second threshold.

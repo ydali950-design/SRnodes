@@ -125,7 +125,10 @@ fn pump(
                 write,
                 target,
                 Queue::default(),
-                initial,
+                tcp::ClientInput {
+                    payload: initial,
+                    buffer: vec![0; STREAM_BUFFER],
+                },
                 &context,
             ))
             .await
@@ -275,7 +278,10 @@ async fn target_half_close_discards_only_sendback_and_keeps_same_decode_upload()
                     write,
                     relay_target,
                     Queue::default(),
-                    Vec::new(),
+                    tcp::ClientInput {
+                        payload: Vec::new(),
+                        buffer: vec![0; STREAM_BUFFER],
+                    },
                     &session,
                 ))
                 .await
@@ -1076,3 +1082,6 @@ mod proxy_tests;
 
 #[path = "diagnostic_tests.rs"]
 mod diagnostic_tests;
+
+#[path = "fast_path_tests.rs"]
+mod fast_path_tests;

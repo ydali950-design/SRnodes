@@ -43,6 +43,11 @@ async fn cancellation_does_not_hold_debt_mutex_or_charge_waiting_chunk() {
 #[tokio::test]
 async fn zero_is_unlimited_but_cancellation_and_input_limit_still_apply() {
     let limiter = TcpRateLimiter::new(0.0).unwrap();
+    assert!(limiter.is_unlimited());
+    assert!(TcpRateLimiter::new(-0.0).unwrap().is_unlimited());
+    assert!(!TcpRateLimiter::new(f64::MIN_POSITIVE)
+        .unwrap()
+        .is_unlimited());
     let cancel = CancellationToken::new();
     for _ in 0..100 {
         limiter.wait_for(MAX_DECODE_BUFFER, &cancel).await.unwrap();

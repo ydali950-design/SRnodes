@@ -110,6 +110,7 @@ pub async fn run_connection(
         )),
     )
     .await?;
+    drop(initial.audit);
     located(ConnectionStage::TcpSetup, async { context.record_alive() }).await?;
     match initial.header.connect_type {
         ConnectType::Tcp => {
@@ -131,13 +132,17 @@ pub async fn run_connection(
                     client_write,
                     target,
                     output,
-                    initial.payload,
+                    tcp::ClientInput {
+                        payload: initial.payload,
+                        buffer: initial.wire,
+                    },
                     &context,
                 )),
             )
             .await
         }
         ConnectType::UdpOverTcp => {
+            drop(initial.wire);
             located(
                 ConnectionStage::UdpRelay,
                 context.guard(udp::drive(
@@ -171,13 +176,14 @@ struct Initial {
     header: TargetHeader,
     payload: Vec<u8>,
     audit: Vec<u8>,
+    wire: Vec<u8>,
 }
 
-async fn handshake(
+async fn handshake<C: Codec>(
     client: &mut OwnedReadHalf,
     writer: &mut TcpDownload,
     output: &mut Queue,
-    codec: &mut SessionCodec,
+    codec: &mut C,
     view: Arc<ListenerView>,
     services: Arc<Services>,
     peer: SocketAddr,
@@ -193,6 +199,7 @@ async fn handshake(
                 header,
                 payload,
                 audit,
+                wire,
             });
         }
         let read = guarded(&view, context.as_ref(), async {
@@ -207,7 +214,7 @@ async fn handshake(
             if !received_input {
                 return Err(TransportError::EmptyInput);
             }
-            codec.finish_input()?;
+            codec.finish()?;
             return Err(TransportError::Header);
         }
         received_input = true;
