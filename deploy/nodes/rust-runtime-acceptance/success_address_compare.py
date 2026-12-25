@@ -69,6 +69,15 @@ def measurement_failures(evidence, label):
     return failures
 
 
+def processes_exited_cleanly(result):
+    expected = result["address_memory"].get("started_process_names", [])
+    processes = result.get("processes", [])
+    return (len(expected) == len(set(expected)) == 2 and len(processes) == 2
+            and {process["name"] for process in processes} == set(expected)
+            and all(type(process["exit_code"]) is int and process["exit_code"] == 0
+                    for process in processes))
+
+
 def comparison_result(rounds, interrupted=False):
     """Fail closed on missing rounds, failed samples, cleanup, or absent benefit."""
     checks = []
@@ -86,6 +95,8 @@ def comparison_result(rounds, interrupted=False):
         evidence = result["address_memory"]
         check("round_" + str(index + 1) + "_successful_and_clean",
               result["status"] == "passed" and result.get("cleanup_completed") is True)
+        check("round_" + str(index + 1) + "_runtime_and_mihomo_exit_zero",
+              processes_exited_cleanly(result))
         failures = measurement_failures(evidence, item["label"])
         check("round_" + str(index + 1) + "_measurement_evidence", not failures)
         for name in PHASES:
@@ -236,7 +247,10 @@ def compare_round(binary, client, output, label):
             for stream in reservation:
                 stream.close()
         runtime_pid = launch_runtime(fixture, "runtime")
-        client_pid = fixture.start_client("success-address", fixture.rows[0])["process"].pid
+        client_process = fixture.start_client("success-address", fixture.rows[0])["process"]
+        client_pid = client_process.pid
+        evidence["started_process_names"] = [name for name, process in fixture.processes
+                                             if process is fixture.runtime or process is client_process]
         seen, payloads = set(), set()
         for domain, (name, _) in names.items():
             run_phase(fixture, evidence, name, domain, port, seen, payloads)
@@ -259,6 +273,10 @@ def compare_round(binary, client, output, label):
         old_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
             cleanup_fixture(fixture, servers)
+            try:
+                fixture.check("runtime_and_mihomo_exit_zero", processes_exited_cleanly(fixture.result))
+            except Exception:
+                fixture.result["status"] = "failed"
             try:
                 if blocker is not None:
                     blocker.close()

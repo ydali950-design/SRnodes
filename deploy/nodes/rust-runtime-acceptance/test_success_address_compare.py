@@ -23,8 +23,10 @@ def complete_rounds():
                                 "payload_sha256": hashlib.sha256(
                                     f"{number}-{name}-{index}".encode()).hexdigest()})
             phases[name] = {"samples": samples, "wall_seconds": 5.0}
+        names = ["runtime", "client-success-address-1"]
         rounds.append({"label": label, "result": {"status": "passed", "cleanup_completed": True,
-                       "address_memory": {"phases": phases}}})
+                       "processes": [{"name": name, "exit_code": 0} for name in names],
+                       "address_memory": {"phases": phases, "started_process_names": names}}})
     return rounds
 
 
@@ -105,6 +107,22 @@ class AddressComparisonTests(unittest.TestCase):
         self.assertEqual(comparison_result(rounds[:3])["status"], "failed")
         self.assertEqual(comparison_result(rounds, interrupted=True)["status"], "failed")
         self.assertEqual(comparison_result([])["status"], "failed")
+
+    def test_cleanup_true_cannot_hide_nonzero_missing_or_unreaped_process_exit(self):
+        for name in ("runtime", "client-success-address-1"):
+            for code in (1, -15, None):
+                rounds = complete_rounds()
+                result = rounds[1]["result"]
+                for process in result["processes"]:
+                    if process["name"] == name:
+                        process["exit_code"] = code
+                with self.subTest(name=name, code=code):
+                    self.assertTrue(result["cleanup_completed"])
+                    self.assertEqual(result["status"], "passed")
+                    self.assertEqual(comparison_result(rounds)["status"], "failed")
+        rounds = complete_rounds()
+        rounds[1]["result"]["processes"].pop()
+        self.assertEqual(comparison_result(rounds)["status"], "failed")
 
     def test_healthy_control_is_measured_without_inventing_a_speedup_gate(self):
         rounds = complete_rounds()
