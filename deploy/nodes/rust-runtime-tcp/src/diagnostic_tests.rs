@@ -210,3 +210,148 @@ async fn udp_carrier_idle_duration_restarts_after_actual_socket_progress() {
     assert_eq!(stage, ConnectionStage::UdpIdle);
     assert!((120_000..=120_001).contains(&elapsed_ms));
 }
+
+#[tokio::test]
+async fn actual_dns_failure_is_located_at_target_dns_after_a_query_was_received() {
+    let (_registry, mut context) = setup();
+    // Reserve both transports at one loopback endpoint. UDP queries and TCP
+    // fallback can reach only this fixture; neither transport sends a reply.
+    let dns_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dns_address = dns_tcp.local_addr().unwrap();
+    let dns_udp = tokio::net::UdpSocket::bind(dns_address).await.unwrap();
+    Arc::get_mut(&mut context.services).unwrap().resolver =
+        DnsResolver::with_server_addresses_and_ipv6([dns_address; 2], false).unwrap();
+    let queries = Arc::new(AtomicUsize::new(0));
+    let fixture_queries = queries.clone();
+    let stop = CancellationToken::new();
+    let fixture_stop = stop.clone();
+    let fixture = tokio::spawn(async move {
+        let mut buffer = [0; 4096];
+        let mut connections = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = fixture_stop.cancelled() => break,
+                result = dns_udp.recv_from(&mut buffer) => {
+                    let (length, peer) = result.unwrap();
+                    assert!(length > 0);
+                    assert!(peer.ip().is_loopback());
+                    fixture_queries.fetch_add(1, Ordering::SeqCst);
+                }
+                result = dns_tcp.accept() => {
+                    let (stream, peer) = result.unwrap();
+                    assert!(peer.ip().is_loopback());
+                    connections.push(stream);
+                }
+            }
+        }
+    });
+    let (_client, server) = pair().await;
+    let (_read, write) = server.into_split();
+    let mut writer = TcpDownload::handshake(write);
+    writer.bind_authenticated(&context.account).unwrap();
+    let mut output = Queue::default();
+    let target = TargetHeader {
+        address: header::TargetAddress::Domain(format!(
+            "dns-failure-{}.invalid.",
+            dns_address.port()
+        )),
+        port: 443,
+        connect_type: ConnectType::Tcp,
+    };
+    let started = Instant::now();
+    // Match the production targets + guard + control-write composition. The
+    // resolver retains its own two-second attempts and five-second total bound.
+    let outcome = timeout(
+        Duration::from_secs(7),
+        located(
+            ConnectionStage::TargetDns,
+            context.guard(while_writing(
+                context.targets(&target, false),
+                &mut output,
+                &mut writer,
+                Some(&context),
+            )),
+        ),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    stop.cancel();
+    fixture.await.unwrap();
+    let error = outcome
+        .expect("resolver exceeded its existing total bound")
+        .unwrap_err();
+    assert!(
+        queries.load(Ordering::SeqCst) > 0,
+        "DNS fault was not reached"
+    );
+    let (stage, elapsed_ms) = error.location().unwrap();
+    assert_eq!(stage, ConnectionStage::TargetDns);
+    assert!(u128::from(elapsed_ms) <= elapsed.as_millis());
+    match error.root_cause() {
+        TransportError::Network(jz_runtime_net::RuntimeNetError::DnsFailed) => {
+            assert!(elapsed_ms >= 2_000);
+        }
+        TransportError::Network(jz_runtime_net::RuntimeNetError::Timeout) => {
+            assert!(elapsed_ms >= 5_000);
+        }
+        other => panic!("unexpected DNS failure: {other:?}"),
+    }
+    assert_eq!(error.outcome(), ConnectionOutcome::Failure);
+    let counters = context.user.meter.snapshot().unwrap();
+    assert_eq!((counters.u, counters.d), (0, 0));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn saturated_loopback_accept_queue_reaches_the_real_connect_deadline() {
+    timeout(CONNECT_TIMEOUT + Duration::from_secs(5), async {
+        let (_registry, context) = setup();
+        let listener = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        listener
+            .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        listener.listen(1).unwrap();
+        let address = listener.local_addr().unwrap().as_socket().unwrap();
+        // Linux's full check is ack_backlog > max_ack_backlog: with backlog=1,
+        // retain two completed connections and never accept either one.
+        // Verified against Linux v6.6 include/net/sock.h:sk_acceptq_is_full and
+        // net/ipv4/tcp_input.c:tcp_conn_request (a full queue drops new SYNs).
+        let mut occupied = Vec::new();
+        for _ in 0..2 {
+            occupied.push(
+                timeout(Duration::from_secs(1), TcpStream::connect(address))
+                    .await
+                    .expect("loopback backlog fixture did not establish its fill connections")
+                    .unwrap(),
+            );
+        }
+        // Prove the fault condition before exercising the production timeout;
+        // unexpected kernel behavior fails the fixture, never counts as a pass.
+        assert!(
+            timeout(Duration::from_millis(250), TcpStream::connect(address))
+                .await
+                .is_err(),
+            "loopback accept queue did not block a new connection"
+        );
+        let started = Instant::now();
+        let error = connect(&context, vec![address]).await.unwrap_err();
+        let (stage, elapsed_ms) = error.location().unwrap();
+        assert_eq!(stage, ConnectionStage::TargetConnect);
+        assert!(matches!(error.root_cause(), TransportError::Timeout));
+        assert!(u128::from(elapsed_ms) >= CONNECT_TIMEOUT.as_millis());
+        assert!(u128::from(elapsed_ms) <= started.elapsed().as_millis());
+        assert_eq!(error.outcome(), ConnectionOutcome::Failure);
+        let counters = context.user.meter.snapshot().unwrap();
+        assert_eq!((counters.u, counters.d), (0, 0));
+        drop(occupied);
+        drop(listener);
+    })
+    .await
+    .expect("bounded loopback connect-timeout fixture");
+}
