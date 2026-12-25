@@ -5,6 +5,9 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[path = "address_history_tests.rs"]
+mod history;
+
 // Scheduling tests start paused before creating sockets. Tokio 1.55.0 rounds
 // timer deadlines upward to milliseconds relative to TimeSource::start_time;
 // pausing after real socket setup leaves a fractional-tick clock base, so even

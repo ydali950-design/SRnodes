@@ -10,8 +10,8 @@ use std::time::Duration;
 use jz_node_config::header::TargetHeader;
 use jz_runtime_net::{RuntimeNetError, TcpLookup};
 use jz_runtime_transport::{
-    ConnectAttemptOutcome, ConnectDiagnostics, ConnectionStage, SessionContext, TransportError,
-    CONNECT_TIMEOUT,
+    ConnectAttemptOutcome, ConnectDiagnostics, ConnectionStage, SessionContext, TcpAddressHistory,
+    TransportError, CONNECT_TIMEOUT,
 };
 use tokio::net::TcpStream;
 use tokio::sync::SemaphorePermit;
@@ -44,6 +44,7 @@ struct Attempt<'a> {
     started: Instant,
     dial_started: Option<Instant>,
     ipv6: bool,
+    address: SocketAddr,
     diagnostics: Option<&'a ConnectDiagnostics>,
 }
 impl Attempt<'_> {
@@ -107,7 +108,8 @@ pub(super) async fn target(
         .map_err(|error| {
             TransportError::from(error).at(ConnectionStage::TargetDns, dns_started.elapsed())
         })?;
-    run(context, lookup, dns_started).await
+    let history = context.tcp_address_history(header)?;
+    run(context, lookup, dns_started, history).await
 }
 
 #[cfg(test)]
@@ -119,6 +121,7 @@ pub(super) async fn resolved(
         context,
         TcpLookup::from_addresses(addresses),
         Instant::now(),
+        None,
     )
     .await
 }
@@ -127,6 +130,7 @@ async fn run(
     context: &SessionContext,
     lookup: TcpLookup,
     started: Instant,
+    history: Option<TcpAddressHistory<'_>>,
 ) -> Result<TcpStream, TransportError> {
     let mut dial_started = None;
     let result = context
@@ -135,6 +139,7 @@ async fn run(
             lookup,
             started,
             &mut dial_started,
+            history,
             |address| Box::pin(context.account.connect_tcp(address)),
         ))
         .await;
@@ -151,7 +156,7 @@ async fn race<'a>(
     started: Instant,
     dial: impl FnMut(SocketAddr) -> Dial<'a>,
 ) -> Result<TcpStream, TransportError> {
-    schedule(context, lookup, started, &mut None, dial).await
+    schedule(context, lookup, started, &mut None, None, dial).await
 }
 
 async fn schedule<'a>(
@@ -159,6 +164,7 @@ async fn schedule<'a>(
     mut lookup: impl AddressLookup,
     started: Instant,
     dial_started: &mut Option<Instant>,
+    history: Option<TcpAddressHistory<'_>>,
     mut dial: impl FnMut(SocketAddr) -> Dial<'a>,
 ) -> Result<TcpStream, TransportError> {
     let mut deadline = None;
@@ -169,6 +175,7 @@ async fn schedule<'a>(
     let mut dns_done = false;
     let mut last_dns = None;
     let mut attempted = false;
+    let mut first_selection = true;
     let mut last_family = None;
     let mut denied = false;
     let mut last = TransportError::Policy;
@@ -178,6 +185,11 @@ async fn schedule<'a>(
         let now = Instant::now();
         if deadline.is_some_and(|deadline| now >= deadline) {
             for attempt in &mut attempts {
+                if attempt.dial_started.is_some() {
+                    if let Some(history) = &history {
+                        history.failed(attempt.address);
+                    }
+                }
                 attempt.finish(ConnectAttemptOutcome::TimedOut);
             }
             return Err(TransportError::Timeout);
@@ -188,10 +200,18 @@ async fn schedule<'a>(
                 Ok(stream) => {
                     context.ensure_active()?;
                     stream.set_nodelay(true)?;
+                    if let Some(history) = &history {
+                        history.succeeded(attempt.address)?;
+                    }
                     attempt.finish(ConnectAttemptOutcome::Connected);
                     return Ok(stream);
                 }
                 Err(error) => {
+                    if attempt.dial_started.is_some() {
+                        if let Some(history) = &history {
+                            history.failed(attempt.address);
+                        }
+                    }
                     attempt.finish(ConnectAttemptOutcome::Io(error.kind()));
                     last = error.into();
                     next_start = now;
@@ -230,6 +250,9 @@ async fn schedule<'a>(
                 .min_by_key(|(_, started)| *started)
             {
                 let mut attempt = attempts.remove(index);
+                if let Some(history) = &history {
+                    history.failed(attempt.address);
+                }
                 attempt.finish(ConnectAttemptOutcome::TimedOut);
                 last = TransportError::Timeout;
             }
@@ -238,13 +261,26 @@ async fn schedule<'a>(
             && attempts.len() < MAX_IN_FLIGHT
             && (attempts.is_empty() || now >= next_start)
         {
-            let index = queued
-                .iter()
-                .position(|address: &SocketAddr| Some(address.is_ipv6()) != last_family)
+            let preferred = if first_selection {
+                first_selection = false;
+                history.as_ref().and_then(TcpAddressHistory::preferred)
+            } else {
+                None
+            };
+            let index = preferred
+                .and_then(|preferred| queued.iter().position(|address| *address == preferred))
+                .or_else(|| {
+                    queued
+                        .iter()
+                        .position(|address: &SocketAddr| Some(address.is_ipv6()) != last_family)
+                })
                 .unwrap_or(0);
             let address = queued.remove(index).ok_or(TransportError::State)?;
             // Recheck both ACL and account immediately before each socket operation.
             if !context.allow_tcp_target(address)? {
+                if let Some(history) = &history {
+                    history.failed(address);
+                }
                 denied = true;
                 continue;
             }
@@ -265,6 +301,7 @@ async fn schedule<'a>(
                 started: now,
                 dial_started: None,
                 ipv6: address.is_ipv6(),
+                address,
                 diagnostics: Some(&context.services.connect_diagnostics),
             });
             // DNS owns its separate five-second bound. A late first DNS answer
@@ -316,7 +353,10 @@ async fn schedule<'a>(
                             if seen.contains(&address) || seen.len() >= MAX_ADDRESSES { continue; }
                             seen.push(address);
                             if context.allow_tcp_target(address)? { queued.push_back(address); }
-                            else { denied = true; }
+                            else {
+                                if let Some(history) = &history { history.failed(address); }
+                                denied = true;
+                            }
                         }
                     }
                 }

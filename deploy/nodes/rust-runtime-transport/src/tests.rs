@@ -3,7 +3,7 @@ use jz_node_config::{AuditRules, MuTemplate, NodeSnapshot};
 use jz_runtime_core::AccountRegistry;
 use serde_json::json;
 
-fn setup() -> (AccountRegistry, NodeSnapshot, SessionContext) {
+pub(crate) fn setup() -> (AccountRegistry, NodeSnapshot, SessionContext) {
     let snapshot = NodeSnapshot::from_api(
         &json!({"node_speedlimit":0,"traffic_rate":1,"mu_only":-1,"sort":0}),
         &json!([{"id":7,"port":31007,"passwd":"synthetic-transport-password",

@@ -16,8 +16,10 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+mod address_memory;
 mod connect_diagnostic;
 mod diagnostic;
+pub use address_memory::TcpAddressHistory;
 pub use connect_diagnostic::{ConnectAttemptOutcome, ConnectAttemptSummary, ConnectDiagnostics};
 pub use diagnostic::{ConnectionOutcome, ConnectionStage};
 
@@ -99,6 +101,7 @@ impl RuntimeClock {
 }
 
 pub struct Services {
+    tcp_address_memory: address_memory::TcpAddressMemory,
     pub connect_diagnostics: ConnectDiagnostics,
     /// Unauthenticated forwarding metadata; enabled only by explicit node configuration.
     pub proxy_protocol: bool,
@@ -122,6 +125,7 @@ impl Services {
             return Err(TransportError::Limit);
         }
         Ok(Self {
+            tcp_address_memory: address_memory::TcpAddressMemory::default(),
             connect_diagnostics: ConnectDiagnostics::default(),
             proxy_protocol: false,
             resolver,
@@ -244,6 +248,16 @@ pub struct SessionContext {
     pub peer: SocketAddr,
 }
 impl SessionContext {
+    /// Same account generation and exact domain/port only. This returns an
+    /// ordering hint; DNS membership and both ACLs remain the caller's gate.
+    pub fn tcp_address_history(
+        &self,
+        header: &TargetHeader,
+    ) -> Result<Option<TcpAddressHistory<'_>>, TransportError> {
+        self.ensure_active()?;
+        Ok(self.services.tcp_address_memory.begin(self, header))
+    }
+
     /// Caller must supply only the UID returned by verified SessionCodec/UDP decode.
     pub fn authenticated(
         view: Arc<ListenerView>,
