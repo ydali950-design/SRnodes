@@ -23,14 +23,29 @@ python3 /root/source/deploy/nodes/rust-deploy/tests/manager.py \
 
 ## 真实安装接入
 
-使用既有 `multi_instance.py` 的 `Harness` 在授权环境真实安装901/902后，可在 `Harness.execute()` 流程中额外调用管理脚本中文子命令，复用以下已存在的方法核验真实结果：
+`manager_real.py` 复用 `multi_instance.py` 的 `Harness`，在授权环境真实安装901/902，然后执行中文管理命令。程序和Docker分别使用独立、干净的隔离环境：
+
+```bash
+python3 /root/source/deploy/nodes/rust-deploy/tests/manager_real.py \
+  --mode program \
+  --bundle /root/verified-bundle \
+  --client /root/mihomo \
+  --manager /root/source/deploy/nodes/rust-deploy/manage.sh \
+  --output /root/results/manager-program-new
+```
+
+Docker改用 `--mode docker` 和新的输出目录。环境仅有回环接口、无外部路由，API、凭据和用户均为夹具生成；不向站点上报。安装器通过Bash调用，无需给0600的 `install.sh` 增加可执行权限。源码解包后不得保留组/其他用户写权限。
+
+测试901的列表、状态、停止、启动、重启、日志、卸载和按原配置恢复，每一步都验证902原有TCP连接、新TCP/UDP、健康、配置和实例身份不变。持续保活原连接，避免夹具60秒空闲期限影响验收。验证使用以下既有方法：
 
 - `health(node)`：核验安装节点的真实健康输出。
 - `snapshot(node)`：保存config/managed身份和运行实例；对901操作后应保持902快照一致。
 - `unit_state(node)` / `container_state(node)`：核对真实systemd/容器身份。
 - `stop_node(node)` 与 `cleanup()`：外层已登记的真实安装清理。
 
-真实卸载测试改变服务定义/current或容器名称，不能直接沿用只允许既有unit/容器不变的清理断言。外层应记录本次卸载产生的准确私有备份目录，以及Docker按原完整ID改名的备份；确认状态、restart=no、配置和日志保留后，仅按本轮身份清理。不得按宽泛名称删除容器。
+真实卸载测试改变服务定义/current或容器名称。包装器记录已移除的原unit及准确私有备份目录，Docker旧容器按完整ID单独登记；验证停止、restart=no、配置和历史日志保留，并在重装后继续核对备份。最终只清理本轮身份一致的对象，任何身份变化均保留现场并报告清理失败。测试结束清理测试容器不改变产品卸载保留容器/日志的语义。
+
+恢复使用本地已核验安装包的 `install.sh --node-id`；在线下载、中文菜单、管理命令注册和故障注入由前面的隔离回归覆盖，不把模拟后端写成真实systemd/Docker故障验收。生产网络、主机重启、断电及SIGKILL不在本测试范围内。
 
 ## 卸载语义
 
@@ -40,4 +55,12 @@ python3 /root/source/deploy/nodes/rust-deploy/tests/manager.py \
 
 `SR 卸载管理命令 确认` 只移除已验证的SR命令与管理凭据，保留注册锁用于安全重装，不停止或删除任何节点。菜单提供单独确认，普通节点操作不会触发卸载。
 
-本实现提交阶段仅静态审查。实际测试结果由主任务在授权隔离环境生成；SSH不可达时不宣称真机通过。
+实际结果以私有输出目录的 `result.json` 为准，包含命令耗时、各阶段断言、旧连接保活次数和清理结果；原始日志、合成配置及凭据不得提交仓库。
+
+## 本轮验收结果
+
+管理脚本固定提交 `ce7285991af0acc0893699a2fa4ad10268f99397`，测试源码提交 `4c4e38d`。授权Linux amd64机器上，下载入口23项、菜单/故障模拟43项、真实systemd双节点17项、真实Docker双节点18项全部通过，各组最终清理完成，原安装包内容未改变。
+
+Docker首轮在SR操作前失败：测试隔离daemon继承了 `XDG_RUNTIME_DIR=/run/user/0`，而独立 `/run` 没有该目录，OCI执行健康命令报目录不存在。确认精确环境与daemon错误后，仅补齐隔离目录，保留首轮失败材料，再以全新配置和输出完整重测通过；未修改产品健康条件或等待预算。该环境修正不构成生产节点故障修复。
+
+这些结果覆盖上文明确列出的功能，不代表生产网络、主机重启或所有发行版兼容性已经验证。
