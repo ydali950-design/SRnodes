@@ -52,6 +52,98 @@ fn setup() -> (AccountRegistry, NodeSnapshot, SessionContext) {
 }
 
 #[tokio::test]
+async fn revoked_account_cancels_new_admission_without_cancelling_listener() {
+    let (mut registry, _, session) = setup();
+    assert!(registry.retire_all().unwrap().data.is_empty());
+    let error = SessionContext::authenticated(
+        session.view.clone(),
+        session.services.clone(),
+        7,
+        session.peer,
+    )
+    .err()
+    .expect("revoked account must not create a session");
+    assert!(matches!(error, TransportError::Cancelled));
+    assert_eq!(error.outcome(), ConnectionOutcome::Cancelled);
+    assert!(!session.view.cancel.is_cancelled());
+    let counters = session.user.meter.snapshot().unwrap();
+    assert_eq!((counters.u, counters.d), (0, 0));
+}
+
+fn assert_admission_identity_failure(id: u32, port: u16, revoked: bool) {
+    let (mut registry, _, session) = setup();
+    let mut accounts = (*session.view.accounts).clone();
+    let account = accounts.get_mut(&7).unwrap();
+    let config = Arc::make_mut(&mut account.config);
+    config.id = id;
+    config.port = port;
+    let view = Arc::new(
+        session
+            .view
+            .refresh(
+                session.view.security.clone(),
+                Arc::new(accounts),
+                session.view.audit.clone(),
+            )
+            .unwrap(),
+    );
+    if revoked {
+        registry.retire_all().unwrap();
+    }
+    let error = SessionContext::authenticated(view, session.services.clone(), 7, session.peer)
+        .err()
+        .expect("mismatched identity must not create a session");
+    assert!(matches!(error, TransportError::Identity));
+    assert_eq!(error.outcome(), ConnectionOutcome::Failure);
+    assert!(!session.view.cancel.is_cancelled());
+    let counters = session.user.meter.snapshot().unwrap();
+    assert_eq!((counters.u, counters.d), (0, 0));
+}
+
+#[tokio::test]
+async fn active_account_id_mismatch_remains_admission_failure() {
+    assert_admission_identity_failure(8, 31007, false);
+}
+
+#[tokio::test]
+async fn active_account_port_mismatch_remains_admission_failure() {
+    assert_admission_identity_failure(7, 31008, false);
+}
+
+#[tokio::test]
+async fn identity_mismatch_takes_precedence_over_account_revocation() {
+    assert_admission_identity_failure(8, 31007, true);
+    assert_admission_identity_failure(7, 31008, true);
+}
+
+#[test]
+fn ordinary_io_permission_denial_remains_failure_and_hides_error_text() {
+    let error = TransportError::from(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "synthetic-private-error-text",
+    ));
+    assert!(matches!(
+        error,
+        TransportError::Io(std::io::ErrorKind::PermissionDenied)
+    ));
+    assert_eq!(error.outcome(), ConnectionOutcome::Failure);
+    assert_eq!(error.to_string(), "transport_io_PermissionDenied");
+}
+
+#[test]
+fn admission_io_errors_preserve_their_kind_without_becoming_cancellation() {
+    for kind in [
+        std::io::ErrorKind::Other,
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::TimedOut,
+    ] {
+        let error = TransportError::from(AccountAdmissionError::Io(kind));
+        assert!(matches!(error, TransportError::Io(actual) if actual == kind));
+        assert_eq!(error.outcome(), ConnectionOutcome::Failure);
+    }
+}
+
+#[tokio::test]
 async fn account_revocation_cancels_pending_work_without_listener_replacement() {
     let (mut registry, _, session) = setup();
     let task_session = session.clone();

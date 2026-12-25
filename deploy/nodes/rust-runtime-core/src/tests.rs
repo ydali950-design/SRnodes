@@ -21,6 +21,43 @@ fn snapshot(users: Value) -> NodeSnapshot {
 }
 
 #[test]
+fn revoked_account_admission_is_explicit_and_does_not_change_counters() {
+    let mut registry = AccountRegistry::new().unwrap();
+    let first = registry.apply(&snapshot(json!([user(7, 31007)]))).unwrap();
+    let account = &first.accounts[&7];
+    assert!(registry.retire_all().unwrap().data.is_empty());
+    assert!(matches!(
+        account.after_authentication(),
+        Err(AccountAdmissionError::Revoked)
+    ));
+    let counters = account.meter.snapshot().unwrap();
+    assert_eq!((counters.u, counters.d), (0, 0));
+}
+
+#[test]
+fn admission_checks_identity_before_revocation_for_both_id_and_port() {
+    for (id, port) in [(8, 31007), (7, 31008)] {
+        for revoked in [false, true] {
+            let mut registry = AccountRegistry::new().unwrap();
+            let first = registry.apply(&snapshot(json!([user(7, 31007)]))).unwrap();
+            let mut account = first.accounts[&7].clone();
+            let config = Arc::make_mut(&mut account.config);
+            config.id = id;
+            config.port = port;
+            if revoked {
+                registry.retire_all().unwrap();
+            }
+            assert!(matches!(
+                account.after_authentication(),
+                Err(AccountAdmissionError::Identity)
+            ));
+            let counters = account.meter.snapshot().unwrap();
+            assert_eq!((counters.u, counters.d), (0, 0));
+        }
+    }
+}
+
+#[test]
 fn unchanged_refresh_preserves_generation_and_report_failure_cannot_replay() {
     let data = snapshot(json!([user(7, 31007)]));
     let mut registry = AccountRegistry::new().unwrap();

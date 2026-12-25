@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use jz_node_config::header::{TargetHeader, UdpDatagram};
 use jz_node_config::{ListenerConfig, MultiUserMode};
 use jz_node_relay::AuthenticatedAccount;
-use jz_runtime_core::{AccountMap, EventBook, LiveAccount};
+use jz_runtime_core::{AccountAdmissionError, AccountMap, EventBook, LiveAccount};
 use jz_runtime_net::{AuditMatcher, DnsResolver, RuntimeNetError, TcpRateLimiter};
 use jz_runtime_session::{AuthTime, ListenerSecurity, SessionError};
 use thiserror::Error;
@@ -65,6 +65,16 @@ pub enum TransportError {
 impl From<std::io::Error> for TransportError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error.kind())
+    }
+}
+
+impl From<AccountAdmissionError> for TransportError {
+    fn from(error: AccountAdmissionError) -> Self {
+        match error {
+            AccountAdmissionError::Identity => Self::Identity,
+            AccountAdmissionError::Revoked => Self::Cancelled,
+            AccountAdmissionError::Io(kind) => Self::Io(kind),
+        }
     }
 }
 

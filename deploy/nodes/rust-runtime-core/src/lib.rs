@@ -24,6 +24,17 @@ pub enum RuntimeCoreError {
     Identity,
 }
 
+/// Admission failures retain their source without exposing account data or I/O text.
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum AccountAdmissionError {
+    #[error("runtime_account_identity_mismatch")]
+    Identity,
+    #[error("runtime_account_revoked")]
+    Revoked,
+    #[error("runtime_account_io_{0:?}")]
+    Io(std::io::ErrorKind),
+}
+
 /// No Debug or serialization: policy, credentials, addresses and counters are
 /// never emitted by formatting these runtime objects.
 #[derive(Clone)]
@@ -34,16 +45,20 @@ pub struct LiveAccount {
 
 impl LiveAccount {
     /// Invoke only AFTER the protocol and MU identity have both been verified.
-    pub fn after_authentication(&self) -> std::io::Result<AuthenticatedAccount> {
+    pub fn after_authentication(&self) -> Result<AuthenticatedAccount, AccountAdmissionError> {
         if self.meter.user_id() != u64::from(self.config.id)
             || self.meter.port() != self.config.port
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "runtime_account_identity_mismatch",
-            ));
+            return Err(AccountAdmissionError::Identity);
         }
-        AuthenticatedAccount::after_authentication(&self.meter)
+        // Identity validation stays first. At this specific relay boundary,
+        // PermissionDenied only comes from AccountMeter::check_active revocation.
+        AuthenticatedAccount::after_authentication(&self.meter).map_err(|error| {
+            match error.kind() {
+                std::io::ErrorKind::PermissionDenied => AccountAdmissionError::Revoked,
+                kind => AccountAdmissionError::Io(kind),
+            }
+        })
     }
 }
 
