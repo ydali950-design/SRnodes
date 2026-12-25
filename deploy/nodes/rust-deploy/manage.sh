@@ -471,7 +471,7 @@ list_nodes() (
     done
     [[ $found == 1 ]] || note '尚未安装受管节点。'
 )
-download_deploy() (
+download_deploy_worker() {
     local requested_mode=$1 requested_node=${2-} requested_action=${3-} stage stage_inode script code
     local deploy_pid= cancelled=0
     [[ $requested_mode == program || $requested_mode == docker ]] || fail '部署模式无效。'
@@ -518,19 +518,25 @@ download_deploy() (
             exit "$cancelled"
         fi
         deploy_pid=
-        [[ $code != 0 ]] || return 0
-        [[ $code != 130 && $code != 143 ]] || return "$code"
+        [[ $code != 0 ]] || exit 0
+        [[ $code != 130 && $code != 143 ]] || exit "$code"
         fail '批量添加未全部完成，请查看上方结果。'
     else
         /bin/bash "$script" "$requested_mode" 2>&3 || fail '节点安装未完成，请查看上方原因。'
     fi
-)
+    # Exit inside the function so EXIT cleanup can still read its local state.
+    exit 0
+}
+
+download_deploy() ( download_deploy_worker "$@" )
 
 batch_menu_deploy() {
     local child= code=0 cancelled=0
     trap 'cancelled=130; [[ -z $child ]] || kill -TERM "$child" 2>/dev/null || :' INT
     trap 'cancelled=143; [[ -z $child ]] || kill -TERM "$child" 2>/dev/null || :' TERM
-    download_deploy "$1" '' batch <&0 &
+    # Background the brace-bodied worker itself: an extra subshell function body
+    # would put another shell between $! and the traps that forward cancellation.
+    download_deploy_worker "$1" '' batch <&0 &
     child=$!
     if (( cancelled != 0 )); then kill -TERM "$child" 2>/dev/null || :; fi
     if wait "$child"; then code=0; else code=$?; fi
