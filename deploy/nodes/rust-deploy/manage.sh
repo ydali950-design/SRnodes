@@ -40,12 +40,28 @@ safe_file() {
 }
 private_file() { safe_file "$1" && [[ $(stat -c '%a' -- "$1") == 600 ]]; }
 private_dir() { safe_chain "$1" && [[ $(stat -c '%a' -- "$1") == 700 ]]; }
-bounded() { local budget=$1; shift; timeout --kill-after=2s "$budget" "$@" </dev/null; }
+bounded() {
+    local budget=$1 remaining
+    shift
+    if [[ -n ${query_deadline-} ]]; then
+        remaining=$((query_deadline - SECONDS))
+        (( remaining > 0 )) || return 124
+        if (( ${budget%s} > remaining )); then budget=${remaining}s; fi
+    fi
+    timeout --kill-after=2s "$budget" "$@" </dev/null
+}
+manager_version=v0.1.4
+paint() {
+    if [[ -t 1 && -n ${TERM-} && ${TERM-} != dumb && ! -v NO_COLOR ]]; then
+        builtin printf '\033[%sm%s\033[0m\n' "$1" "$2"
+    else note "$2"; fi
+}
 usage() {
-    note 'SR 节点管理'
+    note "SR 节点管理 | 管理脚本 $manager_version"
     note '  SR                 打开中文交互菜单'
     note '  SR 列表            查看已安装节点'
     note '  SR 状态 节点ID     查看运行和健康状态'
+    note '  SR 详情 节点ID     查看模式、状态、自启动、版本和配置位置'
     note '  SR 启动 节点ID     启动并检查健康状态'
     note '  SR 停止 节点ID     优雅停止指定节点'
     note '  SR 重启 节点ID     重启并检查健康状态'
@@ -53,6 +69,7 @@ usage() {
     note '  SR 卸载节点 节点ID 确认   卸载指定节点，保留配置、版本和日志'
     note '  SR 卸载管理命令 确认     仅移除 SR 命令，保留所有节点'
     note '  SR --help          显示帮助'
+    note '菜单9更新当前节点程序版本；菜单13只更新 SR 管理脚本。'
 }
 [[ $# == 1 && $1 == --help ]] && { usage; exit 0; }
 [[ ${BASH_VERSINFO[0]} -gt 4 || ( ${BASH_VERSINFO[0]} == 4 && ${BASH_VERSINFO[1]} -ge 3 ) ]] || fail '需要 Bash 4.3 或更新版本。'
@@ -471,11 +488,127 @@ list_nodes() (
     done
     [[ $found == 1 ]] || note '尚未安装受管节点。'
 )
+display_state() {
+    case $state in
+        active|running) builtin printf '%s' '运行中' ;;
+        inactive|exited|created) builtin printf '%s' '已停止' ;;
+        failed|dead) builtin printf '%s' '运行失败' ;;
+        activating) builtin printf '%s' '启动中' ;;
+        deactivating|removing) builtin printf '%s' '停止中' ;;
+        restarting) builtin printf '%s' '重启中' ;;
+        reloading|refreshing) builtin printf '%s' '刷新中' ;;
+        paused) builtin printf '%s' '已暂停' ;;
+        maintenance) builtin printf '%s' '维护中' ;;
+        *) builtin printf '%s' '未知' ;;
+    esac
+}
+display_enabled() {
+    local policy code
+    if [[ $mode == program ]]; then
+        if bounded 2s systemctl is-enabled --quiet "$unit"; then builtin printf '%s' '是'
+        else code=$?; if [[ $code == 1 ]]; then builtin printf '%s' '否'; else builtin printf '%s' '未知'; fi; fi
+    else
+        policy=$(bounded 2s "${docker_cmd[@]}" container inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$container") || { builtin printf '%s' '未知'; return; }
+        case $policy in unless-stopped|always) builtin printf '%s' '是' ;; no|on-failure) builtin printf '%s' '否' ;; *) builtin printf '%s' '未知' ;; esac
+    fi
+}
+runtime_version() {
+    local value
+    [[ $uninstalled == 0 ]] || { builtin printf '%s' '已卸载'; return; }
+    if [[ $mode == program ]]; then
+        value=$(bounded 2s "$node_dir/current/jz-node" --version) || return 1
+    else
+        read_state 2
+        [[ $state == running ]] || { builtin printf '%s' '未运行，暂不可读取'; return; }
+        value=$(bounded 2s "${docker_cmd[@]}" exec "$container" /usr/local/bin/jz-node --version) || return 1
+    fi
+    # Exact output protocol from rust-runtime/src/main.rs; unexpected output is
+    # never echoed to the terminal, including control bytes or private content.
+    [[ $value =~ ^JZ-Speed-Cloud-Node/([0-9]+\.[0-9]+\.[0-9]+)$ ]] || return 1
+    builtin printf '%s' "${BASH_REMATCH[1]}"
+}
+node_version() (
+    lock_node
+    read_node "$1"
+    verify_backend
+    runtime_version
+)
+node_details() (
+    local query_deadline=$((SECONDS + 5)) mode_name version enabled label
+    lock_node
+    read_node "$1"
+    verify_backend
+    if [[ $mode == program ]]; then mode_name=独立程序; else mode_name='Docker 容器'; fi
+    if [[ $uninstalled == 1 ]]; then label='已卸载，配置已保留'; enabled=否
+    else read_state 2; label=$(display_state); enabled=$(display_enabled); fi
+    version=$(runtime_version) || version=未知
+    note "节点 $node_id | $mode_name | $label | 自启动：$enabled"
+    note "当前已安装程序版本：$version"
+    note "配置位置：$config"
+)
+node_overview() (
+    local directory id count=0 mode_name label enabled state=
+    if ! present "$base"; then note '  尚未安装节点，可选择7、8或12添加。'; return; fi
+    lock_node
+    for directory in "$base"/*; do
+        id=${directory##*/}
+        valid_id "$id" || continue
+        if (( count >= 8 || SECONDS >= query_deadline )); then
+            note '  其余节点或状态尚未读取，请用1查看完整列表、用2查看所选节点。'
+            break
+        fi
+        count=$((count + 1))
+        (
+            read_node "$id"
+            verify_backend
+            if [[ $mode == program ]]; then mode_name=独立程序; else mode_name=Docker; fi
+            if [[ $uninstalled == 1 ]]; then label='已卸载'; enabled=否
+            else read_state 2; label=$(display_state); enabled=$(display_enabled); fi
+            if [[ $state == active || $state == running ]] && [[ $uninstalled == 0 ]]; then
+                paint '32' "  $node_id  [$mode_name]  [$label]  [自启：$enabled]"
+            else paint '33' "  $node_id  [$mode_name]  [$label]  [自启：$enabled]"; fi
+            note "       $config"
+        ) 3>/dev/null || paint '33' "  $id  [状态未知：身份校验或状态读取失败]"
+    done
+    (( count > 0 )) || note '  暂无可显示的节点；选择1查看列表。'
+)
+render_menu() {
+    local query_deadline=$((SECONDS + 3)) version
+    note ''
+    paint '1;36' "SRnodes 节点管理  [管理脚本 $manager_version]"
+    note '------------------------------------------------'
+    if [[ -n $selected ]]; then
+        version=$(node_version "$selected" 3>/dev/null) || version=未知
+        note "当前节点：$selected  |  已安装程序：$version"
+    else note '当前节点：尚未选择'; fi
+    note ''
+    paint '36' '节点管理'
+    note '  1. 查看节点列表 / 选择节点'
+    note '  2. 查看节点状态与详情     6. 查看最近日志'
+    note '  3. 启动节点     4. 停止节点     5. 重启节点'
+    note ''
+    paint '36' '安装与更新'
+    note '  7. 新增独立程序节点     8. 新增 Docker 节点'
+    note '  9. 更新当前节点程序版本'
+    note '  12. 批量添加节点'
+    note '  13. 更新 SR 管理脚本'
+    note ''
+    paint '36' '卸载与退出'
+    note '  10. 卸载当前节点（保留配置和日志）'
+    note '  11. 卸载 SR 管理命令（保留运行中的节点）'
+    note '  0. 退出'
+    note ''
+    paint '36' '节点概览'
+    node_overview 3>/dev/null || paint '33' '  状态暂不可读取，请稍后查看节点详情。'
+    note '------------------------------------------------'
+}
+
 download_deploy_worker() {
     local requested_mode=$1 requested_node=${2-} requested_action=${3-} stage stage_inode script code
     local deploy_pid= cancelled=0
     [[ $requested_mode == program || $requested_mode == docker ]] || fail '部署模式无效。'
-    [[ -z $requested_action || ( $requested_action == batch && -z $requested_node ) ]] || fail '部署操作无效。'
+    [[ -z $requested_action || ( ( $requested_action == batch || $requested_action == manager ) && -z $requested_node ) ]] || fail '部署操作无效。'
+    [[ -z $requested_node ]] || valid_id "$requested_node" || fail '节点 ID 无效。'
     command -v curl >/dev/null || fail '缺少 curl，无法下载部署入口。'
     safe_chain /root || fail 'root 私有目录权限不安全。'
     stage=$(mktemp -d /root/srnodes-manager.XXXXXXXX) || fail '下载临时目录创建失败。'
@@ -484,31 +617,10 @@ download_deploy_worker() {
         if [[ -d $stage && ! -L $stage && $(inode "$stage") == "$stage_inode" ]]; then rm -rf --one-file-system -- "$stage"; fi
     }
     trap cleanup_download EXIT
-    if [[ $requested_action == batch ]]; then
-        trap 'cancelled=130; [[ -z $deploy_pid ]] || kill -TERM "$deploy_pid" 2>/dev/null || :' INT
-        trap 'cancelled=143; [[ -z $deploy_pid ]] || kill -TERM "$deploy_pid" 2>/dev/null || :' TERM
-    else
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
-    fi
-    script=$stage/deploy.sh
-    local -a options=(--disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https'
-        --disallow-username-in-url --max-redirs 5 --connect-timeout 15 --max-time 60 --max-filesize 131072 --output "$script")
-    note '正在下载官方部署入口……'
-    if ! curl "${options[@]}" --url https://raw.githubusercontent.com/ydali950-design/SRnodes/main/deploy.sh </dev/null; then
-        note '主下载入口不可用，正在尝试官方备用入口……'
-        curl "${options[@]}" --header 'Accept: application/vnd.github.raw+json' --url 'https://api.github.com/repos/ydali950-design/SRnodes/contents/deploy.sh?ref=main' </dev/null || fail '两个下载入口均失败，未执行安装。'
-    fi
-    private_file "$script" && [[ -s $script ]] && /bin/bash -n "$script" || fail '下载的部署脚本无效，未执行安装。'
-    (( cancelled == 0 )) || exit "$cancelled"
-    if [[ -n $requested_node ]]; then
-        # This subshell closes the validation lock before invoking the installer.
-        (lock_node; read_node "$requested_node"; [[ $mode == "$requested_mode" ]] || fail '节点部署模式已变化。'; verify_backend) || fail '更新前节点身份复核失败。'
-        /bin/bash "$script" "$requested_mode" --node-id "$requested_node" 2>&3 || fail '节点更新未完成，请查看上方原因。'
-    elif [[ $requested_action == batch ]]; then
-        # Wait on an asynchronous child so a signal to SR itself can be forwarded.
-        # Explicit stdin keeps the child's controlling terminal available.
-        /bin/bash "$script" "$requested_mode" --batch-add <&0 2>&3 &
+    trap 'cancelled=130; [[ -z $deploy_pid ]] || kill -TERM "$deploy_pid" 2>/dev/null || :' INT
+    trap 'cancelled=143; [[ -z $deploy_pid ]] || kill -TERM "$deploy_pid" 2>/dev/null || :' TERM
+    run_deploy_child() {
+        "$@" <&0 &
         deploy_pid=$!
         if (( cancelled != 0 )); then kill -TERM "$deploy_pid" 2>/dev/null || :; fi
         if wait "$deploy_pid"; then code=0; else code=$?; fi
@@ -518,25 +630,52 @@ download_deploy_worker() {
             exit "$cancelled"
         fi
         deploy_pid=
-        [[ $code != 0 ]] || exit 0
-        [[ $code != 130 && $code != 143 ]] || exit "$code"
-        fail '批量添加未全部完成，请查看上方结果。'
-    else
-        /bin/bash "$script" "$requested_mode" 2>&3 || fail '节点安装未完成，请查看上方原因。'
+        return "$code"
+    }
+    script=$stage/deploy.sh
+    local -a options=(--disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https'
+        --disallow-username-in-url --max-redirs 5 --connect-timeout 15 --max-time 60 --max-filesize 131072 --output "$script")
+    note '正在下载官方部署入口……'
+    if ! run_deploy_child curl "${options[@]}" --url https://raw.githubusercontent.com/ydali950-design/SRnodes/refs/heads/main/deploy.sh </dev/null; then
+        (( cancelled == 0 )) || exit "$cancelled"
+        note '主下载入口不可用，正在尝试官方备用入口……'
+        run_deploy_child curl "${options[@]}" --header 'Accept: application/vnd.github.raw+json' --url 'https://api.github.com/repos/ydali950-design/SRnodes/contents/deploy.sh?ref=main' </dev/null || fail '两个下载入口均失败，未执行安装。'
     fi
+    private_file "$script" && [[ -s $script ]] && /bin/bash -n "$script" || fail '下载的部署脚本无效，未执行安装。'
+    (( cancelled == 0 )) || exit "$cancelled"
+    local -a arguments=("$requested_mode")
+    if [[ -n $requested_node ]]; then
+        # This subshell closes the validation lock before invoking the installer.
+        (lock_node; read_node "$requested_node"; [[ $mode == "$requested_mode" ]] || fail '节点部署模式已变化。'; verify_backend) || fail '更新前节点身份复核失败。'
+        arguments+=(--node-id "$requested_node")
+    elif [[ $requested_action == batch ]]; then
+        arguments+=(--batch-add)
+    elif [[ $requested_action == manager ]]; then
+        registration_check
+        arguments=(--install-manager)
+    fi
+    (( cancelled == 0 )) || exit "$cancelled"
+    if run_deploy_child /bin/bash "$script" "${arguments[@]}" 2>&3; then code=0; else code=$?; fi
+    [[ $code != 130 && $code != 143 ]] || exit "$code"
+    if [[ $code != 0 ]]; then
+        case $requested_action in
+            batch) fail '批量添加未全部完成，请查看上方结果。' ;;
+            manager) fail '管理脚本更新未完成，请查看上方原因。' ;;
+            *) fail '节点安装或更新未完成，请查看上方原因。' ;;
+        esac
+    fi
+    if [[ $requested_action == manager ]]; then registration_check; fi
     # Exit inside the function so EXIT cleanup can still read its local state.
     exit 0
 }
 
-download_deploy() ( download_deploy_worker "$@" )
-
-batch_menu_deploy() {
+menu_deploy() {
     local child= code=0 cancelled=0
     trap 'cancelled=130; [[ -z $child ]] || kill -TERM "$child" 2>/dev/null || :' INT
     trap 'cancelled=143; [[ -z $child ]] || kill -TERM "$child" 2>/dev/null || :' TERM
     # Background the brace-bodied worker itself: an extra subshell function body
     # would put another shell between $! and the traps that forward cancellation.
-    download_deploy_worker "$1" '' batch <&0 &
+    download_deploy_worker "$@" <&0 &
     child=$!
     if (( cancelled != 0 )); then kill -TERM "$child" 2>/dev/null || :; fi
     if wait "$child"; then code=0; else code=$?; fi
@@ -546,6 +685,7 @@ batch_menu_deploy() {
         exit "$cancelled"
     fi
     trap - INT TERM
+    [[ $code != 130 && $code != 143 ]] || exit "$code"
     return "$code"
 }
 if (( $# > 0 )); then
@@ -553,6 +693,7 @@ if (( $# > 0 )); then
     if [[ $# == 2 && $1 == 卸载管理命令 && $2 == 确认 ]]; then uninstall_manager; exit $?; fi
     if [[ $# == 1 && $1 == 列表 ]]; then list_nodes; exit $?; fi
     if [[ $# == 2 ]]; then
+        if [[ $1 == 详情 ]]; then node_details "$2"; exit $?; fi
         case $1 in 状态|启动|停止|重启|日志) node_action "$1" "$2"; exit $? ;; esac
     fi
     fail '命令无效，请输入 SR --help 查看中文帮助。'
@@ -560,22 +701,7 @@ fi
 [[ -t 0 && -t 1 ]] || fail '交互菜单需要终端；自动化操作请使用 SR --help 中的中文子命令。'
 selected=
 while true; do
-    note ''
-    note '========== SR 节点管理 =========='
-    if [[ -n $selected ]]; then note "当前节点：$selected"; else note '当前节点：尚未选择'; fi
-    note '1. 查看节点列表 / 选择节点'
-    note '2. 查看节点状态'
-    note '3. 启动节点'
-    note '4. 停止节点'
-    note '5. 重启节点'
-    note '6. 查看最近日志'
-    note '7. 新增独立程序节点'
-    note '8. 新增 Docker 节点'
-    note '9. 更新当前节点'
-    note '10. 卸载当前节点（保留配置和日志）'
-    note '11. 卸载 SR 管理命令（保留运行中的节点）'
-    note '12. 批量添加节点'
-    note '0. 退出'
+    render_menu
     builtin printf '%s' '请输入选项：'
     IFS= read -r choice || { note ''; note '已退出 SR 管理菜单。'; exit 0; }
     case $choice in
@@ -586,27 +712,38 @@ while true; do
             IFS= read -r input || { note ''; exit 0; }
             [[ -n $input ]] || continue
             if (lock_node; read_node "$input"; verify_backend); then selected=$input; note "已选择节点 $selected。"; fi ;;
-        2|3|4|5|6|9|10)
+        2|3|4|5|6|10)
             [[ -n $selected ]] || { note '请先选择节点。'; continue; }
-            case $choice in 2) action=状态 ;; 3) action=启动 ;; 4) action=停止 ;; 5) action=重启 ;; 6) action=日志 ;; 9) action=更新 ;; 10) action=卸载 ;; esac
-            if [[ $choice == 4 || $choice == 5 || $choice == 9 || $choice == 10 ]]; then
+            case $choice in 2) action=状态 ;; 3) action=启动 ;; 4) action=停止 ;; 5) action=重启 ;; 6) action=日志 ;; 10) action=卸载 ;; esac
+            if [[ $choice == 4 || $choice == 5 || $choice == 10 ]]; then
                 builtin printf '确认%s节点 %s？输入“确认”继续，其余输入取消：' "$action" "$selected"
                 IFS= read -r confirmation || { note ''; exit 0; }
                 [[ $confirmation == 确认 ]] || { note '操作已取消。'; continue; }
             fi
             if [[ $choice == 10 ]]; then uninstall_node "$selected" || :
-            elif [[ $choice == 9 ]]; then
-                selected_mode=$(lock_node; read_node "$selected"; verify_backend; builtin printf '%s' "$mode") || continue
-                download_deploy "$selected_mode" "$selected" || :
+            elif [[ $choice == 2 ]]; then
+                node_details "$selected" || :
+                node_action "$action" "$selected" || :
             else node_action "$action" "$selected" || :; fi ;;
-        7) download_deploy program || : ;;
-        8) download_deploy docker || : ;;
+        7) menu_deploy program || : ;;
+        8) menu_deploy docker || : ;;
+        9)
+            [[ -n $selected ]] || { note '请先选择节点。'; continue; }
+            selected_mode=$(lock_node; read_node "$selected"; verify_backend; builtin printf '%s' "$mode") || continue
+            paint '36' "更新节点 $selected 的程序版本"
+            node_details "$selected" || note '当前详情暂不可读取，实际状态请稍后复核。'
+            note '目标版本：官方当前发布版（由官方部署入口提供）。'
+            note '更新后会启动当前节点并启用自启动；配置保留，其他节点不变。'
+            builtin printf '%s' '输入“确认”继续，其余输入取消：'
+            IFS= read -r confirmation || { note ''; exit 0; }
+            [[ $confirmation == 确认 ]] || { note '操作已取消。'; continue; }
+            menu_deploy "$selected_mode" "$selected" || : ;;
         12)
             builtin printf '%s' '请选择部署模式：1. 独立程序  2. Docker（直接回车取消）：'
             IFS= read -r input || { note ''; exit 0; }
             case $input in
-                1) batch_menu_deploy program || : ;;
-                2) batch_menu_deploy docker || : ;;
+                1) menu_deploy program '' batch || : ;;
+                2) menu_deploy docker '' batch || : ;;
                 '') note '操作已取消。' ;;
                 *) note '部署模式无效，未执行安装。' ;;
             esac ;;
@@ -615,6 +752,16 @@ while true; do
             IFS= read -r confirmation || { note ''; exit 0; }
             [[ $confirmation == 确认 ]] || { note '操作已取消。'; continue; }
             if uninstall_manager; then exit 0; fi ;;
+        13)
+            note "当前管理脚本：$manager_version"
+            note '更新 SR 管理脚本；节点程序、运行状态和配置保持不变。'
+            builtin printf '%s' '输入“确认”继续，其余输入取消：'
+            IFS= read -r confirmation || { note ''; exit 0; }
+            [[ $confirmation == 确认 ]] || { note '操作已取消。'; continue; }
+            if menu_deploy program '' manager; then
+                note 'SR 管理脚本已更新。请重新输入 SR 打开新版本菜单。'
+                exit 0
+            fi ;;
         *) note '选项无效，请输入菜单中的数字。' ;;
     esac
 done

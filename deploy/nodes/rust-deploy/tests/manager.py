@@ -107,7 +107,9 @@ if args[0]=='curl':
     done()
 if args[0]=='install':
     state['installer_args']=args[1:]
-    if state.get('batch_wait') and '--batch-add' in args:
+    if state.get('installer_fail'):
+        done('synthetic_installer_failed',42)
+    if state.get('deployment_wait') or (state.get('batch_wait') and '--batch-add' in args):
         state['installer_process']={'pid':os.getpid(),'ppid':os.getppid(),
                                     'pgid':os.getpgrp(),'sid':os.getsid(0),
                                     'sigint_handler':str(signal.getsignal(signal.SIGINT))}
@@ -118,6 +120,7 @@ if args[0]=='install':
         state['installer_continued']=True
     done('synthetic_installer_reached')
 assert args[0]=='--kill-after=2s' and args[1].endswith('s')
+budget=int(args[1][:-1])
 args=args[2:]
 command=args.pop(0)
 if command=='systemctl':
@@ -127,12 +130,17 @@ if command=='systemctl':
     unit=args[-1]
     assert unit in ('jznode-rust-901.service','jznode-rust-902.service')
     node=unit.split('-')[-1].split('.')[0]
-    if args[0]=='is-enabled': done(code=0 if state.get('enabled',True) else 1)
+    if args[0]=='is-enabled':
+        if state.get('enabled_failure'): done(code=2)
+        done(code=0 if state.get('enabled',True) else 1)
     if args[0] in ('enable','disable'):
         state['enabled']=args[0]=='enable'
         done()
     if args[0]=='show':
         prop=args[1]
+        if state.get('slow_queries'):
+            time.sleep(budget)
+            done(code=124)
         if state.get('read_failure')==prop: done(code=1)
         if prop=='--property=FragmentPath': done('/etc/systemd/system/'+unit)
         if prop=='--property=DropInPaths': done('/etc/override.conf' if state.get('drop_in') else '')
@@ -149,6 +157,8 @@ if command=='journalctl':
     assert args==['--unit','jznode-rust-901.service','--lines','100','--no-pager','--output','cat']
     done('synthetic_log')
 if command.startswith('/opt/jznode-rust/nodes/'):
+    if args==['--version']:
+        done(state.get('runtime_version','JZ-Speed-Cloud-Node/0.1.1'))
     assert args[0]=='health' and args[1]=='--config'
     done(code=1 if state.get('health_failure') else 0)
 assert command=='docker' and args[:2]==['--host','unix:///var/run/docker.sock']
@@ -164,6 +174,9 @@ if args[:2]==['container','inspect']:
     assert args[-1]=='b'*64 and args[3]=='{{.State.Status}}'
     done(state['903'])
 if args[0]=='exec':
+    if args==['exec','b'*64,'/usr/local/bin/jz-node','--version']:
+        assert state['903']=='running'
+        done(state.get('runtime_version','JZ-Speed-Cloud-Node/0.1.1'))
     assert args==['exec','b'*64,'/usr/local/bin/jz-node','health','--config','/etc/jznode-rust/config.json']
     done(code=1 if state.get('health_failure') else 0)
 if args[0]=='logs':
@@ -230,7 +243,9 @@ class Harness:
         self.state = self.output / 'backend-state.json'
         self.calls = self.output / 'backend-calls.jsonl'
         self.env = dict(os.environ, SR_MANAGER_BACKEND=str(self.output / 'backend.py'),
-                        SR_MANAGER_STATE=str(self.state), SR_MANAGER_CALLS=str(self.calls))
+                        SR_MANAGER_STATE=str(self.state), SR_MANAGER_CALLS=str(self.calls),
+                        TERM='xterm-256color')
+        self.env.pop('NO_COLOR', None)
         self.secret = 'synthetic-config-content-private'
         self.menu_count = 0
 
@@ -266,7 +281,7 @@ class Harness:
     def state_value(self, key):
         return json.loads(self.state.read_text())[key]
 
-    def menu(self, steps, interrupt=None, expected=0):
+    def menu(self, steps, interrupt=None, expected=0, env=None):
         self.menu_count += 1
         name = 'pty-' + str(self.menu_count).zfill(2)
         evidence = {'name': name, 'interrupt': interrupt, 'expected_exit': expected,
@@ -276,7 +291,7 @@ class Harness:
         pid, fd = pty.fork()
         if pid == 0:
             os.execve('/bin/bash', ['/bin/bash', '--noprofile', '--norc', '-c', WRAPPER,
-                                   'manager-fixture', str(self.args.script)], self.env)
+                                   'manager-fixture', str(self.args.script)], self.env if env is None else env)
         output = bytearray()
         transcript = bytearray()
         interrupted = False
@@ -314,7 +329,7 @@ class Harness:
                             'pty_child_cancellation_observed')
                     require(self.secret.encode() not in transcript, 'menu_configuration_leaked')
                     evidence['phase'] = 'passed'
-                    return
+                    return bytes(transcript).decode('utf-8')
                 require(time.monotonic() < deadline, 'pty_exit_timeout')
                 if select.select([fd], [], [], 0.2)[0]:
                     try:
@@ -427,6 +442,50 @@ class Harness:
     def run(self):
         self.setup()
         self.check('list_three_nodes', all(str(node) in self.execute(['列表']) for node in NODE_IDS))
+        details = self.execute(['详情', '901'])
+        self.check('program_details_runtime_version_and_private_path',
+                   '节点 901 | 独立程序 | 运行中 | 自启动：是' in details
+                   and '当前已安装程序版本：0.1.1' in details
+                   and '配置位置：/etc/jznode-rust/901/config.json' in details
+                   and '\x1b[' not in details)
+        details = self.execute(['详情', '903'])
+        self.check('docker_details_live_version', 'Docker 容器 | 运行中' in details
+                   and '当前已安装程序版本：0.1.1' in details)
+        self.patch_state(**{'903': 'exited'})
+        before_calls = len(self.calls.read_text().splitlines())
+        details = self.execute(['详情', '903'])
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
+        self.check('stopped_docker_version_does_not_start_or_exec',
+                   '未运行，暂不可读取' in details
+                   and not any('exec' in call or 'start' in call or 'run' in call for call in calls))
+        self.patch_state(**{'903': 'running', 'runtime_version': self.secret + '\x1b[2J'})
+        self.check('unexpected_runtime_version_not_echoed',
+                   '当前已安装程序版本：未知' in self.execute(['详情', '901'])
+                   and '当前已安装程序版本：未知' in self.execute(['详情', '903']))
+        self.patch_state(runtime_version='JZ-Speed-Cloud-Node/0.1.1', enabled_failure=True)
+        self.check('enabled_query_failure_is_unknown', '自启动：未知' in self.execute(['详情', '901']))
+        self.patch_state(enabled_failure=False)
+        transcript = self.menu([('请输入选项：', b'0\n')])
+        self.check('grouped_colored_menu_and_overview',
+                   all(label in transcript for label in ('管理脚本 v0.1.4', '安装与更新', '卸载与退出',
+                                                         '13. 更新 SR 管理脚本', '[自启：是]',
+                                                         '/etc/jznode-rust/901/config.json'))
+                   and '\x1b[1;36m' in transcript)
+        for name, environment in (('no_color', dict(self.env, NO_COLOR='1')),
+                                  ('dumb_terminal', dict(self.env, TERM='dumb'))):
+            transcript = self.menu([('请输入选项：', b'0\n')], env=environment)
+            self.check(name + '_plain_text_menu', '\x1b[' not in transcript)
+        self.patch_state(read_failure='--property=ActiveState')
+        transcript = self.menu([('请输入选项：', b'0\n')])
+        self.check('failed_state_query_overview_is_unknown',
+                   '901  [状态未知' in transcript and '901  [独立程序]  [已停止]' not in transcript)
+        self.patch_state(read_failure=None, slow_queries=True)
+        started = time.monotonic()
+        transcript = self.menu([('请输入选项：', b'0\n')])
+        elapsed = time.monotonic() - started
+        self.check('overview_shared_query_budget', elapsed < 7
+                   and '其余节点或状态尚未读取' in transcript)
+        self.patch_state(slow_queries=False)
         self.check('program_health_status', '健康检查通过' in self.execute(['状态', '901']))
         self.execute(['停止', '901'])
         self.check('program_stop_only_selected', self.state_value('901') == 'inactive' and self.state_value('902') == 'active')
@@ -496,6 +555,56 @@ class Harness:
                    ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode()),
                    ('请输入选项：', b'0\n')])
         self.check('update_reuses_node_without_credentials', self.state_value('installer_args') == ['program', '--node-id', '901'])
+        self.patch_state(installer_args=[])
+        transcript = self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
+                                ('请输入选项：', b'9\n'), ('输入“确认”继续', b'\n'),
+                                ('请输入选项：', b'0\n')])
+        self.check('program_update_confirmation_explains_installer_effect',
+                   '目标版本：官方当前发布版' in transcript
+                   and '更新后会启动当前节点并启用自启动；配置保留，其他节点不变。' in transcript
+                   and '当前已安装程序版本：0.1.1' in transcript
+                   and self.state_value('installer_args') == [])
+        self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'903\n'),
+                   ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode()),
+                   ('请输入选项：', b'0\n')])
+        self.check('docker_update_reuses_node_without_credentials',
+                   self.state_value('installer_args') == ['docker', '--node-id', '903'])
+        self.patch_state(installer_args=[])
+        before_calls = len(self.calls.read_text().splitlines())
+        self.menu([('请输入选项：', b'13\n'), ('输入“确认”继续', b'\n'),
+                   ('请输入选项：', b'0\n')])
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
+        self.check('manager_update_cancel_does_not_download_or_install',
+                   self.state_value('installer_args') == [] and not any(call[0] == 'curl' for call in calls))
+        for setting, failure_name in (({'download': 'fail'}, 'download'), ({'installer_fail': True}, 'installer')):
+            self.patch_state(installer_args=[], **setting)
+            transcript = self.menu([('请输入选项：', b'13\n'), ('输入“确认”继续', '确认\n'.encode()),
+                                    ('请输入选项：', b'0\n')])
+            self.check('manager_update_' + failure_name + '_failure_not_success',
+                       'SR 管理脚本已更新。' not in transcript)
+            self.patch_state(download=None, installer_fail=False)
+        for action, steps in (
+                ('program_update', [('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
+                                    ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())]),
+                ('manager_update', [('请输入选项：', b'13\n'), ('输入“确认”继续', '确认\n'.encode())])):
+            for kind, expected in (('ctrl_c', 130), ('parent_term', 143)):
+                self.patch_state(deployment_wait=True, installer_continued=False, installer_args=[])
+                self.menu(steps, interrupt=kind, expected=expected)
+                self.check(action + '_' + kind + '_stops_child', not self.state_value('installer_continued'))
+        self.patch_state(deployment_wait=False, installer_args=[])
+        configs_before = {str(node): (CONFIG / str(node) / 'config.json').read_bytes() for node in NODE_IDS}
+        before_calls = len(self.calls.read_text().splitlines())
+        transcript = self.menu([('请输入选项：', b'13\n'), ('输入“确认”继续', '确认\n'.encode())])
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
+        self.check('manager_update_only_updates_script_and_exits_old_menu',
+                   self.state_value('installer_args') == ['--install-manager']
+                   and 'SR 管理脚本已更新。请重新输入 SR' in transcript
+                   and all((CONFIG / node / 'config.json').read_bytes() == data
+                           for node, data in configs_before.items())
+                   and self.state_value('901') == 'active' and self.state_value('902') == 'active'
+                   and self.state_value('903') == 'running'
+                   and not any(value in call for call in calls
+                               for value in ('start', 'stop', 'restart', 'enable', 'disable', 'rename')))
         self.check('no_download_directory_left', not list(Path('/root').glob('srnodes-manager.*')))
         self.execute(['卸载节点', '901'], success=False)
         self.check('uninstall_requires_confirmation', self.state_value('901') == 'active')

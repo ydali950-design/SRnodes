@@ -6,6 +6,7 @@ download/update path and registration are covered separately by manager.py.
 """
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import sys
@@ -241,6 +242,16 @@ class Harness(multi.Harness):
                     for node_id in (901, 902)), "both_nodes_listed_in_chinese")
         status = self.manager("状态", "901")
         require("运行中，健康检查通过".encode() in status.stdout, "running_status_chinese")
+        details = self.manager("详情", "901")
+        version, _ = self.command("manager_expected_runtime_version",
+                                  [str(self.args.bundle / "jz-node"), "--version"], seconds=5)
+        match = re.fullmatch(rb"JZ-Speed-Cloud-Node/([0-9]+\.[0-9]+\.[0-9]+)\n", version.stdout)
+        require(match is not None, "runtime_version_protocol")
+        self.check("details_matches_real_runtime_and_configuration",
+                   "运行中 | 自启动：是".encode() in details.stdout
+                   and "当前已安装程序版本：".encode() + match[1] in details.stdout
+                   and ("配置位置：" + str(first["config"])).encode() in details.stdout
+                   and b"\x1b[" not in details.stdout)
         self.preserve_second("list_and_status")
         self.phase = "manager_stop_901"
         self.manager("停止", "901")
@@ -250,6 +261,10 @@ class Harness(multi.Harness):
                     "manager_stop_program")
         else:
             require(self.container_state(first)["state"] in ("exited", "created"), "manager_stop_container")
+            details = self.manager("详情", "901")
+            self.check("stopped_docker_details_do_not_restart_container",
+                       "未运行，暂不可读取".encode() in details.stdout
+                       and self.container_state(first)["state"] in ("exited", "created"))
         self.check("stop_901_configuration_preserved", self.first_config == self.configuration(first))
         self.preserve_second("stop_901")
         self.phase = "manager_start_901"
