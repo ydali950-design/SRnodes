@@ -8,7 +8,7 @@
 
 ## GitHub 一键下载部署
 
-仓库根目录 `deploy.sh` 是公开 Release 的匿名 HTTPS 下载入口，默认固定发布 `v0.1.2`，仓库固定为 `ydali950-design/SRnodes`。它使用 curl，不需要 GitHub CLI、GitHub 登录或 Token；不接受 Token 参数，也不要把 Token 填入脚本。此发布复用已验收的原始安装包，内部程序版本仍为0.1.1，准确源码和程序身份以 Release 的提交及SHA256为准。
+仓库根目录 `deploy.sh` 是公开 Release 的匿名 HTTPS 下载入口，默认固定发布 `v0.1.3`，仓库固定为 `ydali950-design/SRnodes`。它使用 curl，不需要 GitHub CLI、GitHub 登录或 Token；不接受 Token 参数，也不要把 Token 填入脚本。本次使用已验收的原有 Rust 程序，加上批量只新增安装保护重新组包；安装包摘要变化，程序摘要保持不变，内部程序版本仍为0.1.1。准确源码和程序身份以 Release 的提交及SHA256为准。
 
 无参数默认独立程序/systemd 部署，在 root 会话执行：
 
@@ -34,7 +34,7 @@ bash ./deploy.sh docker
 
 菜单 **12. 批量添加节点** 先选择程序或 Docker，再由下载入口读取一次站点、一次隐藏密钥及一次节点ID列表。输入如 `17 18,19`，只接受空格/英文逗号分隔的明确ID；按输入顺序去重，最多100个不同ID，不接受范围、前导零和越界值。整批校验和确认通过后才下载一次已校验安装包，串行安装。普通失败继续下一项；中断和下层130/143退出停止后续任务，最后分别汇总成功、失败、跳过、未执行的ID。
 
-批量命令为 `bash ./deploy.sh program --batch-add` 或 `bash ./deploy.sh docker --batch-add`，仅允许交互终端，不接受三行管道批量输入，也不与显式版本、已有节点更新、旧容器替换或首次监听参数组合。站点、密钥和ID每项输入上限为4096字节；密钥保留原始空白，只通过原有三行stdin传给安装器，不写入argv、环境或临时凭据文件。
+批量命令为 `bash ./deploy.sh program --batch-add` 或 `bash ./deploy.sh docker --batch-add`，仅允许交互终端，不接受三行管道批量输入，也不与显式版本、已有节点更新、旧容器替换或首次监听参数组合。站点、密钥和ID每项输入上限为4096字节；密钥保留原始空白，只通过原有三行stdin传给安装器，不进入argv或环境。批量入口不额外生成凭据文件；安装器仍沿用root私有事务目录生成配置及安全发布流程。
 
 SR 的注册凭据保存在 root 私有目录 `/usr/local/lib/srnodes-manager`；不覆盖无本项目注册凭据的同名文件。节点操作核对原有 `managed`、配置摘要和准确的 systemd 服务或 Docker 身份，并与安装器共用部署锁。新增/更新从官方入口完整下载部署脚本，原始地址失败时使用 GitHub Contents API；不在持有部署锁时调用安装器。旧 Release 的安装包和清单保持不变，离线安装不会自动添加 SR。
 
