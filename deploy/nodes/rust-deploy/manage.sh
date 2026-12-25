@@ -74,7 +74,7 @@ usage() {
     note '  SR 卸载节点 节点ID 确认   卸载指定节点，保留配置、版本和日志'
     note '  SR 卸载管理命令 确认     仅移除 SR 命令，保留所有节点'
     note '  SR --help          显示帮助'
-    note '菜单9更新当前节点程序版本；菜单13只更新 SR 管理脚本。'
+    note '菜单9更新程序：已选择节点时同步更新该节点，未选择节点时仅更新管理程序。'
 }
 [[ $# == 1 && $1 == --help ]] && { usage; exit 0; }
 [[ ${BASH_VERSINFO[0]} -gt 4 || ( ${BASH_VERSINFO[0]} == 4 && ${BASH_VERSINFO[1]} -ge 3 ) ]] || fail '需要 Bash 4.3 或更新版本。'
@@ -604,9 +604,8 @@ render_menu() {
     note ''
     paint '36' '安装与更新'
     note '  7. 新增独立程序节点     8. 新增 Docker 节点'
-    note '  9. 更新当前节点程序版本'
+    note '  9. 更新程序'
     note '  12. 批量添加节点'
-    note '  13. 更新 SR 管理脚本'
     note ''
     paint '36' '卸载与退出'
     note '  10. 卸载当前节点（保留配置和日志）'
@@ -689,7 +688,7 @@ download_deploy_worker() {
             *) fail '节点安装或更新未完成，请查看上方原因。' ;;
         esac
     fi
-    if [[ $requested_action == manager ]]; then registration_check; fi
+    if [[ $requested_action == manager || -n $requested_node ]]; then registration_check; fi
     # Exit inside the function so EXIT cleanup can still read its local state.
     exit 0
 }
@@ -767,16 +766,26 @@ while true; do
         7) menu_deploy program || : ;;
         8) menu_deploy docker || : ;;
         9)
-            [[ -n $selected ]] || { note '请先选择节点。'; continue; }
-            selected_mode=$(lock_node; read_node "$selected"; verify_backend; builtin printf '%s' "$mode") || continue
-            paint '36' "更新节点 $selected 的程序版本"
-            details_with_timeout "$selected" || note '当前详情暂不可读取，实际状态请稍后复核。'
+            paint '36' '更新程序'
+            note "当前管理脚本：$manager_version"
+            update_action=
+            if [[ -n $selected ]]; then
+                selected_mode=$(lock_node; read_node "$selected"; verify_backend; builtin printf '%s' "$mode") || continue
+                details_with_timeout "$selected" || note '当前详情暂不可读取，实际状态请稍后复核。'
+                note "本次更新节点 $selected 和 SR 管理程序。"
+                note '更新后会启动当前节点并启用自启动；配置保留，其他节点不变。'
+            else
+                selected_mode=program; update_action=manager
+                note '当前未选择节点，本次仅更新 SR 管理程序；所有节点保持不变。'
+            fi
             note '目标版本：官方当前发布版（由官方部署入口提供）。'
-            note '更新后会启动当前节点并启用自启动；配置保留，其他节点不变。'
             builtin printf '%s' '输入“确认”继续，其余输入取消：'
             IFS= read -r confirmation || { note ''; exit 0; }
             [[ $confirmation == 确认 ]] || { note '操作已取消。'; continue; }
-            menu_deploy "$selected_mode" "$selected" || : ;;
+            if menu_deploy "$selected_mode" "$selected" "$update_action"; then
+                note '程序更新完成。请重新输入 SR 打开新版本菜单。'
+                exit 0
+            fi ;;
         12)
             builtin printf '%s' '请选择部署模式：1. 独立程序  2. Docker（直接回车取消）：'
             IFS= read -r input || { note ''; exit 0; }
@@ -791,16 +800,6 @@ while true; do
             IFS= read -r confirmation || { note ''; exit 0; }
             [[ $confirmation == 确认 ]] || { note '操作已取消。'; continue; }
             if uninstall_manager; then exit 0; fi ;;
-        13)
-            note "当前管理脚本：$manager_version"
-            note '更新 SR 管理脚本；节点程序、运行状态和配置保持不变。'
-            builtin printf '%s' '输入“确认”继续，其余输入取消：'
-            IFS= read -r confirmation || { note ''; exit 0; }
-            [[ $confirmation == 确认 ]] || { note '操作已取消。'; continue; }
-            if menu_deploy program '' manager; then
-                note 'SR 管理脚本已更新。请重新输入 SR 打开新版本菜单。'
-                exit 0
-            fi ;;
         *) note '选项无效，请输入菜单中的数字。' ;;
     esac
 done

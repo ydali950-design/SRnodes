@@ -131,7 +131,8 @@ if args[0]=='install':
         print('synthetic_batch_waiting',flush=True)
         time.sleep(1)
         state['installer_continued']=True
-    if args[1:]==['--install-manager']:
+    if (args[1:]==['--install-manager'] or
+        (len(args)==4 and args[1] in ('program','docker') and args[2]=='--node-id')):
         script=os.environ['SR_MANAGER_NEXT_SCRIPT']
         for action in ('--check-register','--register'):
             result=subprocess.run(['/bin/bash',script,action],stdout=subprocess.PIPE,
@@ -300,6 +301,18 @@ class Harness:
 
     def state_value(self, key):
         return json.loads(self.state.read_text())[key]
+
+    def next_manager(self, name):
+        path = self.output / 'manager-next.sh'
+        safe(path)
+        path.write_bytes(self.args.script.read_bytes()
+                         + ('\n# Synthetic manager update ' + name + '.\n').encode())
+
+    def registered_update(self, old):
+        return (identity(COMMAND) != old[0] and sha(COMMAND) != old[1]
+                and COMMAND.read_bytes() == (self.output / 'manager-next.sh').read_bytes()
+                and (REGISTRY / 'managed').read_text().splitlines() == ['srnodes-manager-v1', sha(COMMAND)]
+                and stat.S_IMODE(COMMAND.stat().st_mode) == 0o700)
 
     def menu(self, steps, interrupt=None, expected=0, env=None):
         self.menu_count += 1
@@ -491,9 +504,9 @@ class Harness:
         transcript = self.menu([('请输入选项：', b'0\n')])
         self.check('grouped_colored_menu_and_overview',
                    all(label in transcript for label in ('管理脚本 v0.1.4', '安装与更新', '卸载与退出',
-                                                         '13. 更新 SR 管理脚本', '[自启：是]',
+                                                         '9. 更新程序', '[自启：是]',
                                                          '/etc/jznode-rust/901/config.json'))
-                   and '\x1b[1;36m' in transcript)
+                   and '13.' not in transcript and '\x1b[1;36m' in transcript)
         for name, environment in (('no_color', dict(self.env, NO_COLOR='1')),
                                   ('dumb_terminal', dict(self.env, TERM='dumb'))):
             transcript = self.menu([('请输入选项：', b'0\n')], env=environment)
@@ -595,10 +608,17 @@ class Harness:
         self.menu([('请输入选项：', b'7\n'), ('请输入选项：', b'0\n')])
         self.check('failed_download_never_executes', self.state_value('installer_args') == [])
         self.patch_state(download=None)
-        self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
-                   ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode()),
-                   ('请输入选项：', b'0\n')])
+        self.next_manager('program-update')
+        old_command = (identity(COMMAND), sha(COMMAND))
+        configs_before = {str(node): (CONFIG / str(node) / 'config.json').read_bytes() for node in NODE_IDS}
+        transcript = self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
+                                ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())])
         self.check('update_reuses_node_without_credentials', self.state_value('installer_args') == ['program', '--node-id', '901'])
+        self.check('selected_program_update_registers_new_manager_and_exits',
+                   self.registered_update(old_command) and '程序更新完成。请重新输入 SR' in transcript
+                   and all((CONFIG / node / 'config.json').read_bytes() == data
+                           for node, data in configs_before.items())
+                   and self.state_value('902') == 'active' and self.state_value('903') == 'running')
         self.patch_state(installer_args=[])
         transcript = self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
                                 ('请输入选项：', b'9\n'), ('输入“确认”继续', b'\n'),
@@ -608,53 +628,57 @@ class Harness:
                    and '更新后会启动当前节点并启用自启动；配置保留，其他节点不变。' in transcript
                    and '当前已安装程序版本：0.1.1' in transcript
                    and self.state_value('installer_args') == [])
-        self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'903\n'),
-                   ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode()),
-                   ('请输入选项：', b'0\n')])
+        self.next_manager('docker-update')
+        old_command = (identity(COMMAND), sha(COMMAND))
+        transcript = self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'903\n'),
+                                ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())])
         self.check('docker_update_reuses_node_without_credentials',
                    self.state_value('installer_args') == ['docker', '--node-id', '903'])
+        self.check('selected_docker_update_registers_new_manager_and_exits',
+                   self.registered_update(old_command) and '程序更新完成。请重新输入 SR' in transcript
+                   and all((CONFIG / node / 'config.json').read_bytes() == data
+                           for node, data in configs_before.items())
+                   and self.state_value('901') == 'active' and self.state_value('902') == 'active')
         self.patch_state(installer_args=[])
         before_calls = len(self.calls.read_text().splitlines())
-        self.menu([('请输入选项：', b'13\n'), ('输入“确认”继续', b'\n'),
+        self.menu([('请输入选项：', b'9\n'), ('输入“确认”继续', b'\n'),
                    ('请输入选项：', b'0\n')])
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
         self.check('manager_update_cancel_does_not_download_or_install',
                    self.state_value('installer_args') == [] and not any(call[0] == 'curl' for call in calls))
         for setting, failure_name in (({'download': 'fail'}, 'download'), ({'installer_fail': True}, 'installer')):
             self.patch_state(installer_args=[], **setting)
-            transcript = self.menu([('请输入选项：', b'13\n'), ('输入“确认”继续', '确认\n'.encode()),
+            transcript = self.menu([('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode()),
                                     ('请输入选项：', b'0\n')])
             self.check('manager_update_' + failure_name + '_failure_not_success',
-                       'SR 管理脚本已更新。' not in transcript)
+                       '程序更新完成。' not in transcript)
             self.patch_state(download=None, installer_fail=False)
         for action, steps in (
                 ('program_update', [('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
                                     ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())]),
-                ('manager_update', [('请输入选项：', b'13\n'), ('输入“确认”继续', '确认\n'.encode())])):
+                ('manager_update', [('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())])):
             for kind, expected in (('ctrl_c', 130), ('parent_term', 143)):
                 self.patch_state(deployment_wait=True, installer_continued=False, installer_args=[])
                 self.menu(steps, interrupt=kind, expected=expected)
                 self.check(action + '_' + kind + '_stops_child', not self.state_value('installer_continued'))
         self.patch_state(deployment_wait=False, installer_args=[])
+        self.next_manager('unselected-update')
         configs_before = {str(node): (CONFIG / str(node) / 'config.json').read_bytes() for node in NODE_IDS}
         old_command = (identity(COMMAND), sha(COMMAND))
         before_calls = len(self.calls.read_text().splitlines())
-        transcript = self.menu([('请输入选项：', b'13\n'), ('输入“确认”继续', '确认\n'.encode())])
+        transcript = self.menu([('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())])
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
         self.check('manager_update_only_updates_script_and_exits_old_menu',
                    self.state_value('installer_args') == ['--install-manager']
-                   and 'SR 管理脚本已更新。请重新输入 SR' in transcript
+                   and '程序更新完成。请重新输入 SR' in transcript
+                   and '当前未选择节点，本次仅更新 SR 管理程序' in transcript
                    and all((CONFIG / node / 'config.json').read_bytes() == data
                            for node, data in configs_before.items())
                    and self.state_value('901') == 'active' and self.state_value('902') == 'active'
                    and self.state_value('903') == 'running'
                    and not any(value in call for call in calls
                                for value in ('start', 'stop', 'restart', 'enable', 'disable', 'rename')))
-        self.check('manager_update_replaces_registered_script_atomically',
-                   identity(COMMAND) != old_command[0] and sha(COMMAND) != old_command[1]
-                   and COMMAND.read_bytes() == (self.output / 'manager-next.sh').read_bytes()
-                   and (REGISTRY / 'managed').read_text().splitlines() == ['srnodes-manager-v1', sha(COMMAND)]
-                   and stat.S_IMODE(COMMAND.stat().st_mode) == 0o700)
+        self.check('manager_update_replaces_registered_script_atomically', self.registered_update(old_command))
         self.check('no_download_directory_left', not list(Path('/root').glob('srnodes-manager.*')))
         self.execute(['卸载节点', '901'], success=False)
         self.check('uninstall_requires_confirmation', self.state_value('901') == 'active')
@@ -687,8 +711,7 @@ class Harness:
         self.files.pop(removed_unit)
         self.check('uninstalled_program_status', '已卸载，配置已保留' in self.execute(['状态', '901']))
         self.menu([('请输入选项：', b'1\n'), ('请输入节点 ID', b'901\n'),
-                   ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode()),
-                   ('请输入选项：', b'0\n')])
+                   ('请输入选项：', b'9\n'), ('输入“确认”继续', '确认\n'.encode())])
         self.check('uninstalled_node_reinstall_uses_saved_identity', self.state_value('installer_args') == ['program', '--node-id', '901'])
         self.execute(['卸载节点', '903', '确认'])
         self.check('docker_uninstall_retains_stopped_backup', self.state_value('903') == 'exited'
