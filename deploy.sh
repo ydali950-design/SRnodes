@@ -126,10 +126,25 @@ deployment_finish() {
     exit "$code"
 }
 trap deployment_finish EXIT
+prepare_batch_input() {
+    # Establish counted-read mode before displaying the prompt. Otherwise a
+    # fast Ctrl-D can arrive while the terminal still uses canonical EOF.
+    stty -icanon min 1 time 0 <&"$tty_fd" || fail '无法设置终端输入模式，未执行安装。'
+}
 batch_read() {
-    local name=$1
-    IFS= read -r -n 4097 "$name" <&"$tty_fd" || fail '输入已取消，未执行安装。'
-    [[ ${#input_site} -le 4096 && ${#input_key} -le 4096 && ${#input_nodes} -le 4096 ]] || fail '单项输入不得超过4096字节，未执行安装。'
+    local limit=${2-4096} input_byte=
+    local -n input_value=$1
+    export -n input_byte input_value
+    input_value=
+    while true; do
+        IFS= read -r -n 1 input_byte <&"$tty_fd" || fail '输入已取消，未执行安装。'
+        # Counted terminal reads may deliver Ctrl-D as data instead of EOF.
+        # Consume one byte at a time so cancellation never waits for the limit.
+        [[ $input_byte != $'\004' ]] || fail '输入已取消，未执行安装。'
+        [[ -n $input_byte ]] || return 0
+        input_value+=$input_byte
+        [[ ${#input_value} -le $limit ]] || fail "单项输入不得超过${limit}字节，未执行安装。"
+    done
 }
 if [[ $batch_add == 1 ]]; then
     trap 'exit 130' INT
@@ -137,6 +152,7 @@ if [[ $batch_add == 1 ]]; then
     exec {tty_fd}<> /dev/tty || fail '无法打开交互终端。'
     input_tty_state=$(stty -g <&"$tty_fd") || fail '无法读取终端设置，未执行安装。'
     [[ -n $input_tty_state ]] || fail '终端设置为空，未执行安装。'
+    prepare_batch_input
     builtin printf '%s' '请输入站点 HTTPS 地址：' >&"$tty_fd"
     batch_read input_site
     [[ -n $input_site ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
@@ -145,6 +161,7 @@ if [[ $batch_add == 1 ]]; then
     batch_read input_key
     restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
     [[ -n $input_key ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
+    prepare_batch_input
     builtin printf '%s' '请输入节点 ID 列表（空格或英文逗号分隔，最多100个）：' >&"$tty_fd"
     batch_read input_nodes
     [[ -n $input_nodes ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
@@ -163,7 +180,7 @@ if [[ $batch_add == 1 ]]; then
     builtin printf '将按 %s 模式依次添加 %s 个节点，已有节点跳过。\n节点 ID：' "$mode" "${#batch_ids[@]}" >&"$tty_fd"
     builtin printf ' %s' "${batch_ids[@]}" >&"$tty_fd"
     builtin printf '\n%s' '输入“确认”开始，其余输入取消：' >&"$tty_fd"
-    IFS= read -r -n 64 confirmation <&"$tty_fd" || fail '输入已取消，未执行安装。'
+    batch_read confirmation 64
     restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
     input_tty_state=
     exec {tty_fd}>&-

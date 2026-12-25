@@ -403,9 +403,12 @@ def batch_cases(output, command_prefix, base_env, key, result):
         cases.append({"name": "batch_key_input_" + kind, "nodes": [], "steps": 1,
                       "interrupt": (prompts[1], kind), "code": 143, "downloads": []})
     for initial_echo in (True, False):
-        cases.append({"name": "batch_key_eof_echo_" + str(int(initial_echo)), "nodes": [], "steps": 1,
-                      "interrupt": (prompts[1], "eof"), "code": 1, "downloads": [],
-                      "initial_echo": initial_echo})
+        for step, label in enumerate(("site", "key", "ids", "confirm")):
+            cases.append({"name": "batch_" + label + "_eof_echo_" + str(int(initial_echo)),
+                          "ids": "17", "nodes": [], "steps": step,
+                          "interrupt": (prompts[step], "eof"), "code": 1, "downloads": [],
+                          "initial_echo": initial_echo,
+                          **({"pending": ["17"]} if step == 3 else {})})
     for kind in ("ctrl_c", "term", "parent_term"):
         cases.append({"name": "batch_echo_off_key_" + kind, "nodes": [], "steps": 1,
                       "interrupt": (prompts[1], kind), "code": 130 if kind == "ctrl_c" else 143,
