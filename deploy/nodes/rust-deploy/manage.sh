@@ -747,22 +747,69 @@ if (( $# > 0 )); then
     fail '命令无效，请输入 SR --help 查看中文帮助。'
 fi
 [[ -t 0 && -t 1 ]] || fail '交互菜单需要终端；自动化操作请使用 SR --help 中的中文子命令。'
+menu_cancel_reader() {
+    # Kill only the named, live Bash job. Never signal a saved PID after reuse.
+    builtin kill -KILL -- '%coproc SRNODES_INPUT_READER ' >/dev/null 2>&1 || :
+}
+menu_field_reader() {
+    local start= value= ack=
+    export -n start value ack
+    trap - EXIT ERR INT TERM
+    IFS= read -r start && [[ $start == start ]] || return 1
+    # Preserve UTF-8 and Tab under LC_ALL=C instead of silently turning an
+    # invalid confirmation into the empty answer that selects the default.
+    bind 'set input-meta on' && bind 'set convert-meta off' &&
+        bind 'set output-meta on' && bind '"\C-i": self-insert' || return 1
+    builtin printf '%s\n' "$input_prompt" >&"$input_tty_fd"
+    IFS= read -e -r -n "$((input_limit + 1))" -p '> ' value \
+        <&"$input_tty_fd" 2>&"$input_tty_fd" || return 1
+    builtin printf '%s\0' "$value" || return 1
+    IFS= read -r ack && [[ $ack == ack ]] || return 1
+}
 menu_read() {
-    local code limit=${3:-4096} menu_value=
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    # Keep UTF-8 and Tab as input under LC_ALL=C, so invalid confirmation text
-    # cannot be discarded by Readline and mistaken for the default empty answer.
-    bind 'set input-meta on' 'set convert-meta off' 'set output-meta on' \
-        '"\C-i": self-insert' 2>/dev/null || fail '无法设置终端输入编辑。'
-    # A separate ASCII prompt avoids cutting a Chinese prompt mid-byte during
-    # horizontal scrolling. Stdout is the verified TTY, unlike original stderr.
-    note "$1"
-    if IFS= read -e -r -n "$((limit + 1))" -p '> ' menu_value 2>&1; then code=0; else code=$?; fi
-    trap - INT TERM
-    (( code != 0 )) || (( ${#menu_value} <= limit )) || fail '输入过长，操作未执行。'
-    builtin printf -v "$2" '%s' "$menu_value"
-    return "$code"
+    local input_prompt=$1 input_limit=${3:-4096} input_tty_fd= input_state= old_traps=
+    local input_cancel=0 input_pid= input_read_fd= input_write_fd=
+    local value= read_ok=0 wait_code=1 restore_code=0
+    export -n value "$2"
+    command -v stty >/dev/null || fail '缺少终端管理命令 stty。'
+    exec {input_tty_fd}<> /dev/tty || fail '无法打开交互终端。'
+    if ! input_state=$(stty -g <&"$input_tty_fd") || [[ -z $input_state ]]; then
+        exec {input_tty_fd}>&-
+        fail '无法读取终端设置。'
+    fi
+    old_traps=$(trap -p INT TERM PIPE)
+    trap 'input_cancel=130; menu_cancel_reader' INT
+    trap 'input_cancel=143; menu_cancel_reader' TERM
+    # A cancelled helper can close its pipe before the acknowledgement write.
+    trap '' PIPE
+    # Readline runs in a read-only child. The parent's signal trap immediately
+    # cancels that job, closing the pipe and releasing the parent's plain read.
+    coproc SRNODES_INPUT_READER { menu_field_reader; }
+    input_pid=$!
+    if (( input_cancel == 0 )) && exec {input_read_fd}<&"${SRNODES_INPUT_READER[0]-}" &&
+       (( input_cancel == 0 )) && exec {input_write_fd}>&"${SRNODES_INPUT_READER[1]-}"; then
+        if (( input_cancel == 0 )); then
+            builtin printf 'start\n' >&"$input_write_fd" || { (( input_cancel != 0 )) || input_cancel=1; }
+        fi
+        if (( input_cancel == 0 )) && IFS= read -r -d '' value <&"$input_read_fd"; then read_ok=1; fi
+        if (( input_cancel == 0 && read_ok == 1 )); then
+            builtin printf 'ack\n' >&"$input_write_fd" || { (( input_cancel != 0 )) || input_cancel=1; }
+        fi
+    else (( input_cancel != 0 )) || input_cancel=1; fi
+    if (( input_cancel != 0 || read_ok == 0 )); then menu_cancel_reader; fi
+    if [[ -n $input_write_fd ]]; then exec {input_write_fd}>&-; input_write_fd=; fi
+    if [[ -n $input_read_fd ]]; then exec {input_read_fd}<&-; input_read_fd=; fi
+    if wait "$input_pid"; then wait_code=0; else wait_code=$?; fi
+    if (( input_cancel != 0 )); then menu_cancel_reader; wait "$input_pid" 2>/dev/null || :; fi
+    stty "$input_state" <&"$input_tty_fd" || restore_code=1
+    exec {input_tty_fd}>&-
+    trap - INT TERM PIPE
+    [[ -z $old_traps ]] || builtin eval "$old_traps"
+    (( input_cancel == 0 )) || exit "$input_cancel"
+    (( restore_code == 0 )) || fail '终端设置恢复失败，操作未执行。'
+    (( read_ok == 1 && wait_code == 0 )) || return 1
+    (( ${#value} <= input_limit )) || fail '输入过长，操作未执行。'
+    builtin printf -v "$2" '%s' "$value"
 }
 menu_confirm() {
     local answer

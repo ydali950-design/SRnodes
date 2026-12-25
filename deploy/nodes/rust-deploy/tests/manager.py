@@ -415,6 +415,7 @@ class Harness:
         output = bytearray()
         transcript = bytearray()
         interrupted = False
+        input_helpers = {}
         evidence['manager_pid'] = pid
         try:
             for prompt_index, (marker, answer) in enumerate(steps):
@@ -429,9 +430,18 @@ class Harness:
                         chunk = os.read(fd, 65536)
                         output.extend(chunk)
                         transcript.extend(chunk)
+                children = (Path('/proc') / str(pid) / 'task' / str(pid) / 'children').read_text().split()
+                require(len(children) == 1, 'pty_input_has_one_readonly_helper')
+                for child_pid in children:
+                    fields = (Path('/proc') / child_pid / 'stat').read_text().split(') ', 1)[1].split()
+                    input_helpers[child_pid] = {'pid': int(child_pid), 'starttime': fields[19]}
+                evidence['input_helpers'] = list(input_helpers.values())
                 if answer is None:
                     os.kill(pid, signal.SIGTERM)
                     evidence['input_parent_term_sent'] = True
+                elif answer == 'group_term':
+                    os.killpg(pid, signal.SIGTERM)
+                    evidence['input_group_term_sent'] = True
                 else:
                     os.write(fd, answer)
                 output.clear()
@@ -455,6 +465,8 @@ class Harness:
                     require(not interrupt or b'synthetic_batch_cancelled' in transcript,
                             'pty_child_cancellation_observed')
                     require(self.secret.encode() not in transcript, 'menu_configuration_leaked')
+                    evidence['input_helpers_stopped'] = all(process_stopped(item) for item in input_helpers.values())
+                    require(evidence['input_helpers_stopped'], 'pty_input_helper_not_stopped')
                     evidence['terminal_restored'] = termios.tcgetattr(fd) == initial_terminal
                     require(evidence['terminal_restored'], 'menu_terminal_state_not_restored')
                     evidence['phase'] = 'passed'
@@ -607,6 +619,7 @@ class Harness:
                              (b'12\n', 'uninstall_manager')):
             for answer, signal_name, expected in ((b'\x04', 'eof', 0), (b'\x03', 'ctrl_c', 130),
                                                   (None, 'parent_term', 143),
+                                                  ('group_term', 'group_term', 143),
                                                   (b'x' * 65 + b'\n\n', 'too_long', 1)):
                 before_calls = len(self.calls.read_text().splitlines())
                 before_files = {path: (identity(path), sha(path)) for path in
