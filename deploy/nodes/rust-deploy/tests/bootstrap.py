@@ -370,8 +370,14 @@ def batch_cases(output, command_prefix, base_env, key, result):
         else:
             completed = subprocess.run(command, input=b"", env=env, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, timeout=45, check=False)
-        require(completed.returncode == case.get("code", 0), name + "_exit_status")
         transcript = completed.stdout + completed.stderr
+        redacted = transcript
+        entered_secret = case.get("secret", secret)
+        for value in sorted({entered_secret, entered_secret.strip(), key.encode()}, key=len, reverse=True):
+            if value:
+                redacted = redacted.replace(value, b"[REDACTED_SECRET]")
+        (folder / "transcript.redacted.txt").write_bytes(redacted)
+        require(completed.returncode == case.get("code", 0), name + "_exit_status")
         require(key.encode() not in transcript, name + "_credential_hidden")
         records = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
         require([item["node"] for item in records] == case["nodes"], name + "_serial_node_order")
