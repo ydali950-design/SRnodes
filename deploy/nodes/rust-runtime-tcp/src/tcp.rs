@@ -26,7 +26,8 @@ pub(super) async fn drive<C: Codec>(
     let mut target_eof = false;
     let mut upload_closed = false;
     let mut download_closed = false;
-    let idle = tokio::time::sleep(TCP_IDLE_TIMEOUT);
+    let mut last_activity = Instant::now();
+    let idle = tokio::time::sleep_until(last_activity + TCP_IDLE_TIMEOUT);
     tokio::pin!(idle);
     loop {
         context.ensure_active()?;
@@ -37,7 +38,7 @@ pub(super) async fn drive<C: Codec>(
         let shutdown_upload = client_eof && upload_rate.is_none();
         let shutdown_download = target_eof && download_rate.is_none() && controls.is_empty();
         let activity = tokio::select! {
-            _ = &mut idle => return Err(TransportError::Timeout),
+            _ = &mut idle => return Err(TransportError::Timeout.at(ConnectionStage::TcpIdle, last_activity.elapsed())),
             result = client_read.read(&mut client_buffer), if !client_eof && upload_rate.is_none()
                 && upload.room_for(MAX_PLAINTEXT_OUTPUT) => {
                 let size = result?;
@@ -88,8 +89,8 @@ pub(super) async fn drive<C: Codec>(
             }
         };
         if activity {
-            idle.as_mut()
-                .reset(tokio::time::Instant::now() + TCP_IDLE_TIMEOUT);
+            last_activity = Instant::now();
+            idle.as_mut().reset(last_activity + TCP_IDLE_TIMEOUT);
         }
     }
 }

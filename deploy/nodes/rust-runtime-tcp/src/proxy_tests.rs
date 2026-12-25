@@ -44,11 +44,16 @@ async fn proxy_header_read_obeys_listener_cancellation() {
     client.write_all(b"PRO").await.unwrap();
     tokio::task::yield_now().await;
     context.view.cancel.cancel();
-    assert!(timeout(Duration::from_millis(250), task)
+    let error = timeout(Duration::from_millis(250), task)
         .await
         .unwrap()
         .unwrap()
-        .is_err());
+        .unwrap_err();
+    assert_eq!(error.location().unwrap().0, ConnectionStage::ProxyHeader);
+    assert_eq!(
+        error.outcome(),
+        jz_runtime_transport::ConnectionOutcome::Cancelled
+    );
     assert_eq!(context.user.meter.snapshot().unwrap().u, 0);
     assert!(context.services.events.capture().unwrap().alive.is_empty());
 }

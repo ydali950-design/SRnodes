@@ -13,11 +13,12 @@ use jz_node_config::header::{self, ConnectType, ParseResult, TargetHeader};
 use jz_node_relay::TcpDownload;
 use jz_runtime_session::{AuthTime, DecodedTcp, SessionCodec, SessionError, MAX_CONTROL_OUTPUT};
 use jz_runtime_transport::{
-    DatagramFactory, ListenerView, Services, SessionContext, TransportError, CONNECT_TIMEOUT,
-    HANDSHAKE_TIMEOUT, STREAM_BUFFER,
+    ConnectionStage, DatagramFactory, ListenerView, Services, SessionContext, TransportError,
+    CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, STREAM_BUFFER,
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::{tcp::OwnedReadHalf, TcpStream};
+use tokio::time::Instant;
 
 use queue::Queue;
 
@@ -51,59 +52,87 @@ pub async fn run_connection(
     services: Arc<Services>,
     datagrams: Arc<dyn DatagramFactory>,
 ) -> Result<(), TransportError> {
-    if view.cancel.is_cancelled() {
-        return Err(TransportError::Cancelled);
-    }
-    // Match the original accepted-client and remote-target TCP_NODELAY setup.
-    stream.set_nodelay(true)?;
+    located(ConnectionStage::TcpSetup, async {
+        if view.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        // Match the original accepted-client and remote-target TCP_NODELAY setup.
+        stream.set_nodelay(true)?;
+        Ok(())
+    })
+    .await?;
     // This address is forwarding metadata, not user authentication. No account
     // or traffic is recorded until the existing SSR handshake authenticates.
     let peer = if services.proxy_protocol {
-        jz_runtime_net::proxy_protocol::read_tcp(&mut stream, peer, &view.cancel).await?
+        located(ConnectionStage::ProxyHeader, async {
+            jz_runtime_net::proxy_protocol::read_tcp(&mut stream, peer, &view.cancel)
+                .await
+                .map_err(TransportError::from)
+        })
+        .await?
     } else {
         peer
     };
-    let mut codec = view.security.new_tcp_session(tcp_mss(&stream))?;
-    if codec.generation() != view.security.generation() {
-        return Err(TransportError::State);
-    }
+    let mut codec = located(ConnectionStage::TcpSetup, async {
+        let codec = view.security.new_tcp_session(tcp_mss(&stream))?;
+        if codec.generation() != view.security.generation() {
+            return Err(TransportError::State);
+        }
+        Ok(codec)
+    })
+    .await?;
     let (mut client_read, client_write) = stream.into_split();
     let mut client_write = TcpDownload::handshake(client_write);
     let mut output = Queue::default();
     let cancellation = view.cancel.clone();
-    let initial = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return Err(TransportError::Cancelled),
-        result = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(
-            &mut client_read, &mut client_write, &mut output, &mut codec,
-            view, services, peer,
-        )) => result.map_err(|_| TransportError::Timeout)??,
-    };
+    let initial = located(ConnectionStage::Handshake, async {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(TransportError::Cancelled),
+            result = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(
+                &mut client_read, &mut client_write, &mut output, &mut codec,
+                view, services, peer,
+            )) => result.map_err(|_| TransportError::Timeout)?,
+        }
+    })
+    .await?;
     let context = initial.context;
-    context
-        .guard(while_writing(
+    located(
+        ConnectionStage::Audit,
+        context.guard(while_writing(
             context.audit(&initial.audit),
             &mut output,
             &mut client_write,
             Some(&context),
-        ))
-        .await?;
-    context.record_alive()?;
+        )),
+    )
+    .await?;
+    located(ConnectionStage::TcpSetup, async { context.record_alive() }).await?;
     match initial.header.connect_type {
         ConnectType::Tcp => {
-            let target = context
-                .guard(while_writing(
-                    async {
-                        let targets = context.targets(&initial.header, false).await?;
-                        connect(&context, targets).await
-                    },
+            let targets = located(
+                ConnectionStage::TargetDns,
+                context.guard(while_writing(
+                    context.targets(&initial.header, false),
                     &mut output,
                     &mut client_write,
                     Some(&context),
-                ))
-                .await?;
-            context
-                .guard(tcp::drive(
+                )),
+            )
+            .await?;
+            let target = located(
+                ConnectionStage::TargetConnect,
+                context.guard(while_writing(
+                    connect(&context, targets),
+                    &mut output,
+                    &mut client_write,
+                    Some(&context),
+                )),
+            )
+            .await?;
+            located(
+                ConnectionStage::TcpRelay,
+                context.guard(tcp::drive(
                     &mut codec,
                     client_read,
                     client_write,
@@ -111,13 +140,14 @@ pub async fn run_connection(
                     output,
                     initial.payload,
                     &context,
-                ))
-                .await
+                )),
+            )
+            .await
         }
         ConnectType::UdpOverTcp => {
-            context.ensure_active()?;
-            context
-                .guard(udp::drive(
+            located(
+                ConnectionStage::UdpRelay,
+                context.guard(udp::drive(
                     &mut codec,
                     client_read,
                     client_write,
@@ -125,8 +155,9 @@ pub async fn run_connection(
                     output,
                     initial.payload,
                     &context,
-                ))
-                .await
+                )),
+            )
+            .await
         }
     }
 }
@@ -161,6 +192,7 @@ async fn handshake(
     let mut context: Option<SessionContext> = None;
     let mut initial = Vec::new();
     let mut wire = vec![0; STREAM_BUFFER];
+    let mut received_input = false;
     loop {
         if let Some((header, payload, audit)) = initial_request(&initial)? {
             return Ok(Initial {
@@ -179,9 +211,13 @@ async fn handshake(
             }
         }).await?;
         if read == 0 {
+            if !received_input {
+                return Err(TransportError::EmptyInput);
+            }
             codec.finish_input()?;
             return Err(TransportError::Header);
         }
+        received_input = true;
         // The UID known before this read decides its user-rate debt. A block
         // that first establishes identity is never charged to that user later.
         let rate = async {
@@ -267,7 +303,9 @@ async fn while_writing<T>(
     loop {
         tokio::select! {
             result = &mut operation => return result,
-            result = output.write(writer, context.map(|value| &value.account)), if !output.is_empty() => { result?; }
+            // Control writes run beside audit/DNS/connect. Attribute a failed
+            // write here before an outer operation can attach its own stage.
+            result = located(ConnectionStage::TcpRelay, output.write(writer, context.map(|value| &value.account))), if !output.is_empty() => { result?; }
         }
     }
 }
@@ -276,8 +314,9 @@ async fn connect(
     context: &SessionContext,
     targets: Vec<SocketAddr>,
 ) -> Result<TcpStream, TransportError> {
-    context
-        .guard(async {
+    located(
+        ConnectionStage::TargetConnect,
+        context.guard(async {
             tokio::time::timeout(CONNECT_TIMEOUT, async {
                 let mut last = TransportError::Policy;
                 for target in targets {
@@ -294,8 +333,19 @@ async fn connect(
             })
             .await
             .map_err(|_| TransportError::Timeout)?
-        })
+        }),
+    )
+    .await
+}
+
+async fn located<T>(
+    stage: ConnectionStage,
+    operation: impl Future<Output = Result<T, TransportError>>,
+) -> Result<T, TransportError> {
+    let started = Instant::now();
+    operation
         .await
+        .map_err(|error| error.at(stage, started.elapsed()))
 }
 
 fn rate_block(context: &SessionContext, bytes: Vec<u8>, upload: bool) -> BlockFuture {

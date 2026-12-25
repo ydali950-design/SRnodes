@@ -354,7 +354,7 @@ async fn account_and_listener_cancellation_interrupt_idle_socket_reads() {
                     .await
                     .unwrap()
                     .unwrap(),
-                Err(TransportError::Cancelled)
+                Err(error) if matches!(error.root_cause(), TransportError::Cancelled)
             ));
         }
     })
@@ -367,17 +367,24 @@ async fn unauthenticated_eof_cannot_connect_or_charge_a_user() {
         let (_registry, context) = setup();
         let (mut client, relay_client) = pair().await;
         client.shutdown().await.unwrap();
-        assert!(run_connection(
+        let error = run_connection(
             relay_client,
             context.peer,
             context.view.clone(),
             context.services.clone(),
-            Arc::new(NoDatagrams)
+            Arc::new(NoDatagrams),
         )
         .await
-        .is_err());
+        .unwrap_err();
+        assert!(matches!(error.root_cause(), TransportError::EmptyInput));
+        assert_eq!(error.location().unwrap().0, ConnectionStage::Handshake);
+        assert_eq!(
+            error.outcome(),
+            jz_runtime_transport::ConnectionOutcome::Closed
+        );
         let counters = context.user.meter.snapshot().unwrap();
         assert_eq!((counters.u, counters.d), (0, 0));
+        assert!(context.services.events.capture().unwrap().alive.is_empty());
     })
     .await;
 }
@@ -396,7 +403,11 @@ async fn silent_unauthenticated_connection_has_fixed_handshake_deadline() {
     ));
     tokio::task::yield_now().await;
     tokio::time::advance(HANDSHAKE_TIMEOUT + Duration::from_secs(1)).await;
-    assert!(matches!(task.await.unwrap(), Err(TransportError::Timeout)));
+    let error = task.await.unwrap().unwrap_err();
+    assert!(matches!(error.root_cause(), TransportError::Timeout));
+    let (stage, elapsed_ms) = error.location().unwrap();
+    assert_eq!(stage, ConnectionStage::Handshake);
+    assert!((10_000..=11_000).contains(&elapsed_ms));
     let counters = context.user.meter.snapshot().unwrap();
     assert_eq!((counters.u, counters.d), (0, 0));
 }
@@ -600,7 +611,7 @@ async fn udp_carrier_finishes_large_upload_before_reading_independent_responses(
         context.view.cancel.cancel();
         assert!(matches!(
             task.await.unwrap(),
-            Err(TransportError::Cancelled)
+            Err(error) if matches!(error.root_cause(), TransportError::Cancelled)
         ));
     })
     .await;
@@ -654,7 +665,7 @@ async fn udp_oversized_ipv6_response_is_dropped_before_throttle_or_billing() {
         context.view.cancel.cancel();
         assert!(matches!(
             task.await.unwrap(),
-            Err(TransportError::Cancelled)
+            Err(error) if matches!(error.root_cause(), TransportError::Cancelled)
         ));
     })
     .await;
@@ -717,7 +728,7 @@ async fn udp_frames_drop_fragments_and_keep_replies_after_tcp_half_close() {
         context.view.cancel.cancel();
         assert!(matches!(
             task.await.unwrap(),
-            Err(TransportError::Cancelled)
+            Err(error) if matches!(error.root_cause(), TransportError::Cancelled)
         ));
         assert!(cancellation.is_cancelled());
     })
@@ -746,7 +757,9 @@ async fn udp_partial_frame_at_eof_fails_and_cancels_its_channel() {
                 &context,
             ))
             .await;
-        assert!(matches!(result, Err(TransportError::Header)));
+        assert!(
+            matches!(result, Err(error) if matches!(error.root_cause(), TransportError::Header))
+        );
         assert!(cancellation.is_cancelled());
     })
     .await;
@@ -945,7 +958,7 @@ async fn udp_downstream_throttle_includes_ipv4_and_ipv6_frame_headers() {
             context.view.cancel.cancel();
             assert!(matches!(
                 task.await.unwrap(),
-                Err(TransportError::Cancelled)
+                Err(error) if matches!(error.root_cause(), TransportError::Cancelled)
             ));
         }
     })
@@ -1049,7 +1062,7 @@ async fn tcp_carrier_reopens_naturally_idle_udp_channel_at_61_seconds_without_re
         context.view.cancel.cancel();
         assert!(matches!(
             task.await.unwrap(),
-            Err(TransportError::Cancelled)
+            Err(error) if matches!(error.root_cause(), TransportError::Cancelled)
         ));
         factory.tasks.close();
         factory.tasks.wait().await;
@@ -1060,3 +1073,6 @@ async fn tcp_carrier_reopens_naturally_idle_udp_channel_at_61_seconds_without_re
 
 #[path = "proxy_tests.rs"]
 mod proxy_tests;
+
+#[path = "diagnostic_tests.rs"]
+mod diagnostic_tests;

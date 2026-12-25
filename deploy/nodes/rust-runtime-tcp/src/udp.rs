@@ -21,7 +21,8 @@ pub(super) async fn drive<C: Codec>(
     let mut requests_closed = false;
     let mut request: Option<UdpDatagram> = None;
     let mut input_finished = false;
-    let idle = tokio::time::sleep(TCP_IDLE_TIMEOUT);
+    let mut last_activity = Instant::now();
+    let idle = tokio::time::sleep_until(last_activity + TCP_IDLE_TIMEOUT);
     tokio::pin!(idle);
     loop {
         context.ensure_active()?;
@@ -55,7 +56,7 @@ pub(super) async fn drive<C: Codec>(
                     client_write.shutdown().await?;
                     return Ok(());
                 }
-                return Err(TransportError::Timeout);
+                return Err(TransportError::Timeout.at(ConnectionStage::UdpIdle, last_activity.elapsed()));
             }
             result = client_read.read(&mut input), if !input_finished && upload_rate.is_none() && request.is_none()
                 && frames.len() <= queue::QUEUE_LIMIT - MAX_PLAINTEXT_OUTPUT => {
@@ -135,8 +136,8 @@ pub(super) async fn drive<C: Codec>(
             requests_closed = false;
         }
         if activity {
-            idle.as_mut()
-                .reset(tokio::time::Instant::now() + TCP_IDLE_TIMEOUT);
+            last_activity = Instant::now();
+            idle.as_mut().reset(last_activity + TCP_IDLE_TIMEOUT);
         }
     }
 }

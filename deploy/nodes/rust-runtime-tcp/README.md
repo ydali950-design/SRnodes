@@ -26,7 +26,7 @@ pub async fn run_connection(
 
 ## 生命周期
 
-握手从客户端接受后在 worker 开始处理时计算，固定 10 秒，不因零碎输入重新计时。DNS 沿用 resolver 的 5 秒总上限；多个目标地址的 connect 共用 10 秒，只有 connect 尚未成功时可尝试下一个地址，绝不向第二个目标重放载荷。两端启用 TCP_NODELAY；Unix MSS 通过固定版本 socket2 的 `SockRef::tcp_mss()` 读取，501–1500 范围外或读取失败均沿用旧值 1460。
+握手在可选 PROXY 头解析及会话初始化完成后计算，固定 10 秒，不因零碎输入重新计时。DNS 沿用 resolver 的 5 秒总上限；多个目标地址的 connect 共用 10 秒，只有 connect 尚未成功时可尝试下一个地址，绝不向第二个目标重放载荷。两端启用 TCP_NODELAY；Unix MSS 通过固定版本 socket2 的 `SockRef::tcp_mss()` 读取，501–1500 范围外或读取失败均沿用旧值 1460。
 
 建立目标后，120 秒没有实际 socket 读写进展即超时。客户端 EOF 必须通过 codec 的三层完整性校验；上行排空后关闭目标写半边，下行响应继续。目标 EOF 后下行排空即向客户端发送 FIN，上行仍继续；如果此后客户端又要求下行协议控制回复，仅忽略无法发送的控制字节，同次解码产生的有效上行照常转发和计费。单次 I/O 错误只保留 ErrorKind，不包含地址、UID 或载荷。
 
@@ -40,9 +40,17 @@ connecttype8 的初始地址/端口仅表示模式，不执行占位目标 DNS �
 
 收到第一帧才打开 UDP channel。factory 的 60 秒自然空闲回收不结束 120 秒的 TCP 载体：必须等响应 channel EOF、旧工作者及 permit 释放后，下一帧才重新打开。已成功投递的请求不会保存或重放；关闭阶段尚未取得发送许可的本地请求仍可等新通道。channel 返回错误意味着此会话不能继续，本 worker 结束连接；单包可恢复错误应由 factory 丢弃本包并保留通道。TCP 客户端完整 EOF 后继续接收 UDP 回复，空闲期结束才关闭；残缺帧 EOF 立即拒绝。任何退出都会 Drop channel，取消其 UDP 工作者。
 
+## 连接诊断
+
+连接错误附带固定阶段及该阶段耗时：`tcp_setup`、`proxy_header`、`handshake`、`audit`、`target_dns`（含解析后的目标筛选）、`target_connect`、`tcp_relay`、`udp_relay`。阶段计时从对应操作开始，不包含此前阶段。审计、DNS、connect 期间并行写控制回复时，写失败先标记为 `tcp_relay`，不会被外层错误标记改成 DNS 或连接目标失败。嵌套错误保留最内层阶段，错误原因仍通过 `root_cause()` 读取。
+
+TCP 建立后没有收到任何 SSR 字节就 EOF，返回 `EmptyInput`，分类为正常关闭而非混淆协议失败。合法 PROXY 头不算 SSR 输入，之后零 SSR 字节 EOF 同样处理。已经收到至少一个 SSR 字节后仍执行原完整性校验，半条混淆记录不能走零输入关闭分支；缺少或非法 PROXY 头仍由原 PROXY 解析器处理。
+
+TCP 与 UDP-over-TCP 空闲超时分别标记为 `tcp_idle`、`udp_idle`；耗时从最后一次使原空闲定时器重置的有效活动开始，沿用原 120 秒期限。正常半关闭、取消、账户代次保护、计费和协议处理均保持原语义。新增测试源码覆盖零输入、部分输入、合法 PROXY 后关闭、阶段取消、握手期限、控制写错误归属及活动后的空闲期限；本机只静态编译，运行结果须由主任务在授权隔离环境取得。
+
 ## 验证边界
 
-20 项测试源码使用实际回环 TCP socket 验证状态机和计费，包含 TCP 与 UDP-over-TCP 客户端先上传 8 MiB 再读响应的镜像背压路径、控制空间/FIFO 上限、IPv4/IPv6 完整 UDP 帧限速、超长 IPv6 响应后继续正常响应、目标 FIN 后控制回复不丢同次上行、同一 TCP 载体 61 秒后重新开通 UDP 且不重放请求。最后一项使用遵循真实 factory 关闭顺序的测试替身及实际 TCP socket，实际 UDP 工厂集成由主任务另行验收。内部明文 codec 替身只用于这些测试，不模拟 SSR 密码算法，也不会进入公共入口。完整协议组合已由 session crate 验证，独立客户端互操作由主任务使用 Mihomo 验证。本子任务禁止运行本机测试/产品及远端操作。
+测试源码使用实际回环 TCP socket 验证状态机和计费，包含 TCP 与 UDP-over-TCP 客户端先上传 8 MiB 再读响应的镜像背压路径、控制空间/FIFO 上限、IPv4/IPv6 完整 UDP 帧限速、超长 IPv6 响应后继续正常响应、目标 FIN 后控制回复不丢同次上行、同一 TCP 载体 61 秒后重新开通 UDP 且不重放请求。最后一项使用遵循真实 factory 关闭顺序的测试替身及实际 TCP socket，实际 UDP 工厂集成由主任务另行验收。内部明文 codec 替身只用于这些测试，不模拟 SSR 密码算法，也不会进入公共入口。完整协议组合已由 session crate 验证，独立客户端互操作由主任务使用 Mihomo 验证。本子任务禁止运行本机测试/产品及远端操作。
 
 ```powershell
 cargo fmt --manifest-path deploy/nodes/rust-runtime-tcp/Cargo.toml --check
