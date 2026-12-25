@@ -16,7 +16,7 @@ usage() {
     builtin printf '%s\n' \
         '用法：bash deploy.sh（无参数默认独立程序/systemd 部署）' \
         '       bash deploy.sh --install-manager（只安装 SR 中文管理命令）' \
-        '       bash deploy.sh program|docker [--version v0.1.3] [--node-id ID]' \
+        '       bash deploy.sh program|docker [--version v0.1.4] [--node-id ID]' \
         '       bash deploy.sh program|docker --batch-add（交互批量添加，最多100个节点）' \
         '       [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off]' \
         '       [--proxy-protocol off|required]' \
@@ -47,7 +47,7 @@ if [[ $# == 1 && $1 == --install-manager ]]; then manager_only=1; shift; fi
 mode=${1-program}
 [[ $mode == program || $mode == docker ]] || fail '部署模式无效，请用 --help 查看中文说明。'
 if (( $# > 0 )); then shift; fi
-version=v0.1.3
+version=v0.1.4
 requested_id= version_seen=0 replace_seen=0 batch_add=0
 settings_count=0
 declare -A setting_seen=()
@@ -179,8 +179,8 @@ if [[ $batch_add == 0 ]]; then
 fi
 
 # Pin the management script independently of the unchanged runtime release.
-manager_commit=a1ed9428f5b61a13433cd9e65866d6f7bf50b506
-manager_sha256=fedd6748c5c8557e8f20b0676746833b09c07a674b271cc876b47cda6c1b3001
+manager_commit=5119ffdefeac79541d1d9e586592dfee669a24d9
+manager_sha256=aa6d1ea66cc89f596549f5860759383de3697ef1a3440a1208de39e86a4a51cb
 manager_raw=https://raw.githubusercontent.com/ydali950-design/SRnodes/$manager_commit/deploy/nodes/rust-deploy/manage.sh
 manager_api=https://api.github.com/repos/ydali950-design/SRnodes/contents/deploy/nodes/rust-deploy/manage.sh?ref=$manager_commit
 manager_curl=(curl --disable --fail --silent --show-error --location
