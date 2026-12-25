@@ -790,27 +790,33 @@ def connection_diagnostics(f):
         return rows
 
     expected = {
-        (b"closed", b"transport_empty_input"): 7,
-        (b"failure", b"runtime_session_obfs:obfs_input_truncated"): 2,
-        (b"failure", b"transport_timed_out"): 1,
+        (b"handshake", b"closed", b"transport_empty_input"): 7,
+        (b"handshake", b"failure", b"runtime_session_obfs:obfs_input_truncated"): 2,
+        (b"handshake", b"failure", b"transport_timed_out"): 1,
     }
 
     def complete():
-        totals = {key: 0 for key in expected}
+        totals = {}
         for row in summaries():
-            key = row[b"outcome"], row[b"reason"]
-            if row[b"stage"] == b"handshake" and key in totals:
-                totals[key] += int(row[b"count"])
+            key = row[b"stage"], row[b"outcome"], row[b"reason"]
+            totals[key] = totals.get(key, 0) + int(row[b"count"])
         return totals == expected
 
     f.wait(complete, "connection_summary_without_further_errors", seconds=8)
     rows = summaries()
+    timeout_rows = [row for row in rows if row[b"reason"] == b"transport_timed_out"]
     f.check("empty_partial_and_silent_connections_have_distinct_exact_counts",
             complete() and all(int(row[b"timed_count"]) == int(row[b"count"])
                                for row in rows)
+            and len(timeout_rows) == 1
+            and 9000 <= int(timeout_rows[0][b"elapsed_ms_max"]) < 14000
+            and timeout_rows[0][b"elapsed_ms_total"] == timeout_rows[0][b"elapsed_ms_max"]
             and 9 <= silent_elapsed < 14,
             empty_closes=7, partial_input_failures=2, handshake_timeouts=1,
             silent_elapsed_seconds=silent_elapsed)
+    f.wait(lambda: (f.health() or {}).get("active_connections") == 0,
+           "unauthenticated_connections_drained")
+    f.quiet(count=2)
     f.check("unauthenticated_diagnostics_keep_runtime_ready_without_billing",
             f.ready() is not None and not any(f.target_total().values())
             and not any(f.traffic_total().values())
@@ -847,6 +853,7 @@ def execute(f):
     f.command("health", [str(f.binary), "health", "--config", str(f.config)], env=f.env)
     f.check("runtime_ready_two_users_four_listeners", snapshot=snapshot)
     connection_diagnostics(f)
+    f.phase = "client_startup"
     f.start_client("chacha", f.rows[0])
     f.start_client("aes256", f.rows[1])
     f.start_client("host", f.rows[0], f.rows[2])
