@@ -18,6 +18,7 @@ import threading
 import time
 
 from run import Fixture, USER_AGENT, private_write, recv_exact, require, socks_open
+from resource_profile import run_resource_profile
 
 
 PROFILES = ("chacha", "aes256", "host", "protocol")
@@ -89,7 +90,7 @@ def attempt(operation):
         return {"status": "failed", "error_type": type(error).__name__}
 
 
-def round_run(binary, client, output, half_close_after_send=False):
+def round_run(binary, client, output, half_close_after_send=False, resource_profile=False):
     output.mkdir(mode=0o700)
     fixture = Fixture(binary, client, output)
     metrics = {}
@@ -138,6 +139,10 @@ def round_run(binary, client, output, half_close_after_send=False):
                 "half_close_after_send": half_close_after_send,
                 "udp_echo": attempt(lambda: fixture.udp(name, b"udp-regression")),
             }
+            if resource_profile:
+                # Attach before running: partial results survive interruption.
+                resources = metrics[name]["resource_profile"] = {}
+                run_resource_profile(fixture, name, resources, exchange, transfer)
         fixture.check("health_after_load", bool(fixture.ready()))
         requests = fixture.event_list("request")
         fixture.check("synthetic_api_contract_and_branded_agent",
@@ -149,6 +154,8 @@ def round_run(binary, client, output, half_close_after_send=False):
                        measurements["udp_echo"], *measurements["connect_results"],
                        *measurements["immediate_large_payload_results"],
                        *measurements["concurrent_results"]]
+            if resource_profile:
+                results.append(measurements["resource_profile"])
             failed_measurements += sum(item["status"] != "passed" for item in results)
         fixture.result["failed_measurements"] = failed_measurements
         fixture.result["status"] = "failed" if failed_measurements else "passed"
@@ -198,6 +205,7 @@ def main():
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--half-close-after-send", action="store_true")
+    parser.add_argument("--resource-profile", action="store_true")
     args = parser.parse_args()
     paths = {name: getattr(args, name).resolve(strict=True)
              for name in ("baseline", "updated", "client")}
@@ -216,7 +224,8 @@ def main():
     rounds = []
     for index, label in enumerate(("baseline", "updated", "updated", "baseline")):
         result = round_run(paths[label], paths["client"], args.output / f"{index}-{label}",
-                           half_close_after_send=args.half_close_after_send)
+                           half_close_after_send=args.half_close_after_send,
+                           resource_profile=args.resource_profile)
         rounds.append({"label": label, "result": result})
         private_write(args.output / f"round-{index}.json", json.dumps(rounds[-1], indent=2))
     summary = {"scope": "isolated_loopback_actual_mihomo_ABBA",
@@ -224,6 +233,8 @@ def main():
                "limitations": ["includes_client_and_echo_fixture_overhead",
                                "not_internet_bandwidth", "not_maximum_runtime_throughput"],
                "rounds": rounds}
+    if args.resource_profile:
+        summary["resource_profile"] = True
     private_write(args.output / "comparison.json", json.dumps(summary, indent=2))
     failed = any(r["result"]["status"] != "passed" for r in rounds)
     print("FAILED benchmark_fixture" if failed else "COMPLETED benchmark_comparison")
