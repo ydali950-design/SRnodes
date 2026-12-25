@@ -414,12 +414,17 @@ uninstall_node() (
         link_removed=1
         rm -- "$node_dir/current" || fail '当前程序链接移除失败。'
         bounded 10s systemctl daemon-reload >/dev/null || fail '服务定义刷新失败。'
+        ! present "$unit_path" && ! present "$node_dir/current" || fail '节点运行注册仍存在，卸载未完成。'
     else
         bounded 10s "${docker_cmd[@]}" update --restart=no "$container" >/dev/null || fail '容器自启动关闭失败。'
         bounded 60s "${docker_cmd[@]}" stop --time 45 "$container" >/dev/null || fail '节点容器停止失败。'
         read_state
         [[ $state == exited || $state == created ]] || fail '尚未确认容器停止，取消卸载。'
         bounded 10s "${docker_cmd[@]}" rename "$container" "$backup_name" >/dev/null || fail '容器备份改名失败。'
+        [[ $(bounded 5s "${docker_cmd[@]}" container inspect --format '{{.Name}}' "$container") == "/$backup_name" &&
+           $(bounded 5s "${docker_cmd[@]}" container inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$container") == no ]] || fail '容器备份名称或自启动状态复核失败。'
+        read_state
+        [[ $state == exited || $state == created ]] || fail '备份容器未保持停止状态。'
     fi
     builtin printf '%s\n' srnodes-uninstalled-v1 "$node_id" "$mode" "$config_sha" > "$backup/uninstalled" || fail '卸载结果写入失败。'
     marker_inode=$(inode "$backup/uninstalled")
