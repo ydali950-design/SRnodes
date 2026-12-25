@@ -331,7 +331,12 @@ pub async fn run(
                         shutting_down:false,
                     })?;
                 }
-                _ = diagnostic_ticks.tick() => state.manager.flush_diagnostics(),
+                _ = diagnostic_ticks.tick() => {
+                    state.manager.flush_diagnostics();
+                    for summary in services.connect_diagnostics.take() {
+                        eprintln!("{summary}");
+                    }
+                },
                 _ = updates.tick(), if fetches.is_empty() => {
                     fetches.spawn(fetch(api.clone(), cancel.clone()));
                 }
@@ -354,6 +359,9 @@ pub async fn run(
     // A completed drain includes the final cancellation/connection outcomes.
     // Emit the remaining buckets even if no later connection produces an event.
     state.manager.flush_diagnostics();
+    for summary in services.connect_diagnostics.take() {
+        eprintln!("{summary}");
+    }
     while fetches.join_next().await.is_some() {}
     // Existing submissions have their own 10s bound and finish once. Cancelling
     // a task before its first poll must not silently lose a captured batch.
