@@ -16,6 +16,9 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+mod diagnostic;
+pub use diagnostic::{ConnectionOutcome, ConnectionStage};
+
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -41,12 +44,22 @@ pub enum TransportError {
     Header,
     #[error("transport_state_invalid")]
     State,
+    #[error("transport_empty_input")]
+    EmptyInput,
     #[error("transport_io_{0:?}")]
     Io(std::io::ErrorKind),
     #[error("{0}")]
     Network(#[from] RuntimeNetError),
     #[error("{0}")]
     Codec(#[from] SessionError),
+    /// Fixed operation metadata only. Display preserves the original reason.
+    #[error("{source}")]
+    Located {
+        stage: ConnectionStage,
+        elapsed_ms: u64,
+        #[source]
+        source: Box<TransportError>,
+    },
 }
 
 impl From<std::io::Error> for TransportError {
