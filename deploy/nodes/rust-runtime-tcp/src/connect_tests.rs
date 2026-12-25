@@ -372,6 +372,61 @@ async fn one_global_slot_keeps_the_last_socket_until_the_total_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn one_queued_address_only_rotates_one_of_simultaneously_admitted_sockets() {
+    let (_registry, context) = setup();
+    let held = context
+        .services
+        .tcp_dial_slots
+        .acquire_many(4)
+        .await
+        .unwrap();
+    let (connected, _peer) = sockets().await;
+    let mut connected = Some(connected);
+    let targets = addresses(5);
+    let healthy = targets[1];
+    let probe = Arc::new(Probe::default());
+    let start = Instant::now();
+    let connection = race(
+        &context,
+        TcpLookup::from_addresses(targets),
+        start,
+        |address| {
+            let (delay, result) = if address == healthy {
+                (Duration::from_millis(3100), Ok(connected.take().unwrap()))
+            } else {
+                (Duration::from_secs(30), blackhole())
+            };
+            let probe = probe.clone();
+            Box::pin(async move { probe.dial(address, delay, result).await })
+        },
+    );
+    let release = async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(connection, release);
+    let _stream = result.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_millis(4100));
+    let starts = probe.starts.lock().unwrap();
+    assert_eq!(starts.len(), 5);
+    assert!(starts[..4]
+        .iter()
+        .all(|(_, started)| started.duration_since(start) == Duration::from_secs(1)));
+    assert_eq!(starts[4].1.duration_since(start), Duration::from_secs(4));
+    assert_eq!(probe.maximum.load(Ordering::SeqCst), MAX_IN_FLIGHT);
+    assert_eq!(probe.live.load(Ordering::SeqCst), 0);
+    assert_eq!(context.services.tcp_dial_slots.available_permits(), 4);
+    let summaries: Vec<_> = context
+        .services
+        .connect_diagnostics
+        .take()
+        .into_iter()
+        .map(|row| row.to_string())
+        .collect();
+    assert!(summaries.iter().any(|row| row == "event=target_connect_attempt_summary family=ipv4 outcome=timed_out count=1 elapsed_ms_total=4000 elapsed_ms_max=4000"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn sixteen_blackholes_rotate_without_exceeding_four_sockets_or_total_deadline() {
     let (_registry, context) = setup();
     let probe = Arc::new(Probe::default());

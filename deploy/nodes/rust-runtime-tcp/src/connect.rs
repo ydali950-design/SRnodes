@@ -219,18 +219,19 @@ async fn schedule<'a>(
             if event.is_some() {
                 continue;
             }
-            let mut index = 0;
-            while index < attempts.len() {
-                if attempts[index]
-                    .dial_started
-                    .is_some_and(|started| now >= started + ROTATE_AFTER)
-                {
-                    let mut attempt = attempts.remove(index);
-                    attempt.finish(ConnectAttemptOutcome::TimedOut);
-                    last = TransportError::Timeout;
-                } else {
-                    index += 1;
-                }
+            // Fill one released slot before considering another rotation. Several
+            // admissions can complete together; one remaining address must not
+            // displace every socket that reaches its slice at the same instant.
+            if let Some((index, _)) = attempts
+                .iter()
+                .enumerate()
+                .filter_map(|(index, attempt)| attempt.dial_started.map(|started| (index, started)))
+                .filter(|(_, started)| now >= *started + ROTATE_AFTER)
+                .min_by_key(|(_, started)| *started)
+            {
+                let mut attempt = attempts.remove(index);
+                attempt.finish(ConnectAttemptOutcome::TimedOut);
+                last = TransportError::Timeout;
             }
         }
         if !queued.is_empty()
