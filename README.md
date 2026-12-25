@@ -22,7 +22,7 @@ cd SRnodes
 在 root 会话中一键执行，无参数默认独立程序/systemd 部署：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/ydali950-design/SRnodes/main/deploy.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/ydali950-design/SRnodes/refs/heads/main/deploy.sh)
 ```
 
 Docker 部署在命令末尾加 `docker`。也可以克隆源码后执行：

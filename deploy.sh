@@ -196,8 +196,8 @@ if [[ $batch_add == 0 ]]; then
 fi
 
 # Pin the management script independently of the unchanged runtime release.
-manager_commit=3b10aed37d4def14d1d4802690540d278dc95239
-manager_sha256=152a99723e08ce66d83e2e8bcecbc733e4c634f52c5a9d0b0bc80ab8eafd7651
+manager_commit=5fc11fa7747521f180b0692304570eb72aa868ca
+manager_sha256=edaced462a3ffc3840f565cd898a06d88ca064c0010c9e7546a18788ad218504
 manager_raw=https://raw.githubusercontent.com/ydali950-design/SRnodes/$manager_commit/deploy/nodes/rust-deploy/manage.sh
 manager_api=https://api.github.com/repos/ydali950-design/SRnodes/contents/deploy/nodes/rust-deploy/manage.sh?ref=$manager_commit
 manager_curl=(curl --disable --fail --silent --show-error --location
