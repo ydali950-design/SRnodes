@@ -25,6 +25,7 @@ UNIT = "jznode-rust-901.service"
 UNIT_PATH = Path("/etc/systemd/system") / UNIT
 CONFIG_ROOT = Path("/etc/jznode-rust")
 CONFIG = CONFIG_ROOT / "901/config.json"
+DNS_CONFIG = CONFIG_ROOT / "901/DNS.toml"
 MANAGED = CONFIG_ROOT / "901/managed"
 PROGRAM_ROOT = Path("/opt/jznode-rust")
 CURRENT = PROGRAM_ROOT / "nodes/901/current"
@@ -74,6 +75,25 @@ def private_write(path, data):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
+
+
+def private_rewrite(path, data):
+    if isinstance(data, str):
+        data = data.encode()
+    before = identity(path)
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        require((info.st_dev, info.st_ino) == before and stat.S_ISREG(info.st_mode)
+                and info.st_uid == 0 and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600,
+                "private_rewrite_identity")
+        os.ftruncate(fd, 0)
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def digest(path):
@@ -574,6 +594,7 @@ class Harness:
     def snapshot(self):
         data = CONFIG.read_bytes()
         snapshot = {"config_inode": identity(CONFIG), "config_hash": hashlib.sha256(data).hexdigest(),
+                    "dns_inode": identity(DNS_CONFIG), "dns_hash": digest(DNS_CONFIG),
                     "managed": MANAGED.read_bytes(),
                     "backups": sorted(path.name for path in (CONFIG.parent / "backups").iterdir())
                     if (CONFIG.parent / "backups").is_dir() else []}
@@ -607,7 +628,7 @@ class Harness:
             info = path.lstat()
             require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700,
                     "installed_directory_permissions")
-        for path in (CONFIG, MANAGED):
+        for path in (CONFIG, DNS_CONFIG, MANAGED):
             safe_path(path)
             require(stat.S_IMODE(path.stat().st_mode) == 0o600, "installed_file_permissions")
         data = CONFIG.read_bytes()
@@ -619,7 +640,67 @@ class Harness:
         require(config == expected_config, "installed_config_not_exact_requested_fields")
         require(MANAGED.read_text().splitlines() == ["jznode-rust-managed-v1", "901", self.site_sha,
                 self.args.mode, hashlib.sha256(data).hexdigest()], "managed_identity_digest")
+        require(DNS_CONFIG.read_bytes() == b'DNS1 = "1.1.1.1"\nDNS2 = "8.8.8.8"\n',
+                "installed_default_dns")
         self.check("private_permissions_and_exact_managed_config_digest", default_refresh_seconds=60)
+
+    def dns_cases(self):
+        self.phase = "dns_custom_upgrade"
+        private_rewrite(DNS_CONFIG, '# Custom resolvers remain byte-for-byte intact.\n'
+                        'DNS1 = "8.8.8.8"\nDNS2 = "1.1.1.1"\n')
+        before = self.snapshot()
+        self.install("custom_dns_same_version", by_id=True)
+        self.same_instance(before, "custom_dns_does_not_change_managed_config_or_restart")
+
+        self.phase = "dns_invalid_precheck"
+        custom = DNS_CONFIG.read_bytes()
+        try:
+            private_rewrite(DNS_CONFIG, 'DNS1 = "invalid-ip"\nDNS2 = "1.1.1.1"\n')
+            invalid = self.snapshot()
+            response, _ = self.install("invalid_dns", by_id=True, expected=1)
+            require("DNS 配置初始化或校验失败，未切换实例。".encode() in response.stderr,
+                    "invalid_dns_rejection_stage")
+            self.same_instance(invalid, "invalid_dns_preserves_running_instance_and_health")
+        finally:
+            private_rewrite(DNS_CONFIG, custom)
+        self.same_instance(before, "restored_custom_dns_keeps_original_instance")
+
+        self.phase = "dns_instance_isolation"
+        first = self.output / "dns-instance-902"
+        second = self.output / "dns-instance-903"
+        for folder, node in ((first, 902), (second, 903)):
+            folder.mkdir(mode=0o700)
+            data = json.loads(CONFIG.read_bytes())
+            data["NODE_ID"] = node
+            if node == 902:
+                data.update(DNS1="9.9.9.9", DNS2="8.8.4.4")
+            private_write(folder / "config.json", json.dumps(data))
+            self.command("isolated_dns_init_" + str(node), [self.bundle / "jz-node", "dns-init",
+                         "--config", folder / "config.json"], log=True)
+        first_dns, second_dns = first / "DNS.toml", second / "DNS.toml"
+        require(first_dns.read_bytes() == b'DNS1 = "9.9.9.9"\nDNS2 = "8.8.4.4"\n'
+                and second_dns.read_bytes() == b'DNS1 = "1.1.1.1"\nDNS2 = "8.8.8.8"\n',
+                "dns_per_instance_json_migration")
+        private_rewrite(first_dns, 'DNS1 = "1.0.0.1"\nDNS2 = "8.8.4.4"\n')
+        isolated = [(identity(path), digest(path)) for path in (first_dns, second_dns, DNS_CONFIG)]
+        for folder in (first, second):
+            self.command("isolated_dns_init_repeat", [self.bundle / "jz-node", "dns-init",
+                         "--config", folder / "config.json"], log=True)
+        self.check("dns_initialization_isolated_and_existing_custom_file_unchanged",
+                   isolated == [(identity(path), digest(path)) for path in (first_dns, second_dns, DNS_CONFIG)])
+
+        self.phase = "dns_custom_restart"
+        if self.args.mode == "program":
+            self.command("restart_custom_dns", ["systemctl", "restart", UNIT], seconds=60)
+        else:
+            self.dc("restart_custom_dns", "restart", "--time", "45", CONTAINER_NAME, seconds=60)
+        self.health()
+        after = self.snapshot()
+        self.check("custom_dns_instance_restart_healthy",
+                   all(before[key] == after[key] for key in ("config_inode", "config_hash", "dns_inode",
+                                                             "dns_hash", "managed")),
+                   custom_resolver_queries_verified=False)
+        self.traffic("after_custom_dns_restart")
 
     def traffic(self, stage, start_clients=False):
         for index, name in enumerate(("chacha", "aes256")):
@@ -747,7 +828,8 @@ class Harness:
                 "fault_precheck_did_not_reach_actual_api")
         self.health()
         after = self.snapshot()
-        preserved = all(before[key] == after[key] for key in ("config_inode", "config_hash", "managed", "current", "backups"))
+        preserved = all(before[key] == after[key] for key in ("config_inode", "config_hash", "dns_inode",
+                                                             "dns_hash", "managed", "current", "backups"))
         if self.args.mode == "docker":
             preserved &= before["instance"] == after["instance"] and before["restart"] == after["restart"]
         self.check("real_failed_upgrade_restores_old_release_or_container", preserved,
@@ -774,16 +856,20 @@ class Harness:
         require(value["security"] == ["no-new-privileges=true"], "docker_no_new_privileges")
         require(value["tmpfs"] == {"/run/jznode-rust": "rw,noexec,nosuid,nodev,mode=0700"}, "docker_tmpfs")
         mounts = [mount for mount in value["mounts"] if mount["Type"] == "bind"]
-        require(len(mounts) == 1 and mounts[0]["Source"] == str(CONFIG)
-                and mounts[0]["Destination"] == "/etc/jznode-rust/config.json" and mounts[0]["RW"] is False,
-                "docker_config_mount")
+        expected_mounts = {"/etc/jznode-rust/config.json": str(CONFIG),
+                           "/etc/jznode-rust/DNS.toml": str(DNS_CONFIG)}
+        require(len(mounts) == len(expected_mounts)
+                and {mount["Destination"]: mount["Source"] for mount in mounts} == expected_mounts
+                and all(mount["RW"] is False for mount in mounts), "docker_config_and_dns_mounts")
         require(all(mount["Type"] in ("bind", "tmpfs") and mount["Destination"] in
-                    ("/etc/jznode-rust/config.json", "/run/jznode-rust") for mount in value["mounts"]),
+                    ("/etc/jznode-rust/config.json", "/etc/jznode-rust/DNS.toml", "/run/jznode-rust")
+                    for mount in value["mounts"]),
                 "docker_unexpected_mount")
         require(value["logs"] == {"Type": "json-file", "Config": {"max-size": "10m", "max-file": "1"}}
                 and item["restart"] == "unless-stopped", "docker_logs_or_restart")
-        self.check("docker_exact_security_parameters", readonly_config_mount=True, restart="unless-stopped")
-        archive = self.output / "container-filesystem.tar"
+        self.check("docker_exact_security_parameters", readonly_config_mount=True,
+                   readonly_per_instance_dns_mount=True, restart="unless-stopped")
+        archive = self.output / ("container-filesystem-" + item["id"] + ".tar")
         self.dc("docker_filesystem_export", "container", "export", "--output", archive, item["id"], seconds=60)
         executable_names, forbidden = [], []
         with tarfile.open(archive, mode="r:") as files:
@@ -826,6 +912,43 @@ class Harness:
         return container
 
     def docker_cases(self):
+        self.phase = "docker_missing_dns_mount_upgrade"
+        held = self.inspect(CONTAINER_NAME)
+        self.dc("hold_dns_container_policy", "update", "--restart=no", held["id"])
+        self.dc("hold_dns_container_stop", "stop", "--time", "45", held["id"], seconds=60)
+        self.dc("hold_dns_container_rename", "rename", held["id"], "jz-deploy-dns-held-" + self.nonce)
+        response = self.dc("create_previous_dns_mount_layout", "create", "--name", CONTAINER_NAME,
+                           "--network", "host", "--read-only", "--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE",
+                           "--security-opt", "no-new-privileges=true", "--tmpfs",
+                           "/run/jznode-rust:rw,noexec,nosuid,nodev,mode=0700", "--mount",
+                           "type=bind,source=" + str(CONFIG) + ",target=/etc/jznode-rust/config.json,readonly",
+                           "--log-driver", "json-file", "--log-opt", "max-size=10m", "--log-opt", "max-file=1",
+                           "--restart", "unless-stopped", "--stop-timeout", "45", "--label",
+                           "io.jznode.site-sha256=" + self.site_sha, "--label", "io.jznode.node-id=901",
+                           "--label", "io.jznode.runtime=rust-v1", "--label",
+                           "io.jznode.binary-sha256=" + self.binary_sha, "--label",
+                           "io.jznode.ca-sha256=" + digest(self.bundle / "ca-certificates.crt"),
+                           "--label", "io.jznode.deploy-test=" + self.nonce, held["image"])
+        previous = response.stdout.decode().strip()
+        require(HEX64.fullmatch(previous), "previous_dns_layout_container_identity")
+        self.containers[previous] = ("test", self.nonce)
+        self.dc("start_previous_dns_mount_layout", "start", previous)
+        self.health()
+        mount_response = self.dc("verify_previous_dns_mount_absent", "container", "inspect", "--format",
+                                '{{range .Mounts}}{{if eq .Destination "/etc/jznode-rust/DNS.toml"}}{{.Source}}{{end}}{{end}}',
+                                previous)
+        require(not mount_response.stdout.strip(), "previous_container_has_dns_mount")
+        before = self.snapshot()
+        self.install("same_version_missing_dns_mount", by_id=True)
+        after, backup = self.snapshot(), self.inspect(previous)
+        self.check("same_binary_and_ca_without_dns_mount_requires_replacement",
+                   after["instance"] != previous and backup["restart"] == "no"
+                   and backup["state"] in ("created", "exited")
+                   and all(before[key] == after[key] for key in
+                           ("config_inode", "config_hash", "dns_inode", "dns_hash", "managed")))
+        self.health()
+        self.docker_security()
+
         self.phase = "docker_restart_policy"
         old = self.inspect(CONTAINER_NAME)
         self.dc("change_restart_policy", "update", "--restart=no", old["id"])
@@ -880,6 +1003,7 @@ class Harness:
             self.phase = "docker_security"
             self.docker_security()
         self.negative_cases()
+        self.dns_cases()
         self.rollback()
         if self.args.mode == "docker":
             self.docker_cases()

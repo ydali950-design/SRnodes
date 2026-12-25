@@ -77,7 +77,7 @@ bash ./deploy.sh docker --bind-ipv4 127.0.0.3 --bind-ipv6 off --proxy-protocol r
 包根目录必须包含：
 
 ```text
-jz-node                 静态链接 Linux amd64 程序，包含 identity 命令
+jz-node                 静态链接 Linux amd64 程序，包含 identity 和 dns-init 命令
 ca-certificates.crt      受维护来源的 PEM CA bundle
 SHA256SUMS              下列五个不可变文件的校验值
 install.sh
@@ -123,7 +123,29 @@ bash ./install.sh docker < /root/private-input.txt
 
 首次配置在0700事务目录内生成，经 `identity` 得到节点ID/站点摘要，再通过不覆盖目标的硬链接发布为 `/etc/jznode-rust/ID/config.json`，权限0600。已有配置只进行字节比较，不打印或解析密钥；不一致立即失败。配置首次发布后，即使预检/启动失败也会保留，便于使用同一输入重试，不会用错误输入覆盖它。
 
-安装先执行实际 HTTPS `check`，成功后才停止原实例。它只发配置GET、不启动代理或上报流量；沿用站点协议，读取users会更新节点心跳。启动后的 `health` 判断 `ready && !shutting_down`，等待窗口约35秒，单次调用有超时。预检最多20秒加终止宽限；停止旧实例45秒的退出宽限另计，35秒不是整个安装命令的总时限。
+安装先确认配置与受管身份，调用 `dns-init` 初始化或校验同目录的 `DNS.toml`，再执行实际 HTTPS `check`，成功后才停止原实例。`check` 只发配置GET、不启动代理或上报流量；沿用站点协议，读取users会更新节点心跳。启动后的 `health` 判断 `ready && !shutting_down`，等待窗口约35秒，单次调用有超时。DNS 初始化最多5秒加终止宽限，API预检最多20秒加终止宽限；停止旧实例45秒的退出宽限另计，35秒不是整个安装命令的总时限。
+
+## 每个节点独立的 DNS.toml
+
+程序和 Docker 部署均使用 `/etc/jznode-rust/ID/DNS.toml`，root:root、权限0600。首次缺失时从原 `config.json` 的有效 `DNS1`、`DNS2` 值生成；原配置未设置时内容如下：
+
+```toml
+DNS1 = "1.1.1.1"
+DNS2 = "8.8.8.8"
+```
+
+这两个值分别为 Cloudflare 与 Google DNS。可改为其他 IPv4/IPv6 DNS 地址，文件只接受顶层 `DNS1`、`DNS2`；字段大小写固定，不填域名、URL或端口。`run`、`check` 优先读取该文件，文件不存在才回退到原 JSON 配置；存在但格式无效时明确失败。`identity`、`health` 保持可用，便于在运行期间排查错误文件。
+
+安装器只创建缺失文件，不覆盖已有内容。DNS 文件独立于 `managed` 的 JSON 摘要，因此修改 DNS 不需要修改 `config.json`，也不会触发 JSON 配置篡改拒绝。安装期间会复核 DNS 文件的权限、inode和摘要；期间变更会终止提交，已开始切换时执行原回滚流程。不要在升级事务期间编辑文件。
+
+DNS 在进程启动时加载，不热更新。同版本健康重装仍保留原实例，因此编辑完成后需重启对应节点，可使用 `SR` 的单节点重启，或以下命令（二选一，ID按实际节点替换）：
+
+```bash
+systemctl restart jznode-rust-17.service
+docker restart --time 45 jznode-17
+```
+
+Docker 将本节点的 DNS 文件只读挂载到容器 `/etc/jznode-rust/DNS.toml`，不放入镜像。升级检查准确的宿主路径、容器路径和只读属性；旧容器没有该挂载，即使程序和CA摘要相同也会重建。不同节点的 DNS 文件互不覆盖。首次生成的文件即使预检失败也保留，修正后用同一入口重试。
 
 ## 无密钥升级与版本回退
 
@@ -136,7 +158,7 @@ bash ./install.sh program --node-id 17 < /dev/null
 bash ./install.sh docker --node-id 17 < /dev/null
 ```
 
-安装器校验 `/etc/jznode-rust/ID/managed` 中的节点、站点SHA、部署模式和完整配置摘要。配置摘要只写入0600私有管理文件，不放到容器标签或日志。相同程序版本、配置未变且健康时保留现有进程/容器；不同站点、不同配置、不同部署模式均拒绝。Docker同版快速返回还要求running、非自动删除及unless-stopped策略；策略不符会走正常替换流程。手工修改服务定义或增加 systemd drop-in 后也会拒绝升级，避免覆盖本地规则。已有配置没有成功安装产生的管理文件时，必须重新使用首次三行入口核对。
+安装器校验 `/etc/jznode-rust/ID/managed` 中的节点、站点SHA、部署模式和完整配置摘要。配置摘要只写入0600私有管理文件，不放到容器标签或日志。相同程序版本、配置未变且健康时保留现有进程/容器；不同站点、不同配置、不同部署模式均拒绝。Docker同版快速返回还要求running、非自动删除、unless-stopped策略及准确的本节点 DNS 只读挂载；不符会走正常替换流程。手工修改服务定义或增加 systemd drop-in 后也会拒绝升级，避免覆盖本地规则。已有配置没有成功安装产生的管理文件时，必须重新使用首次三行入口核对。
 
 程序按节点保存为 `/opt/jznode-rust/nodes/ID/releases/<程序SHA>/jz-node`，CA和程序一起固定，`current` 原子切换到对应相对目录。各节点没有共享可覆盖的程序文件。相同程序SHA对应的CA变动会被拒绝，证书更新需发布新的程序版本及完整包。服务名是 `jznode-rust-ID.service`，SIGTERM/停止宽限45秒；运行目录 `/run/jznode-rust` 私有并跨单节点停止保留，主机重启后由systemd重建。
 
@@ -148,7 +170,7 @@ bash ./install.sh docker --node-id 17 < /dev/null
 
 镜像通过当前包在本机构建，只向构建上下文复制程序、CA和Dockerfile；即使当前目录有填写后的配置入口也不会上传它。镜像使用 `FROM scratch`，固定 CA 路径 `/etc/ssl/certs/ca-certificates.crt`，唯一显式环境配置是无密钥的 `SSL_CERT_FILE`。`ENTRYPOINT` 是 `/usr/local/bin/jz-node`，默认执行 `run --config /etc/jznode-rust/config.json`，镜像健康检查使用同一程序的 `health` 命令。
 
-容器名为 `jznode-ID`，使用 host 网络、根文件系统只读、drop ALL/add NET_BIND_SERVICE、no-new-privileges、0700私有tmpfs `/run/jznode-rust`、只读单文件配置挂载、json-file日志最大10m/1个文件、unless-stopped策略和45秒停止宽限。站点/令牌不写到镜像、容器环境、argv或日志。
+容器名为 `jznode-ID`，使用 host 网络、根文件系统只读、drop ALL/add NET_BIND_SERVICE、no-new-privileges、0700私有tmpfs `/run/jznode-rust`、分别只读挂载的 `config.json` 与 `DNS.toml`、json-file日志最大10m/1个文件、unless-stopped策略和45秒停止宽限。站点/令牌不写到镜像、容器环境、argv或日志。
 
 旧版迁移只能显式指定：
 
@@ -171,6 +193,7 @@ bash ./configured-install.sh docker --replace-legacy
 ```bash
 install -d -m 700 /root/jznode-direct
 ./jz-node configure --config /root/jznode-direct/config.json < /root/private-input.txt
+./jz-node dns-init --config /root/jznode-direct/config.json < /dev/null
 SSL_CERT_FILE=/root/jznode-rust-bundle/ca-certificates.crt ./jz-node check --config /root/jznode-direct/config.json
 SSL_CERT_FILE=/root/jznode-rust-bundle/ca-certificates.crt ./jz-node run --config /root/jznode-direct/config.json
 # 在另一终端只读检查：
@@ -178,7 +201,7 @@ SSL_CERT_FILE=/root/jznode-rust-bundle/ca-certificates.crt ./jz-node run --confi
 ./jz-node identity --config /root/jznode-direct/config.json
 ```
 
-公开CLI：`run|check|health|configure|identity --config FILE`、`--version`、`--help`。`identity` 成功严格输出两行：十进制NODE_ID、站点SHA256小写hex；不输出URL/令牌/路径。`check` 不监听节点端口；`health` 只读Unix控制端点。默认 `API_UPDATE_TIME=60`、`BIND_IPV4=0.0.0.0`、`BIND_IPV6=::`（配置可设null）、`RUNTIME_DIR=/run/jznode-rust`。
+公开CLI：`run|check|health|configure|identity|dns-init --config FILE`、`--version`、`--help`。`identity` 成功严格输出两行：十进制NODE_ID、站点SHA256小写hex；不输出URL/令牌/路径。`dns-init` 不读取stdin，不改原 JSON，不联网，只创建缺失的同目录 DNS 文件或校验已有文件。`check` 不监听节点端口；`health` 只读Unix控制端点。默认 `API_UPDATE_TIME=60`、`BIND_IPV4=0.0.0.0`、`BIND_IPV6=::`（配置可设null）、`RUNTIME_DIR=/run/jznode-rust`。
 
 ## 故障边界
 

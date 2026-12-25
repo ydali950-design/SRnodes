@@ -269,10 +269,26 @@ fi
 config_inode=$(inode "$config")
 config_digest=$(sha256sum -- "$config")
 config_sha=${config_digest%% *}
+dns_config=$config_dir/DNS.toml
+if present "$dns_config"; then
+    private_file "$dns_config" || fail 'DNS 配置文件权限不安全。'
+fi
+timeout --kill-after=1s 5s "$bundle/jz-node" dns-init --config "$config" </dev/null >/dev/null || fail 'DNS 配置初始化或校验失败，未切换实例。'
+private_file "$dns_config" || fail 'DNS 配置文件权限不安全。'
+dns_inode=$(inode "$dns_config")
+dns_digest=$(sha256sum -- "$dns_config")
+dns_sha=${dns_digest%% *}
+verify_dns_snapshot() {
+    local current_digest
+    private_file "$dns_config" && [[ $(inode "$dns_config") == "$dns_inode" ]] || fail 'DNS 配置文件发生变化，未提交安装。'
+    current_digest=$(sha256sum -- "$dns_config")
+    [[ ${current_digest%% *} == "$dns_sha" ]] || fail 'DNS 配置文件发生变化，未提交安装。'
+}
 SSL_CERT_FILE="$bundle/ca-certificates.crt" timeout --kill-after=2s 20s "$bundle/jz-node" check --config "$config" </dev/null >/dev/null || fail '远端只读预检失败，未切换实例。'
 [[ $(inode "$config") == "$config_inode" ]] || fail '配置文件发生变化。'
 config_digest=$(sha256sum -- "$config")
 [[ ${config_digest%% *} == "$config_sha" ]] || fail '配置文件发生变化。'
+verify_dns_snapshot
 
 docker_available=0
 if command -v docker >/dev/null; then
@@ -341,6 +357,12 @@ wait_healthy() {
     return 1
 }
 
+docker_dns_mount_matches() {
+    local mounted
+    mounted=$("${docker_cmd[@]}" container inspect --format '{{range .Mounts}}{{if eq .Destination "/etc/jznode-rust/DNS.toml"}}{{.Type}}|{{.Source}}|{{.RW}}{{println}}{{end}}{{end}}' "$1") || return 1
+    [[ $mounted == "bind|$dns_config|false" ]]
+}
+
 if [[ $mode == program ]]; then
     command -v systemctl >/dev/null || fail '程序部署需要 systemd。'
     safe_chain /etc/systemd/system || fail 'systemd 目录不安全。'
@@ -384,6 +406,7 @@ if [[ $mode == program ]]; then
         if systemctl is-active --quiet "$unit"; then old_active=1; fi
         if [[ $old_target == "releases/$binary_sha" && $old_active == 1 && $old_enabled == 1 ]] &&
             timeout --kill-after=1s 3s "$node_dir/current/jz-node" health --config "$config" </dev/null >/dev/null; then
+            verify_dns_snapshot
             committed=1
             note '相同版本已安装，节点健康检查已通过。'
             exit 0
@@ -395,6 +418,7 @@ if [[ $mode == program ]]; then
         ln -T -- "$transaction/unit" "$unit_path" || fail '服务定义发布失败。'
         unit_created=1
     fi
+    verify_dns_snapshot
     rollback_needed=1
     current_stage=$node_dir/.current-${transaction##*/}
     ln -s -- "releases/$binary_sha" "$current_stage"
@@ -425,7 +449,9 @@ else
             [[ $managed_exists == 1 ]] || fail '已有 Rust 容器缺少管理身份。'
             if [[ $old_state == running && $policy_name == unless-stopped && $("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.binary-sha256"}}' "$old_container") == "$binary_sha" &&
                 $("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.ca-sha256"}}' "$old_container") == "${expected[ca-certificates.crt]}" ]] &&
+                docker_dns_mount_matches "$old_container" &&
                 timeout --kill-after=1s 3s "${docker_cmd[@]}" exec "$old_container" /usr/local/bin/jz-node health --config /etc/jznode-rust/config.json </dev/null >/dev/null; then
+                verify_dns_snapshot
                 committed=1
                 note '相同版本已安装，节点健康检查已通过。'
                 exit 0
@@ -444,12 +470,14 @@ else
         backup_name=$old_name-backup-${transaction##*.}
         container_exists "$backup_name" && fail '备份容器名称已存在。'
         builtin printf '%s\n' jznode-rust-backup-v1 "$node_id" "$site_sha" "$old_container" "$old_name" "$backup_name" "$old_policy" "$old_running" > "$transaction/backup"
+        verify_dns_snapshot
         rollback_needed=1
         old_policy_changed=1
         "${docker_cmd[@]}" update --restart=no "$old_container" >/dev/null || fail '旧容器重启策略更新失败。'
         "${docker_cmd[@]}" stop --time 45 "$old_container" >/dev/null || fail '旧容器停止失败。'
         "${docker_cmd[@]}" rename "$old_container" "$backup_name" >/dev/null || fail '旧容器备份失败。'
     else
+        verify_dns_snapshot
         rollback_needed=1
     fi
     "${docker_cmd[@]}" create --cidfile "$transaction/new-container" --name "$old_name" \
@@ -457,6 +485,7 @@ else
         --security-opt no-new-privileges=true \
         --tmpfs /run/jznode-rust:rw,noexec,nosuid,nodev,mode=0700 \
         --mount "type=bind,source=$config,target=/etc/jznode-rust/config.json,readonly" \
+        --mount "type=bind,source=$dns_config,target=/etc/jznode-rust/DNS.toml,readonly" \
         --log-driver json-file --log-opt max-size=10m --log-opt max-file=1 \
         --restart unless-stopped --stop-timeout 45 \
         --label "io.jznode.site-sha256=$site_sha" --label "io.jznode.node-id=$node_id" \
@@ -466,6 +495,8 @@ else
         "$image_id" >/dev/null || fail 'Rust 容器创建失败。'
     new_container=$(< "$transaction/new-container")
     [[ $new_container =~ ^[0-9a-f]{64}$ ]] && ours "$new_container" || fail '新容器身份验证失败。'
+    docker_dns_mount_matches "$new_container" || fail '新容器 DNS 配置挂载验证失败。'
+    verify_dns_snapshot
     "${docker_cmd[@]}" start "$new_container" >/dev/null || fail 'Rust 容器启动失败。'
     wait_healthy || fail 'Rust 容器健康检查超时。'
     if [[ -n $old_container ]]; then
@@ -476,6 +507,7 @@ else
         rm -- "$transaction/backup"
     fi
 fi
+verify_dns_snapshot
 if [[ $managed_exists == 0 ]]; then
     builtin printf '%s\n' jznode-rust-managed-v1 "$node_id" "$site_sha" "$mode" "$config_sha" > "$transaction/managed"
     managed_inode=$(inode "$transaction/managed")

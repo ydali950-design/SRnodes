@@ -1,6 +1,6 @@
 # 真实安装与回滚验收
 
-`run.py` 仅是 Python 标准库测试编排工具，不进入发布包。它复用 `rust-runtime-acceptance/run.py` 的 `Fixture`，使用回环 HTTPS API、随机测试凭据、真实 Mihomo 与 TCP/UDP echo。仅测试 901 节点、前两条普通用户；不加载 MU 用户。安装配置仍由安装器三行 stdin 生成，保留运行时默认 60 秒更新周期。
+`run.py` 仅是 Python 标准库测试编排工具，不进入发布包。它复用 `rust-runtime-acceptance/run.py` 的 `Fixture`，使用回环 HTTPS API、随机测试凭据、真实 Mihomo 与 TCP/UDP echo。仅运行 901 节点、前两条普通用户；不加载 MU 用户。902/903仅在结果目录初始化独立 DNS 文件，不启动节点。安装配置仍由安装器三行 stdin 生成，保留运行时默认 60 秒更新周期。
 
 ## 环境与执行
 
@@ -55,6 +55,7 @@ python3 /root/source/deploy/nodes/rust-deploy/tests/bootstrap.py \
 5. 本机 AST 解析和 `git diff --cached --check` 已通过；未导入或执行测试脚本、程序、安装器，也未进行远端操作。实际运行结果由主任务在隔离环境生成，不能将脚本完成写成真机验收通过。
 6. 增加安装事务期间的被动状态/日志取证，保留安装器删除失败实例之前的诊断；不修改安装步骤、35 秒等待或健康通过条件。新增取证代码仍仅做静态检查，等待主任务再次远端执行。
 7. 增加配置选项输入和拒绝场景：`--node-id` 与首次设置混用、重复绑定参数、非法 IP、非法PROXY模式均必须保留已有配置和进程/容器。新用例由本轮交付报告记录实际远端运行结果，不把本机编译或静态解析当作通过。
+8. DNS.toml 增加首装默认值、0600权限、旧JSON值迁移、两目录独立初始化、自定义原字节保留、错误文件拒绝且原实例health可用、单实例重启后健康与TCP/UDP，以及升级回滚保留DNS。Docker创建一个使用相同程序/CA和健康启动条件但缺少DNS挂载的真实容器，核验安装器必须重建；新容器须精确只读挂载本节点DNS文件。新增用例尚需主任务在隔离环境执行。
 
 Docker 字段按 [HostConfig](https://docs.docker.com/reference/api/engine/version/v1.57/schemas/HostConfig/)、[ContainerInspectResponse](https://docs.docker.com/reference/api/engine/version/v1.57/schemas/ContainerInspectResponse/)、[MountPoint](https://docs.docker.com/reference/api/engine/version/v1.57/schemas/MountPoint/) 核对，只查询需要的非敏感字段，不保存完整 inspect 或环境变量。systemd 的 MainPID/ExecMainStatus 来自[官方 D-Bus 接口](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html)。
 
@@ -76,4 +77,4 @@ Docker 字段按 [HostConfig](https://docs.docker.com/reference/api/engine/versi
 
 finally 仅按本次登记的容器 ID、unit inode 和目录 dev/inode 清理本轮状态。无全局 pkill、Docker prune、daemon 重启或按宽泛名称删除。输入包不修改，结果目录保留。若身份变化，保留现场并报告清理失败，不盲目删除。测试镜像不做全局清理，隔离 rootfs 由外层执行者最终回收。
 
-尚不覆盖：真实旧 Python 业务流量、旧 SQLite 状态迁移、legacy 专用失败回滚、断电/SIGKILL、主机或 Docker daemon 重启、生产网络与双节点并行。其他手动验收继续使用现有 `acceptance.md`。
+尚不覆盖：真实旧 Python 业务流量、旧 SQLite 状态迁移、legacy 专用失败回滚、断电/SIGKILL、主机或 Docker daemon 重启、生产网络与双节点并行。DNS重启用例只证明新进程正常读取配置并恢复健康/已有流量，`custom_resolver_queries_verified=false`；自定义解析器收到真实查询、DNS文件在切换期间并发变化以及双运行实例间的DNS隔离仍需单独取证。其他手动验收继续使用现有 `acceptance.md`。
