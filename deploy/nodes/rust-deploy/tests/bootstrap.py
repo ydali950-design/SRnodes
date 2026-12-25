@@ -307,6 +307,9 @@ def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_inpu
                         else:
                             os.killpg(pid, signal.SIGTERM if interrupt[1] == "term" else signal.SIGINT)
                         interrupted = True
+                        # Cancellation must close the helper's TTY descriptors
+                        # and return promptly, without a second input event.
+                        deadline = min(deadline, time.monotonic() + 5)
             if status is None:
                 reaped, value = os.waitpid(pid, os.WNOHANG)
                 if reaped:
@@ -625,6 +628,8 @@ def main():
             "tty_chinese_key_parent_term": (1, "parent_term"),
             "tty_chinese_key_eof": (1, "eof"),
         }
+        for repeat in range(1, 6):
+            single_tty_cases["tty_chinese_site_ctrl_c_repeat_" + str(repeat)] = (0, "ctrl_c")
         site, secret, node = data.splitlines()
         single_tty_inputs = {
             "tty_readline_backspace": [site + b"x\x7f", secret + b"x\x7f", node + b"9\x7f"],

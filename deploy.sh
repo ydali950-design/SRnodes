@@ -133,17 +133,63 @@ prepare_terminal_input() {
         bind 'set output-meta on' && bind '"\C-i": self-insert' \
         || fail '无法设置终端行编辑，未执行安装。'
 }
+cancel_terminal_reader() {
+    # Address this Bash job, never a raw PID that may have been reused.
+    builtin kill -KILL -- '%coproc SRNODES_INPUT_READER ' >/dev/null 2>&1 || :
+}
 terminal_read() {
     local prompt=$2 limit=${3-4096}
+    local reader_value= reader_pid= reader_read_fd= reader_write_fd=
+    local reader_cancel=0 reader_read_ok=0 reader_wait_code=1 reader_restore_ok=1
+    local saved_int= saved_term= saved_pipe=
     local -n input_value=$1
-    export -n input_value
+    export -n input_value reader_value
     input_value=
-    # Keep the Chinese label outside Readline's horizontally scrolled input
-    # line, so byte-counted editing cannot cut a UTF-8 prompt in half.
-    builtin printf '%s\n' "$prompt" >&"$tty_fd"
-    IFS= read -e -r -n "$((limit + 1))" -p '> ' input_value <&"$tty_fd" 2>&"$tty_fd" \
-        || fail '输入已取消，未执行安装。'
-    [[ ${#input_value} -le $limit ]] || fail "单项输入不得超过${limit}字节，未执行安装。"
+    saved_int=$(trap -p INT); saved_term=$(trap -p TERM); saved_pipe=$(trap -p PIPE)
+    # Readline can defer a signal received just after displaying its prompt.
+    # Keep it in a read-only helper; cancellation closes the parent's pipe read.
+    trap 'reader_cancel=130; cancel_terminal_reader' INT
+    trap 'reader_cancel=143; cancel_terminal_reader' TERM
+    trap '' PIPE
+    coproc SRNODES_INPUT_READER {
+        local reader_start= reader_text= reader_ack=
+        export -n reader_start reader_text reader_ack
+        trap - EXIT ERR INT TERM
+        IFS= read -r reader_start && [[ $reader_start == start ]] || exit 1
+        prepare_terminal_input
+        # Keep Chinese text outside the horizontally scrolled Readline prompt.
+        builtin printf '%s\n' "$prompt" >&"$tty_fd"
+        IFS= read -e -r -n "$((limit + 1))" -p '> ' reader_text <&"$tty_fd" 2>&"$tty_fd" || exit 1
+        builtin printf '%s\0' "$reader_text" || exit 1
+        IFS= read -r reader_ack && [[ $reader_ack == ack ]] || exit 1
+    }
+    reader_pid=$!
+    # The start/ack handshake keeps the descriptors and job identity available
+    # until the parent has captured the input or cancelled it.
+    if (( reader_cancel == 0 )) && exec {reader_read_fd}<&"${SRNODES_INPUT_READER[0]-}" &&
+       (( reader_cancel == 0 )) && exec {reader_write_fd}>&"${SRNODES_INPUT_READER[1]-}"; then
+        if (( reader_cancel == 0 )); then
+            builtin printf 'start\n' >&"$reader_write_fd" || { (( reader_cancel != 0 )) || reader_cancel=1; }
+        fi
+        if (( reader_cancel == 0 )) && IFS= read -r -d '' reader_value <&"$reader_read_fd"; then reader_read_ok=1; fi
+        if (( reader_cancel == 0 && reader_read_ok == 1 )); then
+            builtin printf 'ack\n' >&"$reader_write_fd" || { (( reader_cancel != 0 )) || reader_cancel=1; }
+        fi
+    else (( reader_cancel != 0 )) || reader_cancel=1; fi
+    if (( reader_cancel != 0 || reader_read_ok == 0 )); then cancel_terminal_reader; fi
+    if [[ -n $reader_write_fd ]]; then exec {reader_write_fd}>&-; reader_write_fd=; fi
+    if [[ -n $reader_read_fd ]]; then exec {reader_read_fd}<&-; reader_read_fd=; fi
+    if wait "$reader_pid"; then reader_wait_code=0; else reader_wait_code=$?; fi
+    if (( reader_cancel != 0 )); then cancel_terminal_reader; wait "$reader_pid" 2>/dev/null || :; fi
+    restore_input_terminal || reader_restore_ok=0
+    if [[ -n $saved_pipe ]]; then builtin eval "$saved_pipe"; else trap - PIPE; fi
+    if [[ -n $saved_int ]]; then builtin eval "$saved_int"; else trap - INT; fi
+    if [[ -n $saved_term ]]; then builtin eval "$saved_term"; else trap - TERM; fi
+    (( reader_restore_ok == 1 )) || fail '无法恢复终端设置，未执行安装。'
+    (( reader_cancel == 0 )) || exit "$reader_cancel"
+    (( reader_read_ok == 1 && reader_wait_code == 0 )) || fail '输入已取消，未执行安装。'
+    [[ ${#reader_value} -le $limit ]] || fail "单项输入不得超过${limit}字节，未执行安装。"
+    input_value=$reader_value
 }
 if [[ $batch_add == 1 ]]; then
     trap 'exit 130' INT
@@ -151,7 +197,6 @@ if [[ $batch_add == 1 ]]; then
     exec {tty_fd}<> /dev/tty || fail '无法打开交互终端。'
     input_tty_state=$(stty -g <&"$tty_fd") || fail '无法读取终端设置，未执行安装。'
     [[ -n $input_tty_state ]] || fail '终端设置为空，未执行安装。'
-    prepare_terminal_input
     terminal_read input_site '请输入站点 HTTPS 地址：'
     [[ -n $input_site ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
     stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
@@ -323,7 +368,6 @@ if [[ -z $requested_id && -t 0 ]]; then
     [[ -n $input_tty_state ]] || fail '终端设置为空，未执行安装。'
     input_site= input_key= input_node=
     export -n input_site input_key input_node
-    prepare_terminal_input
     terminal_read input_site '请输入站点 HTTPS 地址：'
     stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
     terminal_read input_key '请输入 API 密钥（输入可见）：'
