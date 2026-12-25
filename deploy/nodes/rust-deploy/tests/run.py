@@ -851,8 +851,12 @@ class Harness:
         require(set(value) == set(fields), "docker_security_shape")
         require(value["network"] == "host" and value["readonly"] is True and value["auto_remove"] is False,
                 "docker_network_or_filesystem")
-        # Docker Engine inspect reports the canonical capability name.
-        require(value["cap_drop"] == ["ALL"] and value["cap_add"] == ["CAP_NET_BIND_SERVICE"], "docker_capabilities")
+        # Exact forms observed in the prior isolated smoke and Debian Engine
+        # 26.1.5+dfsg1. Both represent the sole requested capability; do not
+        # normalize arbitrary strings or accept additional capabilities.
+        require(value["cap_drop"] == ["ALL"]
+                and value["cap_add"] in (["CAP_NET_BIND_SERVICE"], ["NET_BIND_SERVICE"]),
+                "docker_capabilities")
         require(value["security"] == ["no-new-privileges=true"], "docker_no_new_privileges")
         require(value["tmpfs"] == {"/run/jznode-rust": "rw,noexec,nosuid,nodev,mode=0700"}, "docker_tmpfs")
         mounts = [mount for mount in value["mounts"] if mount["Type"] == "bind"]

@@ -59,7 +59,7 @@ python3 /root/source/deploy/nodes/rust-deploy/tests/bootstrap.py \
 
 Docker 字段按 [HostConfig](https://docs.docker.com/reference/api/engine/version/v1.57/schemas/HostConfig/)、[ContainerInspectResponse](https://docs.docker.com/reference/api/engine/version/v1.57/schemas/ContainerInspectResponse/)、[MountPoint](https://docs.docker.com/reference/api/engine/version/v1.57/schemas/MountPoint/) 核对，只查询需要的非敏感字段，不保存完整 inspect 或环境变量。systemd 的 MainPID/ExecMainStatus 来自[官方 D-Bus 接口](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html)。
 
-主任务的隔离 Docker smoke v2 实测 `.HostConfig.CapAdd` 为 `["CAP_NET_BIND_SERVICE"]`、`.HostConfig.CapDrop` 为 `["ALL"]`。已读取 `runtime-docker-smoke-v2.stdout`，逐项核对 SecurityOpt、Tmpfs、LogConfig、ReadonlyRootfs、AutoRemove 和 Mounts 的实际字段及值。验收断言使用实际 capability 返回值；安装参数仍沿用安装器的 `--cap-add NET_BIND_SERVICE`。smoke 容器显式使用的 restart=no 不替代正式安装器要求的 unless-stopped。这份 smoke 证据不代表本完整安装验收脚本已经运行通过。
+主任务的隔离 Docker smoke v2 实测 `.HostConfig.CapAdd` 为 `["CAP_NET_BIND_SERVICE"]`、`.HostConfig.CapDrop` 为 `["ALL"]`；本轮 Debian Docker Engine `26.1.5+dfsg1` 实际创建探针返回 `["NET_BIND_SERVICE"]` 与 `["ALL"]`，记录于 `conn-opt-docker-capability-probe.stdout`。断言只接受这两种已实际验证的单元素表示，不执行大小写转换、前缀猜测或放行额外能力。安装参数仍为 `--cap-add NET_BIND_SERVICE`。此前已逐项核对 SecurityOpt、Tmpfs、LogConfig、ReadonlyRootfs、AutoRemove 和 Mounts，其他断言不变。smoke 容器显式使用的 restart=no 不替代正式安装器要求的 unless-stopped；探针不是完整安装验收。
 
 ## 结果和清理边界
 
