@@ -119,13 +119,18 @@ mod tests {
 
     #[test]
     fn empty_close_and_cancellation_are_not_protocol_failures() {
-        assert_eq!(TransportError::EmptyInput.outcome(), ConnectionOutcome::Closed);
+        assert_eq!(
+            TransportError::EmptyInput.outcome(),
+            ConnectionOutcome::Closed
+        );
         for error in [
             TransportError::Cancelled,
             TransportError::Network(RuntimeNetError::Cancelled),
         ] {
             assert_eq!(
-                error.at(ConnectionStage::Handshake, Duration::ZERO).outcome(),
+                error
+                    .at(ConnectionStage::Handshake, Duration::ZERO)
+                    .outcome(),
                 ConnectionOutcome::Cancelled
             );
         }

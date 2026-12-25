@@ -763,6 +763,60 @@ class Fixture:
         return not errors
 
 
+def connection_diagnostics(f):
+    """Exercise real connection endings before any SSR client is started."""
+    f.phase = "connection_diagnostics"
+    offset = len(f.logs())
+    port = f.rows[0]["port"]
+    for payload in [b""] * 7 + [b"\x16"] * 2:
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as stream:
+            stream.settimeout(2)
+            if payload:
+                stream.sendall(payload)
+            stream.shutdown(socket.SHUT_WR)
+            require(stream.recv(1) == b"", "incomplete_connection_closed")
+    start = time.monotonic()
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as stream:
+        stream.settimeout(14)
+        require(stream.recv(1) == b"", "silent_handshake_closed")
+    silent_elapsed = time.monotonic() - start
+
+    def summaries():
+        rows = []
+        for line in f.logs()[offset:].splitlines(keepends=True):
+            if line.endswith(b"\n") and line.startswith(b"event=connection_summary "):
+                fields = dict(item.split(b"=", 1) for item in line.split())
+                rows.append(fields)
+        return rows
+
+    expected = {
+        (b"closed", b"transport_empty_input"): 7,
+        (b"failure", b"runtime_session_obfs:obfs_input_truncated"): 2,
+        (b"failure", b"transport_timed_out"): 1,
+    }
+
+    def complete():
+        totals = {key: 0 for key in expected}
+        for row in summaries():
+            key = row[b"outcome"], row[b"reason"]
+            if row[b"stage"] == b"handshake" and key in totals:
+                totals[key] += int(row[b"count"])
+        return totals == expected
+
+    f.wait(complete, "connection_summary_without_further_errors", seconds=8)
+    rows = summaries()
+    f.check("empty_partial_and_silent_connections_have_distinct_exact_counts",
+            complete() and all(int(row[b"timed_count"]) == int(row[b"count"])
+                               for row in rows)
+            and 9 <= silent_elapsed < 14,
+            empty_closes=7, partial_input_failures=2, handshake_timeouts=1,
+            silent_elapsed_seconds=silent_elapsed)
+    f.check("unauthenticated_diagnostics_keep_runtime_ready_without_billing",
+            f.ready() is not None and not any(f.target_total().values())
+            and not any(f.traffic_total().values())
+            and not any(f.traffic_total("d").values()))
+
+
 def execute(f):
     f.setup()
     f.phase = "cli_contract"
@@ -792,6 +846,7 @@ def execute(f):
     snapshot = f.wait(lambda: f.ready(), "runtime_ready", seconds=18)
     f.command("health", [str(f.binary), "health", "--config", str(f.config)], env=f.env)
     f.check("runtime_ready_two_users_four_listeners", snapshot=snapshot)
+    connection_diagnostics(f)
     f.start_client("chacha", f.rows[0])
     f.start_client("aes256", f.rows[1])
     f.start_client("host", f.rows[0], f.rows[2])
