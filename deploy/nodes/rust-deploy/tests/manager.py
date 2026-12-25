@@ -77,11 +77,16 @@ class Probe:
 WRAPPER = r'''
 timeout() { python3 "$SR_MANAGER_BACKEND" "$@"; }
 curl() { python3 "$SR_MANAGER_BACKEND" curl "$@"; }
-export -f timeout curl
+sha256sum() {
+    if [[ ${SR_MANAGER_SLOW_DIGEST-} == 1 && ${2-} == /etc/jznode-rust/901/config.json ]]; then
+        python3 "$SR_MANAGER_BACKEND" blocked-digest
+    else command sha256sum "$@"; fi
+}
+export -f timeout curl sha256sum
 exec /bin/bash "$@"
 '''
 
-BACKEND = r'''import json,os,pathlib,signal,sys,time
+BACKEND = r'''import json,os,pathlib,signal,subprocess,sys,time
 path=pathlib.Path(os.environ['SR_MANAGER_STATE'])
 state=json.loads(path.read_text())
 args=sys.argv[1:]
@@ -91,6 +96,14 @@ def done(value='',code=0):
     path.write_text(json.dumps(state))
     if value: print(value)
     sys.exit(code)
+if args[0]=='blocked-digest':
+    signal.signal(signal.SIGTERM,signal.SIG_IGN)
+    signal.signal(signal.SIGINT,signal.SIG_IGN)
+    process=pathlib.Path('/proc/self/stat').read_text().split(') ',1)[1].split()
+    probe={'pid':os.getpid(),'starttime':process[19],'pgid':os.getpgrp(),
+           'ignores_term':signal.getsignal(signal.SIGTERM)==signal.SIG_IGN}
+    pathlib.Path(os.environ['SR_MANAGER_PROBE']).write_text(json.dumps(probe))
+    while True: time.sleep(1)
 if args[0]=='curl':
     url=args[-1]
     out=pathlib.Path(args[args.index('--output')+1])
@@ -118,6 +131,12 @@ if args[0]=='install':
         print('synthetic_batch_waiting',flush=True)
         time.sleep(1)
         state['installer_continued']=True
+    if args[1:]==['--install-manager']:
+        script=os.environ['SR_MANAGER_NEXT_SCRIPT']
+        for action in ('--check-register','--register'):
+            result=subprocess.run(['/bin/bash',script,action],stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,check=False,timeout=10)
+            if result.returncode: done('synthetic_registration_failed',result.returncode)
     done('synthetic_installer_reached')
 assert args[0]=='--kill-after=2s' and args[1].endswith('s')
 budget=int(args[1][:-1])
@@ -244,6 +263,7 @@ class Harness:
         self.calls = self.output / 'backend-calls.jsonl'
         self.env = dict(os.environ, SR_MANAGER_BACKEND=str(self.output / 'backend.py'),
                         SR_MANAGER_STATE=str(self.state), SR_MANAGER_CALLS=str(self.calls),
+                        SR_MANAGER_NEXT_SCRIPT=str(self.output / 'manager-next.sh'),
                         TERM='xterm-256color')
         self.env.pop('NO_COLOR', None)
         self.secret = 'synthetic-config-content-private'
@@ -353,6 +373,7 @@ class Harness:
         finally:
             evidence['child_cancellation_observed'] = b'synthetic_batch_cancelled' in transcript
             try:
+                self.remember()
                 try:
                     state = json.loads(self.state.read_text())
                     evidence['installer_process'] = state.get('installer_process')
@@ -382,6 +403,8 @@ class Harness:
         for command in ('systemctl', 'docker', 'journalctl'):
             require(shutil.which(command) is not None, 'missing_fixture_dependency_' + command)
         write(self.output / 'backend.py', BACKEND)
+        write(self.output / 'manager-next.sh', self.args.script.read_bytes()
+              + b'\n# Synthetic manager update receipt, no runtime changes.\n')
         write(self.state, json.dumps({'901': 'active', '902': 'active', '903': 'running'}))
         self.check('empty_list', '尚未安装' in self.execute(['列表']))
         write(COMMAND, 'unmanaged command\n', 0o700)
@@ -484,8 +507,29 @@ class Harness:
         transcript = self.menu([('请输入选项：', b'0\n')])
         elapsed = time.monotonic() - started
         self.check('overview_shared_query_budget', elapsed < 7
-                   and '其余节点或状态尚未读取' in transcript)
+                   and ('其余节点或状态尚未读取' in transcript or '查询超时或失败' in transcript))
         self.patch_state(slow_queries=False)
+        probe_path = self.output / 'slow-digest-probe.json'
+        environment = dict(self.env, SR_MANAGER_SLOW_DIGEST='1', SR_MANAGER_PROBE=str(probe_path))
+        started = time.monotonic()
+        transcript = self.menu([('请输入选项：', b'0\n')], env=environment)
+        elapsed = time.monotonic() - started
+        probe = json.loads(probe_path.read_text())
+        require(probe['ignores_term'], 'slow_digest_probe_must_ignore_term')
+        process = Path('/proc') / str(probe['pid']) / 'stat'
+        try:
+            fields = process.read_text().split(') ', 1)[1].split()
+            stopped = fields[19] != probe['starttime'] or fields[0] == 'Z'
+        except FileNotFoundError:
+            stopped = True
+        with (CONFIG / 'deploy.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.result['readonly_timeout_probe'] = {
+            'elapsed_seconds': round(elapsed, 3), 'term_ignored': probe['ignores_term'],
+            'process_stopped': stopped, 'deployment_lock_released': True,
+            'real_gnu_timeout': True, 'probe': probe_path.name}
+        self.check('real_timeout_kills_term_ignoring_digest_and_releases_lock',
+                   stopped and 3 <= elapsed < 7 and '查询超时或失败' in transcript)
         self.check('program_health_status', '健康检查通过' in self.execute(['状态', '901']))
         self.execute(['停止', '901'])
         self.check('program_stop_only_selected', self.state_value('901') == 'inactive' and self.state_value('902') == 'active')
@@ -593,6 +637,7 @@ class Harness:
                 self.check(action + '_' + kind + '_stops_child', not self.state_value('installer_continued'))
         self.patch_state(deployment_wait=False, installer_args=[])
         configs_before = {str(node): (CONFIG / str(node) / 'config.json').read_bytes() for node in NODE_IDS}
+        old_command = (identity(COMMAND), sha(COMMAND))
         before_calls = len(self.calls.read_text().splitlines())
         transcript = self.menu([('请输入选项：', b'13\n'), ('输入“确认”继续', '确认\n'.encode())])
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
@@ -605,6 +650,11 @@ class Harness:
                    and self.state_value('903') == 'running'
                    and not any(value in call for call in calls
                                for value in ('start', 'stop', 'restart', 'enable', 'disable', 'rename')))
+        self.check('manager_update_replaces_registered_script_atomically',
+                   identity(COMMAND) != old_command[0] and sha(COMMAND) != old_command[1]
+                   and COMMAND.read_bytes() == (self.output / 'manager-next.sh').read_bytes()
+                   and (REGISTRY / 'managed').read_text().splitlines() == ['srnodes-manager-v1', sha(COMMAND)]
+                   and stat.S_IMODE(COMMAND.stat().st_mode) == 0o700)
         self.check('no_download_directory_left', not list(Path('/root').glob('srnodes-manager.*')))
         self.execute(['卸载节点', '901'], success=False)
         self.check('uninstall_requires_confirmation', self.state_value('901') == 'active')

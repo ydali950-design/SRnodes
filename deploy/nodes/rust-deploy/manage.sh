@@ -3,6 +3,11 @@
 set +x
 set -Eeuo pipefail
 umask 077
+if [[ $# == 2 && ( $1 == --menu-snapshot || $1 == --node-details ) ]]; then
+    # Keep the complete read-only subtree within the outer timeout/KILL group,
+    # even when a metadata or digest process refuses graceful termination.
+    trap '' INT TERM
+fi
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 LC_ALL=C
 export PATH LC_ALL
@@ -573,12 +578,22 @@ node_overview() (
     (( count > 0 )) || note '  暂无可显示的节点；选择1查看列表。'
 )
 render_menu() {
-    local query_deadline=$((SECONDS + 3)) version
+    local snapshot= snapshot_code=0 version=未知 overview=
+    # The real GNU timeout bounds the entire read-only subprocess, including
+    # filesystem metadata, hashing and lock lifetime, not just backend calls.
+    if snapshot=$(command timeout --kill-after=1s 3s /bin/bash "$source_path" --menu-snapshot "$selected" </dev/null 2>/dev/null 3>/dev/null); then
+        snapshot_code=0
+    else snapshot_code=$?; fi
+    if [[ $snapshot == *$'\n'* ]]; then
+        version=${snapshot%%$'\n'*}
+        overview=${snapshot#*$'\n'}
+    elif [[ -n $snapshot ]]; then version=$snapshot; fi
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || $version == 未知 || $version == 已卸载 ||
+       $version == '未运行，暂不可读取' || $version == 尚未选择 ]] || version=未知
     note ''
     paint '1;36' "SRnodes 节点管理  [管理脚本 $manager_version]"
     note '------------------------------------------------'
     if [[ -n $selected ]]; then
-        version=$(node_version "$selected" 3>/dev/null) || version=未知
         note "当前节点：$selected  |  已安装程序：$version"
     else note '当前节点：尚未选择'; fi
     note ''
@@ -599,8 +614,18 @@ render_menu() {
     note '  0. 退出'
     note ''
     paint '36' '节点概览'
-    node_overview 3>/dev/null || paint '33' '  状态暂不可读取，请稍后查看节点详情。'
+    if [[ -n $overview ]]; then note "$overview"; fi
+    if [[ $snapshot_code != 0 ]]; then
+        paint '33' '  部分状态未知：查询超时或失败，未完成的节点请稍后查看详情。'
+    elif [[ -z $overview ]]; then paint '33' '  状态暂不可读取，请稍后查看节点详情。'; fi
     note '------------------------------------------------'
+}
+details_with_timeout() {
+    local code
+    if command timeout --kill-after=1s 5s /bin/bash "$source_path" --node-details "$1" </dev/null; then return 0
+    else code=$?; fi
+    if [[ $code == 124 || $code == 137 ]]; then note '节点详情读取超时，状态未知。'; fi
+    return "$code"
 }
 
 download_deploy_worker() {
@@ -688,12 +713,26 @@ menu_deploy() {
     [[ $code != 130 && $code != 143 ]] || exit "$code"
     return "$code"
 }
+if [[ $# == 2 && ( $1 == --menu-snapshot || $1 == --node-details ) ]]; then
+    # These internal branches only read managed state. Ignoring TERM keeps the
+    # whole query subtree alive until GNU timeout's final KILL if any descendant
+    # refuses termination; it cannot outlive the bounded query while holding a
+    # lock. Installation and other mutating actions never use this signal rule.
+    if [[ $1 == --node-details ]]; then node_details "$2"; exit $?; fi
+    [[ -z $2 ]] || valid_id "$2" || fail '节点 ID 无效。'
+    query_deadline=$((SECONDS + 3))
+    snapshot_version=尚未选择
+    if [[ -n $2 ]]; then snapshot_version=$(node_version "$2" 3>/dev/null) || snapshot_version=未知; fi
+    note "$snapshot_version"
+    node_overview 3>/dev/null || note '  状态暂不可读取，请稍后查看节点详情。'
+    exit 0
+fi
 if (( $# > 0 )); then
     if [[ $# == 3 && $1 == 卸载节点 && $3 == 确认 ]]; then uninstall_node "$2"; exit $?; fi
     if [[ $# == 2 && $1 == 卸载管理命令 && $2 == 确认 ]]; then uninstall_manager; exit $?; fi
     if [[ $# == 1 && $1 == 列表 ]]; then list_nodes; exit $?; fi
     if [[ $# == 2 ]]; then
-        if [[ $1 == 详情 ]]; then node_details "$2"; exit $?; fi
+        if [[ $1 == 详情 ]]; then details_with_timeout "$2"; exit $?; fi
         case $1 in 状态|启动|停止|重启|日志) node_action "$1" "$2"; exit $? ;; esac
     fi
     fail '命令无效，请输入 SR --help 查看中文帮助。'
@@ -722,7 +761,7 @@ while true; do
             fi
             if [[ $choice == 10 ]]; then uninstall_node "$selected" || :
             elif [[ $choice == 2 ]]; then
-                node_details "$selected" || :
+                details_with_timeout "$selected" || :
                 node_action "$action" "$selected" || :
             else node_action "$action" "$selected" || :; fi ;;
         7) menu_deploy program || : ;;
@@ -731,7 +770,7 @@ while true; do
             [[ -n $selected ]] || { note '请先选择节点。'; continue; }
             selected_mode=$(lock_node; read_node "$selected"; verify_backend; builtin printf '%s' "$mode") || continue
             paint '36' "更新节点 $selected 的程序版本"
-            node_details "$selected" || note '当前详情暂不可读取，实际状态请稍后复核。'
+            details_with_timeout "$selected" || note '当前详情暂不可读取，实际状态请稍后复核。'
             note '目标版本：官方当前发布版（由官方部署入口提供）。'
             note '更新后会启动当前节点并启用自启动；配置保留，其他节点不变。'
             builtin printf '%s' '输入“确认”继续，其余输入取消：'
