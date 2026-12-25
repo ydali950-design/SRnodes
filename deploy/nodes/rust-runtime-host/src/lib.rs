@@ -2,12 +2,14 @@
 //! This crate does not parse command-line secrets, bind proxy listeners, or log.
 
 mod config;
+mod dns;
 mod health;
 mod object;
 #[cfg(unix)]
 mod unix;
 
 pub use config::{RuntimeConfig, MAX_CONFIG_BYTES};
+pub use dns::{DnsConfig, DNS_FILE_NAME, MAX_DNS_CONFIG_BYTES};
 pub use health::{health_check, serve_health, HealthSnapshot, HealthState, MAX_HEALTH_BYTES};
 
 use jz_node_control::ConfigError;
@@ -26,6 +28,12 @@ pub enum HostError {
     ConfigJson,
     #[error("runtime_config_limits_invalid")]
     ConfigLimits,
+    #[error("runtime_dns_config_io_failed")]
+    DnsConfigIo,
+    #[error("runtime_dns_config_too_large")]
+    DnsConfigTooLarge,
+    #[error("runtime_dns_config_invalid")]
+    DnsConfigInvalid,
     #[error(transparent)]
     Core(#[from] ConfigError),
     #[error("runtime_host_path_invalid")]

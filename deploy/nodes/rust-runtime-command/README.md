@@ -10,6 +10,7 @@ pub enum Command {
     Check(std::path::PathBuf),
     Health(std::path::PathBuf),
     Identity(std::path::PathBuf),
+    DnsInit(std::path::PathBuf),
     Configure(std::path::PathBuf, ConfigureOptions),
     Version,
     Help,
@@ -17,6 +18,7 @@ pub enum Command {
 
 pub fn parse_args(args: &[std::ffi::OsString]) -> Result<Command, CommandError>;
 pub fn identity_output(config: &jz_node_runtime_host::RuntimeConfig) -> String;
+pub fn initialize_dns(path: &std::path::Path) -> Result<(), CommandError>;
 pub fn configure_from_reader(
     path: &std::path::Path,
     input: impl std::io::BufRead,
@@ -35,6 +37,7 @@ run --config FILE
 check --config FILE
 health --config FILE
 identity --config FILE
+dns-init --config FILE
 configure --config FILE [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol off|required]
 --version
 --help
@@ -46,13 +49,15 @@ configure --config FILE [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol 
 
 ## 部署身份输出
 
-主程序收到 `Command::Identity(path)` 后，使用现有 `RuntimeConfig::load(path)` 安全加载配置，再以 `print!("{}", identity_output(&config))` 原样输出。不要另加标签、日志或空行；配置加载仍使用 host 的权限、属主与 nofollow 边界，不使用未经文件安全检查的 `from_json` 替代真实加载。
+主程序收到 `Command::Identity(path)` 后，使用 `RuntimeConfig::load_base(path)` 安全加载原 JSON，再以 `print!("{}", identity_output(&config))` 原样输出。不要另加标签、日志或空行；配置加载仍使用 host 的权限、属主与 nofollow 边界，不使用未经文件安全检查的 `from_json` 替代真实加载。identity/health 不读取 DNS.toml，避免手工编辑 DNS 文件出错后无法核对身份或查看已有进程健康。
 
 输出严格为两行，均以 LF 结束：第一行是 `config.core().node_id()` 的十进制数字；第二行是 `config.core().site_url()` 仅去掉末尾一个 `/` 后原始 UTF-8 字节的 SHA-256，以64个小写十六进制字符表示。使用固定版本 RustCrypto `sha2 = 0.10.9`；不自行实现哈希。
 
 不重新解析或规范化URL，不改大小写、显式端口或其他格式。因此同一原始地址有无末尾单个 `/` 结果相同，但大小写或显式 `:443` 不同会生成不同摘要。摘要只用于部署实例身份核对；它不是认证凭据。输出不包含原始地址、Token、文件路径或配置的 Debug 内容。身份函数本身不读取文件、不访问网络，也不启动运行时。
 
-`CommandError` 是无载荷枚举，`Display`/`Debug` 不包含输入、路径、API 地址、令牌或底层 I/O 错误：
+`dns-init --config FILE` 不读 stdin，只在 FILE 同目录不存在精确名称 `DNS.toml` 时，用原 JSON DNS1/DNS2 的有效值（缺省为 1.1.1.1 和 8.8.8.8）创建它。复用既有目录描述符/no-follow、私有 0600 暂存、fsync 和原子 NOREPLACE 发布流程，不修改原 JSON。已有文件必须完整通过 host 的文件安全和 TOML 内容校验，成功后保持其内容、inode、注释及权限。并发发布失败为 AlreadyExists 时重新读取并校验获胜文件；不会覆盖或修复已有文件。该命令只支持 Linux，成功无输出，失败仅固定脱敏类别。
+
+`CommandError` 仅包含固定分类（Host 变体仅包装固定的 HostError），`Display`/`Debug` 不包含输入、路径、API 地址、令牌或底层 I/O 错误：
 
 | 枚举 | Display |
 | --- | --- |

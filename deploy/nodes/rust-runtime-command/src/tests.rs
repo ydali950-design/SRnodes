@@ -38,6 +38,10 @@ fn only_exact_command_forms_are_accepted() {
             Command::Identity(PathBuf::from("private-config-path")),
         ),
         (
+            "dns-init",
+            Command::DnsInit(PathBuf::from("private-config-path")),
+        ),
+        (
             "configure",
             Command::Configure(
                 PathBuf::from("private-config-path"),
@@ -415,6 +419,44 @@ fn unsupported_platform_does_not_read_stdin_or_touch_paths() {
         configure_from_reader(Path::new("private-config-path"), FailingReader),
         Err(CommandError::Unsupported)
     );
+    assert_eq!(
+        initialize_dns(Path::new("private-config-path")),
+        Err(CommandError::Unsupported)
+    );
+}
+
+#[test]
+fn dns_init_rejects_aliases_input_values_and_additional_options() {
+    for values in [
+        vec!["DNS-init", "--config", "private-config-path"],
+        vec!["dns_init", "--config", "private-config-path"],
+        vec!["dns-init", "--config=private-config-path"],
+        vec![
+            "dns-init",
+            "--config",
+            "private-config-path",
+            "--config",
+            "other",
+        ],
+        vec![
+            "dns-init",
+            "--config",
+            "private-config-path",
+            "--bind-ipv4",
+            "127.0.0.1",
+        ],
+        vec![
+            "dns-init",
+            "--config",
+            "private-config-path",
+            "synthetic-secret-marker",
+        ],
+        vec!["dns-init", "--config", ""],
+    ] {
+        let error = parse_args(&args(&values)).err().unwrap();
+        assert_eq!(error, CommandError::InvalidArguments);
+        assert_redacted(&error);
+    }
 }
 
 #[cfg(unix)]

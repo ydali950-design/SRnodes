@@ -6,7 +6,7 @@ use std::io::BufRead;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use jz_node_runtime_host::RuntimeConfig;
+use jz_node_runtime_host::{HostError, RuntimeConfig};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -22,6 +22,7 @@ pub enum Command {
     Check(PathBuf),
     Health(PathBuf),
     Identity(PathBuf),
+    DnsInit(PathBuf),
     Configure(PathBuf, ConfigureOptions),
     Version,
     Help,
@@ -94,6 +95,8 @@ pub enum CommandError {
     ConfigIo,
     #[error("runtime_command_unsupported")]
     Unsupported,
+    #[error(transparent)]
+    Host(#[from] HostError),
 }
 
 /// `args` excludes argv[0]. The command and --config FILE precede optional
@@ -128,6 +131,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Command, CommandError> {
                 Ok(Command::Health(path))
             } else if verb == "identity" {
                 Ok(Command::Identity(path))
+            } else if verb == "dns-init" {
+                Ok(Command::DnsInit(path))
             } else {
                 Err(CommandError::InvalidArguments)
             }
@@ -138,7 +143,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Command, CommandError> {
 
 /// Two newline-terminated, nonsecret lines: decimal node ID and lowercase
 /// SHA-256 of the stored site URL after removing at most one trailing slash.
-/// Callers load configuration through RuntimeConfig::load, then print verbatim.
+/// Callers load configuration through RuntimeConfig::load_base, then print verbatim.
 /// No URL reparsing, case conversion, token, path or configuration Debug output.
 pub fn identity_output(config: &RuntimeConfig) -> String {
     format!(
@@ -174,6 +179,38 @@ pub fn configure_with_options(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (path, input, options);
+        Err(CommandError::Unsupported)
+    }
+}
+
+/// Create the per-instance DNS.toml once, without stdin or JSON changes.
+/// Existing files must validate and are never replaced or permission-repaired.
+pub fn initialize_dns(path: &Path) -> Result<(), CommandError> {
+    #[cfg(target_os = "linux")]
+    {
+        use jz_node_runtime_host::{DnsConfig, DNS_FILE_NAME};
+        let config = RuntimeConfig::load_base(path)?;
+        if DnsConfig::load_for_config(path)?.is_some() {
+            return Ok(());
+        }
+        let dns = DnsConfig::from_servers(config.dns_servers())?;
+        match linux::write_config(
+            &path.with_file_name(DNS_FILE_NAME),
+            dns.to_toml().as_bytes(),
+        ) {
+            Ok(()) => Ok(()),
+            Err(CommandError::AlreadyExists) => {
+                // Another initializer won publication. Validate what it wrote.
+                DnsConfig::load_for_config(path)?
+                    .ok_or(CommandError::PathConflict)
+                    .map(|_| ())
+            }
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
         Err(CommandError::Unsupported)
     }
 }

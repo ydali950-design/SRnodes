@@ -7,7 +7,7 @@ use std::time::Duration;
 use jz_node_control::NodeConfig;
 use serde::Deserialize;
 
-use crate::HostError;
+use crate::{DnsConfig, HostError};
 
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
@@ -91,6 +91,18 @@ impl RuntimeConfig {
     /// Loads a bounded regular file through no-follow directory descriptors.
     /// Unix owner must be the effective user and group/other cannot read/write.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, HostError> {
+        let path = path.as_ref();
+        let mut config = Self::load_base(path)?;
+        if let Some(dns) = DnsConfig::load_for_config(path)? {
+            config.dns = dns.servers();
+        }
+        DnsConfig::from_servers(config.dns)?;
+        Ok(config)
+    }
+
+    /// Reads only the original JSON for identity and local health inspection.
+    /// Never use this entry point to start or check proxy traffic.
+    pub fn load_base(path: impl AsRef<Path>) -> Result<Self, HostError> {
         #[cfg(unix)]
         {
             let bytes = crate::unix::read_config(path.as_ref())?;

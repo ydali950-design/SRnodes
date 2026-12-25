@@ -1,7 +1,8 @@
 use super::*;
-use crate::configure_from_reader;
+use crate::{configure_from_reader, initialize_dns};
 use crate::{configure_with_options, ConfigureOptions};
 use jz_node_runtime_host::RuntimeConfig;
+use jz_node_runtime_host::{DnsConfig, HostError, DNS_FILE_NAME};
 use std::fs as stdfs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::sync::{Arc, Barrier};
@@ -13,6 +14,141 @@ fn private_tempdir() -> tempfile::TempDir {
         .permissions(stdfs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap()
+}
+
+#[test]
+fn dns_init_creates_defaults_without_changing_the_original_config() {
+    let directory = private_tempdir();
+    let path = directory.path().join("node.json");
+    configure_from_reader(&path, INPUT).unwrap();
+    let original = stdfs::read(&path).unwrap();
+    let original_metadata = stdfs::metadata(&path).unwrap();
+    initialize_dns(&path).unwrap();
+    let dns_path = directory.path().join(DNS_FILE_NAME);
+    let metadata = stdfs::metadata(&dns_path).unwrap();
+    assert_eq!(
+        stdfs::read(&dns_path).unwrap(),
+        b"DNS1 = \"1.1.1.1\"\nDNS2 = \"8.8.8.8\"\n"
+    );
+    assert_eq!(metadata.mode() & 0o7777, 0o600);
+    assert_eq!(metadata.uid(), rustix::process::geteuid().as_raw());
+    assert_eq!(metadata.nlink(), 1);
+    initialize_dns(&path).unwrap();
+    assert_eq!(stdfs::metadata(&dns_path).unwrap().ino(), metadata.ino());
+    assert_eq!(stdfs::read(&path).unwrap(), original);
+    assert_eq!(
+        stdfs::metadata(&path).unwrap().ino(),
+        original_metadata.ino()
+    );
+    assert_eq!(stdfs::read_dir(directory.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn dns_init_preserves_legacy_servers_and_existing_toml_verbatim() {
+    let directory = private_tempdir();
+    let path = directory.path().join("node.json");
+    configure_from_reader(&path, INPUT).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&stdfs::read(&path).unwrap()).unwrap();
+    json["DNS1"] = serde_json::Value::String("9.9.9.9".into());
+    json["DNS2"] = serde_json::Value::String("2001:4860:4860::8888".into());
+    stdfs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    initialize_dns(&path).unwrap();
+    assert_eq!(
+        DnsConfig::load_for_config(&path)
+            .unwrap()
+            .unwrap()
+            .servers(),
+        RuntimeConfig::load_base(&path).unwrap().dns_servers()
+    );
+    let dns_path = directory.path().join(DNS_FILE_NAME);
+    let custom = b"# keep this comment\nDNS2 = '8.8.4.4'\nDNS1 = '1.0.0.1'\n";
+    stdfs::write(&dns_path, custom).unwrap();
+    stdfs::set_permissions(&dns_path, stdfs::Permissions::from_mode(0o400)).unwrap();
+    let before = stdfs::metadata(&dns_path).unwrap();
+    initialize_dns(&path).unwrap();
+    let after = stdfs::metadata(&dns_path).unwrap();
+    assert_eq!(stdfs::read(&dns_path).unwrap(), custom);
+    assert_eq!(before.ino(), after.ino());
+    assert_eq!(before.mode(), after.mode());
+}
+
+#[test]
+fn dns_init_rejects_invalid_existing_file_and_dangling_symlink_without_repair() {
+    let directory = private_tempdir();
+    let path = directory.path().join("node.json");
+    configure_from_reader(&path, INPUT).unwrap();
+    let dns_path = directory.path().join(DNS_FILE_NAME);
+    stdfs::write(&dns_path, b"synthetic-secret-marker").unwrap();
+    stdfs::set_permissions(&dns_path, stdfs::Permissions::from_mode(0o600)).unwrap();
+    let before = stdfs::metadata(&dns_path).unwrap();
+    assert_eq!(
+        initialize_dns(&path),
+        Err(CommandError::Host(HostError::DnsConfigInvalid))
+    );
+    assert_eq!(stdfs::read(&dns_path).unwrap(), b"synthetic-secret-marker");
+    assert_eq!(stdfs::metadata(&dns_path).unwrap().ino(), before.ino());
+    stdfs::set_permissions(&dns_path, stdfs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        initialize_dns(&path),
+        Err(CommandError::Host(HostError::InvalidPermissions))
+    );
+    assert_eq!(stdfs::metadata(&dns_path).unwrap().mode() & 0o777, 0o644);
+    stdfs::remove_file(&dns_path).unwrap();
+    let target = directory.path().join("not-created");
+    symlink(&target, &dns_path).unwrap();
+    assert_eq!(
+        initialize_dns(&path),
+        Err(CommandError::Host(HostError::InvalidFile))
+    );
+    assert!(stdfs::symlink_metadata(&dns_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!target.exists());
+}
+
+#[test]
+fn concurrent_dns_initialization_is_idempotent_and_leaves_no_staging_files() {
+    let directory = private_tempdir();
+    let path = directory.path().join("node.json");
+    configure_from_reader(&path, INPUT).unwrap();
+    let barrier = Arc::new(Barrier::new(8));
+    let mut threads = Vec::new();
+    for _ in 0..8 {
+        let path = path.clone();
+        let barrier = barrier.clone();
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            initialize_dns(&path)
+        }));
+    }
+    for thread in threads {
+        assert_eq!(thread.join().unwrap(), Ok(()));
+    }
+    assert!(RuntimeConfig::load(&path).is_ok());
+    assert_eq!(stdfs::read_dir(directory.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn dns_init_does_not_publish_invalid_legacy_values_or_invalid_node_configuration() {
+    let directory = private_tempdir();
+    let path = directory.path().join("node.json");
+    configure_from_reader(&path, INPUT).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&stdfs::read(&path).unwrap()).unwrap();
+    json["DNS1"] = serde_json::Value::String("0.0.0.0".into());
+    stdfs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(
+        initialize_dns(&path),
+        Err(CommandError::Host(HostError::DnsConfigInvalid))
+    );
+    assert!(!directory.path().join(DNS_FILE_NAME).exists());
+    stdfs::write(&path, b"invalid config").unwrap();
+    assert_eq!(
+        initialize_dns(&path),
+        Err(CommandError::Host(HostError::ConfigJson))
+    );
+    assert!(!directory.path().join(DNS_FILE_NAME).exists());
+    assert_eq!(stdfs::read_dir(directory.path()).unwrap().count(), 1);
 }
 
 #[test]

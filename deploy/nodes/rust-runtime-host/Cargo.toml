@@ -9,6 +9,7 @@ jz-node-control = { path = "../rust-control" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+toml = { version = "=1.1.2", default-features = false, features = ["parse", "serde", "std"] }
 tokio = { version = "=1.55.0", features = ["net", "io-util", "time", "sync", "rt", "macros"] }
 tokio-util = { version = "=0.7.20", features = ["rt"] }
 zeroize = "1.9"

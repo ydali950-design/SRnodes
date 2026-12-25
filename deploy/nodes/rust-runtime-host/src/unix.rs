@@ -16,7 +16,10 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::{HealthSnapshot, HealthState, HostError, MAX_CONFIG_BYTES, MAX_HEALTH_BYTES};
+use crate::{
+    HealthSnapshot, HealthState, HostError, MAX_CONFIG_BYTES, MAX_DNS_CONFIG_BYTES,
+    MAX_HEALTH_BYTES,
+};
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -90,40 +93,82 @@ fn same_inode(left: &Stat, right: &Stat) -> bool {
 }
 
 pub(crate) fn read_config(path: &Path) -> Result<Zeroizing<Vec<u8>>, HostError> {
+    read_private_config(path, ConfigFileKind::Json)?.ok_or(HostError::ConfigIo)
+}
+
+pub(crate) fn read_dns_config(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+    read_private_config(path, ConfigFileKind::Dns)
+}
+
+#[derive(Clone, Copy)]
+enum ConfigFileKind {
+    Json,
+    Dns,
+}
+
+impl ConfigFileKind {
+    fn limit(self) -> usize {
+        match self {
+            Self::Json => MAX_CONFIG_BYTES,
+            Self::Dns => MAX_DNS_CONFIG_BYTES,
+        }
+    }
+    fn io_error(self) -> HostError {
+        match self {
+            Self::Json => HostError::ConfigIo,
+            Self::Dns => HostError::DnsConfigIo,
+        }
+    }
+    fn size_error(self) -> HostError {
+        match self {
+            Self::Json => HostError::ConfigTooLarge,
+            Self::Dns => HostError::DnsConfigTooLarge,
+        }
+    }
+}
+
+fn read_private_config(
+    path: &Path,
+    kind: ConfigFileKind,
+) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
     let name = path.file_name().ok_or(HostError::InvalidPath)?;
     let directory = open_directory(path.parent().unwrap_or(Path::new(".")), false)?;
-    let fd = fs::openat(
+    let fd = match fs::openat(
         &directory,
         name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
-    )
-    .map_err(|error| {
-        if error == Errno::LOOP {
-            HostError::InvalidFile
-        } else {
-            HostError::ConfigIo
-        }
-    })?;
-    let stat = fs::fstat(&fd).map_err(|_| HostError::ConfigIo)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) if matches!(kind, ConfigFileKind::Dns) => return Ok(None),
+        Err(Errno::LOOP) => return Err(HostError::InvalidFile),
+        Err(_) => return Err(kind.io_error()),
+    };
+    let stat = fs::fstat(&fd).map_err(|_| kind.io_error())?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        || (matches!(kind, ConfigFileKind::Dns) && stat.st_nlink != 1)
+    {
         return Err(HostError::InvalidFile);
     }
-    if !effective_owner(&stat) || stat.st_mode & 0o066 != 0 {
+    let public_mode = match kind {
+        ConfigFileKind::Json => 0o066,
+        ConfigFileKind::Dns => 0o077,
+    };
+    if !effective_owner(&stat) || stat.st_mode & public_mode != 0 {
         return Err(HostError::InvalidPermissions);
     }
-    if stat.st_size < 0 || stat.st_size as u64 > MAX_CONFIG_BYTES as u64 {
-        return Err(HostError::ConfigTooLarge);
+    if stat.st_size < 0 || stat.st_size as u64 > kind.limit() as u64 {
+        return Err(kind.size_error());
     }
     let mut bytes = Zeroizing::new(Vec::new());
     File::from(fd)
-        .take((MAX_CONFIG_BYTES + 1) as u64)
+        .take((kind.limit() + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| HostError::ConfigIo)?;
-    if bytes.len() > MAX_CONFIG_BYTES {
-        return Err(HostError::ConfigTooLarge);
+        .map_err(|_| kind.io_error())?;
+    if bytes.len() > kind.limit() {
+        return Err(kind.size_error());
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 struct SocketGuard {

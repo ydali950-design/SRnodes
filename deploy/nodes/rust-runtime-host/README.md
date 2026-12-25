@@ -4,7 +4,13 @@
 
 ## 配置
 
-`RuntimeConfig::load(path)` 只读取指定文件，不读取环境变量。文件最大 65536 字节，必须是当前有效 UID 所有的普通文件，group/other 不得具有读写权限；推荐 0600 或 0400。文件及路径中的符号链接均拒绝，逐级通过目录描述符打开，文件使用非阻塞打开避免 FIFO 等特殊文件等待。Windows 返回 `HostError::Unsupported`。
+`RuntimeConfig::load(path)` 读取指定 JSON，并优先使用同目录精确名称 `DNS.toml` 中的 DNS 设置，不读取环境变量。JSON 文件最大 65536 字节，必须是当前有效 UID 所有的普通文件，group/other 不得具有读写权限；推荐 0600 或 0400。文件及路径中的符号链接均拒绝，逐级通过目录描述符打开，文件使用非阻塞打开避免 FIFO 等特殊文件等待。Windows 返回 `HostError::Unsupported`。
+
+`DNS.toml` 最大 4096 字节，只接受必填的顶层 `DNS1`、`DNS2` IP 字符串，使用固定版本 `toml 1.1.2` 的真实 TOML 解析器，允许 TOML 注释和单双引号；拒绝未知、重复、缺失字段、域名、URL、端口，以及未指定、组播或广播地址（含对应 IPv4 映射地址）。文件必须是当前 UID 所有、单硬链接的普通文件，group/other 无任何权限；创建时固定 0600，已有 0400 文件也可读取。只有文件确实不存在时才回退到 JSON 的 DNS1/DNS2；损坏、权限错误、悬空链接和超限不能回退。更改后重启该实例生效，不改变其他实例。
+
+默认配置保持 `DNS1 = "1.1.1.1"`（Cloudflare）与 `DNS2 = "8.8.8.8"`（Google），字段顺序不代表主备。run/check 检查最终生效的 IP 是否为单播地址。`RuntimeConfig::load_base(path)` 仅安全读取原 JSON，专供 identity/health，确保编辑错误的 DNS.toml 不妨碍身份核对和查看正在运行进程的健康状态；不能用于启动或检查代理流量。
+
+DNS 读取、超限、内容错误分别返回固定脱敏码 `runtime_dns_config_io_failed`、`runtime_dns_config_too_large`、`runtime_dns_config_invalid`，文件/路径/权限错误沿用 host 原分类，不输出 DNS 内容、地址或底层解析错误。
 
 配置顶层必须是 JSON 对象，拒绝按字段位置排列的数组。字段区分大小写。未知、重复、缺失必填字段以及错误类型全部拒绝；数字字段不接受数字字符串。原有核心配置交由已验证的 `jz-node-control::NodeConfig` 校验，错误沿用其固定分类。
 
@@ -33,6 +39,7 @@
 
 ```rust
 RuntimeConfig::load(path: impl AsRef<Path>) -> Result<RuntimeConfig, HostError>
+RuntimeConfig::load_base(path: impl AsRef<Path>) -> Result<RuntimeConfig, HostError>
 RuntimeConfig::from_json(bytes: &[u8]) -> Result<RuntimeConfig, HostError>
 RuntimeConfig::core(&self) -> &NodeConfig
 RuntimeConfig::mu_regex(&self) -> &str
