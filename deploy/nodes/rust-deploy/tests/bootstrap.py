@@ -217,20 +217,50 @@ def credential_input_region(transcript):
     return start, min(ends) if ends else len(transcript)
 
 
+def rendered_readline_lines(value):
+    """Reconstruct the observed C0 redraws without discarding escape sequences."""
+    lines, line, cursor = [], bytearray(), 0
+    for byte in value:
+        if byte == 13:
+            cursor = 0
+        elif byte == 10:
+            lines.append(bytes(line))
+            line, cursor = bytearray(), 0
+        elif byte == 8:
+            cursor = max(0, cursor - 1)
+        else:
+            require(byte != 27, "credential_render_unsupported_escape")
+            require(byte >= 32 and byte != 127, "credential_render_unsupported_control")
+            if cursor >= len(line):
+                line.extend(b" " * (cursor - len(line) + 1))
+            line[cursor] = byte
+            cursor += 1
+    lines.append(bytes(line))
+    return lines
+
+
 def check_credential_output(transcript, entered_secret, entered, secret_values):
-    """Check visible edited input, and forbid credential output outside it."""
+    """Check input-only output before checking its visible Readline redraws."""
+    field = b""
     if entered:
         region = credential_input_region(transcript)
         require(region is not None, "credential_prompt_present")
         start, end = region
-        # Readline can horizontally scroll a long value; its printable suffix
-        # remains visible. The installer record checks every final input byte.
-        printable_parts = re.split(rb"[\x00-\x20\x7f]+", entered_secret)
-        visible = max(printable_parts, key=len, default=b"")[-24:]
-        require(not visible or visible in transcript[start:end], "credential_input_visible")
+        field = transcript[start:end]
         transcript = transcript[:start] + transcript[end:]
     for value in secret_values:
         require(not value or value not in transcript, "credential_outside_input_echo")
+    if entered:
+        # Readline can horizontally scroll a long value; its printable suffix
+        # is assembled on screen by CR/BS overwrites, not necessarily emitted
+        # as contiguous bytes. The installer record checks every input byte.
+        printable_parts = re.split(rb"[\x00-\x20\x7f]+", entered_secret)
+        visible = max(printable_parts, key=len, default=b"")[-24:]
+        require(b"\x1b" not in field, "credential_render_unsupported_escape")
+        shown = not visible or visible in field
+        if not shown:
+            shown = any(visible in line for line in rendered_readline_lines(field))
+        require(shown, "credential_input_visible")
 
 
 def input_ready_position(transcript, label, start=0):
@@ -377,6 +407,7 @@ def build_archive(path, variant):
 def batch_cases(output, command_prefix, base_env, key, result):
     site = b"https://bootstrap.example.test"
     secret = b"  " + key.encode() + b"  "
+    public_visible_text = b"  ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv  "
     prompts = ("请输入站点 HTTPS 地址：", KEY_PROMPT,
                "请输入节点 ID 列表", "是否开始添加节点？[Y/n]（回车执行）：")
     all_ids = [str(node) for node in range(1, 101)]
@@ -403,6 +434,11 @@ def batch_cases(output, command_prefix, base_env, key, result):
         {"name": "batch_ids_over_4096", "ids": "1 " * 2048 + "1", "nodes": [], "steps": 3,
          "raw_input": True, "code": 1, "downloads": []},
         {"name": "batch_key_exact_4096", "secret": b" " * (4096 - len(secret)) + secret,
+         "ids": "17", "nodes": ["17"], "raw_input": True},
+        {"name": "batch_key_visible_unique_short", "secret": public_visible_text,
+         "ids": "17", "nodes": ["17"]},
+        {"name": "batch_key_visible_unique_4096",
+         "secret": b" " * (4096 - len(public_visible_text)) + public_visible_text,
          "ids": "17", "nodes": ["17"], "raw_input": True},
         {"name": "batch_echo_off_success", "ids": "17", "nodes": ["17"], "initial_echo": False},
         {"name": "batch_echo_off_confirm_cancel", "ids": "17", "confirm": "n", "nodes": [],
@@ -526,8 +562,6 @@ def batch_cases(output, command_prefix, base_env, key, result):
         if "confirmations" in case:
             require("请输入 y 或 n，直接回车执行。".encode() in transcript,
                     name + "_invalid_confirmation_reprompt")
-        check_credential_output(transcript, entered_secret, case.get("tty", True) and steps > 1,
-                                transcript_secrets)
         records = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
         require([item["node"] for item in records] == case["nodes"], name + "_serial_node_order")
         for item in records:
@@ -536,6 +570,8 @@ def batch_cases(output, command_prefix, base_env, key, result):
                              "stdin_sha256": hashlib.sha256(data).hexdigest(),
                              "credential_in_environment": False, "credential_in_arguments": False},
                     name + "_private_input_contract")
+        check_credential_output(transcript, entered_secret, case.get("tty", True) and steps > 1,
+                                transcript_secrets)
         expected_downloads = case.get("downloads", ["manager_raw", ARCHIVE, ARCHIVE + ".sha256"])
         require((downloads.read_text().splitlines() if downloads.exists() else []) == expected_downloads,
                 name + "_single_download")
@@ -696,8 +732,6 @@ def main():
             require((completed.returncode == 0) == success, name + "_exit_status")
             installer_reached = (success and name != "manager_only") or name in single_failures
             require(record.exists() == installer_reached, name + "_installer_reachability")
-            check_credential_output(transcript, key.encode(), name in single_tty_cases and steps > 1,
-                                    [key.encode()])
             require(not gh_call.exists(), name + "_github_cli_not_used")
             expected_downloads = ["manager_raw", ARCHIVE, ARCHIVE + ".sha256"]
             if name in ("invalid_mode", "empty_mode", "node_id_settings_conflict",
@@ -729,6 +763,8 @@ def main():
                                  "credential_in_environment": False, "credential_in_arguments": False},
                         name + "_arguments_or_stdin")
                 require(b"synthetic_installer_reached" in completed.stderr, name + "_installer_stderr")
+            check_credential_output(transcript, key.encode(), name in single_tty_cases and steps > 1,
+                                    [key.encode()])
             result["checks"].append({"name": name, "status": "passed", "exit_code": completed.returncode})
         batch_cases(output, ["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
                              "bootstrap-fixture", str(args.script)], env, key, result)
