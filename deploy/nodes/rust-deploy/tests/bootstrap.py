@@ -29,6 +29,8 @@ MANAGER_ROOT = Path("/usr/local/lib/srnodes-manager")
 FILES = ("jz-node", "ca-certificates.crt", "SHA256SUMS", "install.sh",
          "configured-install.sh", "Dockerfile", ".dockerignore", "README.md", "BUILD.md")
 KEY_PROMPT = "请输入 API 密钥（输入可见）："
+INPUT_PROMPTS = ("请输入站点 HTTPS 地址：", KEY_PROMPT, "请输入节点 ID：",
+                 "请输入节点 ID 列表", "是否开始添加节点？[Y/n]（回车执行）：")
 
 
 class Failure(Exception):
@@ -191,23 +193,54 @@ def terminal_state(fd):
 
 def save_redacted_transcript(folder, transcript, secret_values):
     redacted = transcript
+    region = credential_input_region(redacted)
+    if region is not None:
+        start, end = region
+        # Line editing may echo fragments and redraw the value. Redact the
+        # complete input field, not only the final literal credential.
+        redacted = redacted[:start] + b"[REDACTED_SECRET_INPUT]" + redacted[end:]
     for value in sorted(set(secret_values), key=len, reverse=True):
         if value:
             redacted = redacted.replace(value, b"[REDACTED_SECRET]")
     (folder / "transcript.redacted.txt").write_bytes(redacted)
 
 
+def credential_input_region(transcript):
+    prompt = KEY_PROMPT.encode()
+    if prompt not in transcript:
+        return None
+    start = transcript.index(prompt) + len(prompt)
+    boundaries = ("请输入节点 ID：", "请输入节点 ID 列表", "输入已取消", "单项输入不得超过",
+                  "终端设置恢复失败", "部署中断", "无法恢复终端设置")
+    ends = [position for value in boundaries
+            if (position := transcript.find(value.encode(), start)) >= 0]
+    return start, min(ends) if ends else len(transcript)
+
+
 def check_credential_output(transcript, entered_secret, entered, secret_values):
-    """Permit exactly the user's echoed input, never a second program print."""
+    """Check visible edited input, and forbid credential output outside it."""
     if entered:
-        prompt = KEY_PROMPT.encode()
-        require(transcript.count(prompt) == 1, "credential_prompt_once")
-        start = transcript.index(prompt) + len(prompt)
-        require(transcript[start:start + len(entered_secret)] == entered_secret,
-                "credential_input_visible_and_exact")
-        transcript = transcript[:start] + transcript[start + len(entered_secret):]
+        region = credential_input_region(transcript)
+        require(region is not None, "credential_prompt_present")
+        start, end = region
+        # Readline can horizontally scroll a long value; its printable suffix
+        # remains visible. The installer record checks every final input byte.
+        printable_parts = re.split(rb"[\x00-\x20\x7f]+", entered_secret)
+        visible = max(printable_parts, key=len, default=b"")[-24:]
+        require(not visible or visible in transcript[start:end], "credential_input_visible")
+        transcript = transcript[:start] + transcript[end:]
     for value in secret_values:
         require(not value or value not in transcript, "credential_outside_input_echo")
+
+
+def input_ready_position(transcript, label, start=0):
+    position = transcript.find(label.encode(), start)
+    if position < 0:
+        return -1
+    # The Chinese label is printed on its own line. Wait for Readline's ASCII
+    # prompt, which is emitted only after it takes control of the terminal.
+    position = transcript.find(b"> ", position + len(label.encode()))
+    return position + 2 if position >= 0 else -1
 
 
 def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_input=False,
@@ -236,8 +269,7 @@ def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_inpu
     if prompts is None:
         prompts = ("请输入站点 HTTPS 地址：", KEY_PROMPT, "请输入节点 ID：")
     interrupted = False
-    echo_checked = False
-    sent, status, eof = 0, None, False
+    sent, status, eof, prompt_offset = 0, None, False, 0
     deadline = time.monotonic() + 45
     try:
         with os.fdopen(state_reader, "r") as state_stream:
@@ -256,14 +288,16 @@ def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_inpu
                 else:
                     transcript.extend(chunk)
                     require(len(transcript) <= 1024 * 1024, "chinese_tty_output_limit")
-                    if check_terminal and not echo_checked and KEY_PROMPT.encode() in transcript:
-                        require(terminal_state(terminal)[3] & termios.ECHO,
-                                "credential_prompt_requires_echo_enabled")
-                        echo_checked = True
-                    while sent < len(prompts) and prompts[sent].encode() in transcript:
+                    while sent < len(prompts):
+                        position = input_ready_position(transcript, prompts[sent], prompt_offset)
+                        if position < 0:
+                            break
+                        prompt_offset = position
                         os.write(terminal, inputs[sent] + b"\n")
                         sent += 1
-                    if interrupt and not interrupted and interrupt[0].encode() in transcript:
+                    interrupt_ready = interrupt and (input_ready_position(transcript, interrupt[0]) >= 0
+                        if interrupt[0] in INPUT_PROMPTS else interrupt[0].encode() in transcript)
+                    if interrupt_ready and not interrupted:
                         if interrupt[1] == "ctrl_c":
                             os.write(terminal, b"\x03")
                         elif interrupt[1] == "eof":
@@ -341,7 +375,7 @@ def batch_cases(output, command_prefix, base_env, key, result):
     site = b"https://bootstrap.example.test"
     secret = b"  " + key.encode() + b"  "
     prompts = ("请输入站点 HTTPS 地址：", KEY_PROMPT,
-               "请输入节点 ID 列表", "输入“确认”开始")
+               "请输入节点 ID 列表", "是否开始添加节点？[Y/n]（回车执行）：")
     all_ids = [str(node) for node in range(1, 101)]
     cases = [
         {"name": "batch_program_deduplicates", "ids": "17,18 17,19", "nodes": ["17", "18", "19"]},
@@ -351,7 +385,7 @@ def batch_cases(output, command_prefix, base_env, key, result):
         {"name": "batch_existing_skip", "ids": "17 18 19", "nodes": ["17", "18", "19"],
          "exits": {"18": 20}, "skipped": ["18"]},
         {"name": "batch_limit_100", "ids": " ".join(all_ids), "nodes": all_ids},
-        {"name": "batch_confirm_cancel", "ids": "17 18", "confirm": "取消", "nodes": [],
+        {"name": "batch_confirm_cancel", "ids": "17 18", "confirm": "n", "nodes": [],
          "pending": ["17", "18"], "downloads": []},
         {"name": "batch_empty_site", "site": b"", "nodes": [], "steps": 1, "downloads": []},
         {"name": "batch_empty_key", "secret": b"", "nodes": [], "steps": 2, "downloads": []},
@@ -368,13 +402,43 @@ def batch_cases(output, command_prefix, base_env, key, result):
         {"name": "batch_key_exact_4096", "secret": b" " * (4096 - len(secret)) + secret,
          "ids": "17", "nodes": ["17"], "raw_input": True},
         {"name": "batch_echo_off_success", "ids": "17", "nodes": ["17"], "initial_echo": False},
-        {"name": "batch_echo_off_confirm_cancel", "ids": "17", "confirm": "取消", "nodes": [],
+        {"name": "batch_echo_off_confirm_cancel", "ids": "17", "confirm": "n", "nodes": [],
          "pending": ["17"], "downloads": [], "initial_echo": False},
         {"name": "batch_echo_off_key_over_4096", "secret": b"k" * 4097, "nodes": [], "steps": 2,
          "raw_input": True, "code": 1, "downloads": [], "initial_echo": False},
         {"name": "batch_echo_off_installer_failure", "ids": "17", "nodes": ["17"],
          "exits": {"17": 1}, "code": 1, "failed": ["17"], "initial_echo": False},
     ]
+    for confirmation in ("", "y", "Y", "yes", "YES", "Yes"):
+        cases.append({"name": "batch_confirm_accept_" + (confirmation or "enter"),
+                      "confirm": confirmation, "nodes": ["17"]})
+    for confirmation in ("N", "no", "NO", "No"):
+        cases.append({"name": "batch_confirm_cancel_" + confirmation,
+                      "confirm": confirmation, "nodes": [], "pending": ["17"], "downloads": []})
+    cases.extend([
+        {"name": "batch_confirm_invalid_then_enter", "confirmations": ["invalid", ""],
+         "nodes": ["17"]},
+        {"name": "batch_confirm_utf8_then_enter", "confirmations": ["不是英文选项", ""],
+         "nodes": ["17"]},
+        {"name": "batch_confirm_invalid_then_no", "confirmations": ["invalid", "n"],
+         "nodes": [], "pending": ["17"], "downloads": []},
+        {"name": "batch_confirm_over_64", "confirm": "x" * 65, "nodes": [],
+         "code": 1, "downloads": [], "pending": ["17"]},
+        {"name": "batch_readline_backspace", "site_input": site + b"x\x7f",
+         "secret_input": secret + b"x\x7f", "ids_input": b"179\x7f",
+         "nodes": ["17"]},
+        {"name": "batch_readline_ctrl_u", "site_input": b"wrong\x15" + site,
+         "secret_input": b"wrong\x15" + secret, "ids_input": b"99\x1517",
+         "nodes": ["17"]},
+        {"name": "batch_readline_arrow_home", "secret_input": b"x" + secret + b"\x01\x1b[3~\x05",
+         "ids_input": b"1\x1b[D\x1b[C7", "nodes": ["17"]},
+        {"name": "batch_readline_confirmation_edit", "confirm": "n\u007fy",
+         "nodes": ["17"]},
+        {"name": "batch_literal_tab_credential", "secret": secret + b"\tvalue",
+         "nodes": ["17"]},
+        {"name": "batch_utf8_credential", "secret": "合成密钥".encode() + secret,
+         "nodes": ["17"]},
+    ])
     for invalid in ("0", "01", "2147483648", "17-19", "17;18", "17\t18", ", ,"):
         cases.append({"name": "batch_invalid_ids_" + str(len(cases)), "ids": invalid,
                       "steps": 3, "nodes": [], "code": 1, "downloads": []})
@@ -434,12 +498,19 @@ def batch_cases(output, command_prefix, base_env, key, result):
         mode = case.get("mode", "program")
         command = [*command_prefix, mode, "--batch-add", *case.get("extra", [])]
         entered_secret = case.get("secret", secret)
-        transcript_secrets = [entered_secret, entered_secret.strip(), key.encode()]
+        transcript_secrets = [entered_secret, entered_secret.strip(), key.encode(),
+                              case.get("secret_input", b"")]
         steps = case.get("steps", 4) if case.get("tty", True) else 0
         if case.get("tty", True):
-            inputs = [case.get("site", site), case.get("secret", secret),
-                      case.get("ids", "17").encode(), case.get("confirm", "确认").encode()]
-            completed = interactive_run(command, env, inputs[:steps], prompts[:steps], case.get("interrupt"),
+            confirmations = case.get("confirmations", [case.get("confirm", "")])
+            inputs = [case.get("site_input", case.get("site", site)),
+                      case.get("secret_input", case.get("secret", secret)),
+                      case.get("ids_input", case.get("ids", "17").encode()),
+                      *[value.encode() for value in confirmations]]
+            case_prompts = [*prompts[:3], *[prompts[3] for _ in confirmations]]
+            if "confirmations" in case:
+                steps = len(case_prompts)
+            completed = interactive_run(command, env, inputs[:steps], case_prompts[:steps], case.get("interrupt"),
                                         case.get("raw_input", False), check_terminal=True,
                                         evidence=(folder, transcript_secrets),
                                         initial_echo=case.get("initial_echo", True))
@@ -449,6 +520,9 @@ def batch_cases(output, command_prefix, base_env, key, result):
         transcript = completed.stdout + completed.stderr
         save_redacted_transcript(folder, transcript, transcript_secrets)
         require(completed.returncode == case.get("code", 0), name + "_exit_status")
+        if "confirmations" in case:
+            require("请输入 y 或 n，直接回车执行。".encode() in transcript,
+                    name + "_invalid_confirmation_reprompt")
         check_credential_output(transcript, entered_secret, case.get("tty", True) and steps > 1,
                                 transcript_secrets)
         records = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
@@ -551,12 +625,22 @@ def main():
             "tty_chinese_key_parent_term": (1, "parent_term"),
             "tty_chinese_key_eof": (1, "eof"),
         }
+        site, secret, node = data.splitlines()
+        single_tty_inputs = {
+            "tty_readline_backspace": [site + b"x\x7f", secret + b"x\x7f", node + b"9\x7f"],
+            "tty_readline_ctrl_u": [b"wrong\x15" + site, b"wrong\x15" + secret, b"99\x15" + node],
+            "tty_readline_arrow_home": [site, b"x" + secret + b"\x01\x1b[3~\x05",
+                                        b"1\x1b[D\x1b[C7"],
+        }
+        single_tty_cases.update({name: None for name in single_tty_inputs})
         single_failures = {"tty_chinese_installer_failure", "tty_chinese_installer_failure_echo_off"}
         single_echo_off = set()
         for name, interruption in tuple(single_tty_cases.items()):
             echo_off_name = name + "_echo_off"
             single_tty_cases[echo_off_name] = interruption
             single_echo_off.add(echo_off_name)
+            if name in single_tty_inputs:
+                single_tty_inputs[echo_off_name] = single_tty_inputs[name]
         cases += [(name, "installer_failure" if name in single_failures else "valid", [], data,
                    interruption is None and name not in single_failures)
                   for name, interruption in single_tty_cases.items() if name != "tty_chinese_initial"]
@@ -590,7 +674,7 @@ def main():
                 single_prompts = ("请输入站点 HTTPS 地址：", KEY_PROMPT, "请输入节点 ID：")
                 steps = interruption[0] if interruption else 3
                 interrupt = (single_prompts[steps], interruption[1]) if interruption else None
-                completed = interactive_run(command, env, stdin.splitlines()[:steps],
+                completed = interactive_run(command, env, single_tty_inputs.get(name, stdin.splitlines())[:steps],
                                             single_prompts[:steps], interrupt, check_terminal=True,
                                             evidence=(folder, [key.encode()]),
                                             initial_echo=name not in single_echo_off)

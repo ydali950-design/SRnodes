@@ -126,25 +126,24 @@ deployment_finish() {
     exit "$code"
 }
 trap deployment_finish EXIT
-prepare_batch_input() {
-    # Establish counted-read mode before displaying the prompt. Otherwise a
-    # fast Ctrl-D can arrive while the terminal still uses canonical EOF.
-    stty -icanon min 1 time 0 <&"$tty_fd" || fail '无法设置终端输入模式，未执行安装。'
+prepare_terminal_input() {
+    # Preserve UTF-8 bytes under LC_ALL=C and keep literal tabs in credentials
+    # or invalid node lists instead of invoking Readline filename completion.
+    bind 'set input-meta on' && bind 'set convert-meta off' &&
+        bind 'set output-meta on' && bind '"\C-i": self-insert' \
+        || fail '无法设置终端行编辑，未执行安装。'
 }
-batch_read() {
-    local limit=${2-4096} input_byte=
+terminal_read() {
+    local prompt=$2 limit=${3-4096}
     local -n input_value=$1
-    export -n input_byte input_value
+    export -n input_value
     input_value=
-    while true; do
-        IFS= read -r -n 1 input_byte <&"$tty_fd" || fail '输入已取消，未执行安装。'
-        # Counted terminal reads may deliver Ctrl-D as data instead of EOF.
-        # Consume one byte at a time so cancellation never waits for the limit.
-        [[ $input_byte != $'\004' ]] || fail '输入已取消，未执行安装。'
-        [[ -n $input_byte ]] || return 0
-        input_value+=$input_byte
-        [[ ${#input_value} -le $limit ]] || fail "单项输入不得超过${limit}字节，未执行安装。"
-    done
+    # Keep the Chinese label outside Readline's horizontally scrolled input
+    # line, so byte-counted editing cannot cut a UTF-8 prompt in half.
+    builtin printf '%s\n' "$prompt" >&"$tty_fd"
+    IFS= read -e -r -n "$((limit + 1))" -p '> ' input_value <&"$tty_fd" 2>&"$tty_fd" \
+        || fail '输入已取消，未执行安装。'
+    [[ ${#input_value} -le $limit ]] || fail "单项输入不得超过${limit}字节，未执行安装。"
 }
 if [[ $batch_add == 1 ]]; then
     trap 'exit 130' INT
@@ -152,18 +151,14 @@ if [[ $batch_add == 1 ]]; then
     exec {tty_fd}<> /dev/tty || fail '无法打开交互终端。'
     input_tty_state=$(stty -g <&"$tty_fd") || fail '无法读取终端设置，未执行安装。'
     [[ -n $input_tty_state ]] || fail '终端设置为空，未执行安装。'
-    prepare_batch_input
-    builtin printf '%s' '请输入站点 HTTPS 地址：' >&"$tty_fd"
-    batch_read input_site
+    prepare_terminal_input
+    terminal_read input_site '请输入站点 HTTPS 地址：'
     [[ -n $input_site ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
     stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
-    builtin printf '%s' '请输入 API 密钥（输入可见）：' >&"$tty_fd"
-    batch_read input_key
+    terminal_read input_key '请输入 API 密钥（输入可见）：'
     restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
     [[ -n $input_key ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
-    prepare_batch_input
-    builtin printf '%s' '请输入节点 ID 列表（空格或英文逗号分隔，最多100个）：' >&"$tty_fd"
-    batch_read input_nodes
+    terminal_read input_nodes '请输入节点 ID 列表（空格或英文逗号分隔，最多100个）：'
     [[ -n $input_nodes ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
     declare -A batch_seen=()
     IFS=' ' read -r -a batch_parts <<< "${input_nodes//,/ }"
@@ -179,12 +174,18 @@ if [[ $batch_add == 1 ]]; then
     batch_summary_enabled=1
     builtin printf '将按 %s 模式依次添加 %s 个节点，已有节点跳过。\n节点 ID：' "$mode" "${#batch_ids[@]}" >&"$tty_fd"
     builtin printf ' %s' "${batch_ids[@]}" >&"$tty_fd"
-    builtin printf '\n%s' '输入“确认”开始，其余输入取消：' >&"$tty_fd"
-    batch_read confirmation 64
+    builtin printf '\n' >&"$tty_fd"
+    while true; do
+        terminal_read confirmation '是否开始添加节点？[Y/n]（回车执行）：' 64
+        case $confirmation in
+            ''|[Yy]|[Yy][Ee][Ss]) break ;;
+            [Nn]|[Nn][Oo]) builtin printf '%s\n' '操作已取消。' >&3; exit 0 ;;
+            *) builtin printf '%s\n' '请输入 y 或 n，直接回车执行。' >&"$tty_fd" ;;
+        esac
+    done
     restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
     input_tty_state=
     exec {tty_fd}>&-
-    [[ $confirmation == 确认 ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
 fi
 cache=/root/srnodes-releases
 if [[ ! -e $cache && ! -L $cache ]]; then mkdir -m 700 -- "$cache" || fail '无法创建私有下载目录。'; fi
@@ -322,14 +323,12 @@ if [[ -z $requested_id && -t 0 ]]; then
     [[ -n $input_tty_state ]] || fail '终端设置为空，未执行安装。'
     input_site= input_key= input_node=
     export -n input_site input_key input_node
-    builtin printf '%s' '请输入站点 HTTPS 地址：' >&"$tty_fd"
-    IFS= read -r input_site <&"$tty_fd" || fail '输入已取消。'
+    prepare_terminal_input
+    terminal_read input_site '请输入站点 HTTPS 地址：'
     stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
-    builtin printf '%s' '请输入 API 密钥（输入可见）：' >&"$tty_fd"
-    IFS= read -r input_key <&"$tty_fd" || fail '输入已取消。'
+    terminal_read input_key '请输入 API 密钥（输入可见）：'
     restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
-    builtin printf '%s' '请输入节点 ID：' >&"$tty_fd"
-    IFS= read -r input_node <&"$tty_fd" || fail '输入已取消。'
+    terminal_read input_node '请输入节点 ID：'
     restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
     input_tty_state=
     exec {tty_fd}>&-
