@@ -15,6 +15,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::RuntimeNetError;
 
+#[path = "dns_hot_cache.rs"]
+mod hot_cache;
+use hot_cache::HotCache;
+
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESULTS: usize = 16;
 const MAX_CONCURRENT: usize = 64;
@@ -70,6 +74,7 @@ pub struct DnsResolver {
     resolver: TokioResolver,
     hosts: Arc<Hosts>,
     permits: Arc<Semaphore>,
+    hot_cache: Arc<HotCache>,
 }
 
 impl DnsResolver {
@@ -130,14 +135,32 @@ impl DnsResolver {
         let family = |record_type| {
             let resolver = self.resolver.clone();
             let permits = self.permits.clone();
+            let hot_cache = self.hot_cache.clone();
             let name = name.clone();
             let cancel = cancel.clone();
             Box::pin(async move {
                 let lookup = async {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(RuntimeNetError::Timeout);
+                    }
+                    let query = Query::query(name.clone(), record_type);
+                    if let Some(addresses) = hot_cache.get(&query, port, std::time::Instant::now())
+                    {
+                        return Ok(addresses);
+                    }
                     let _permit = permits
                         .acquire()
                         .await
                         .map_err(|_| RuntimeNetError::DnsFailed)?;
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(RuntimeNetError::Timeout);
+                    }
+                    // Another admitted lookup may have populated the cache
+                    // while this family was waiting for its permit.
+                    if let Some(addresses) = hot_cache.get(&query, port, std::time::Instant::now())
+                    {
+                        return Ok(addresses);
+                    }
                     let response = resolver
                         .lookup(name, record_type)
                         .await
@@ -152,6 +175,7 @@ impl DnsResolver {
                     if addresses.is_empty() {
                         Err(RuntimeNetError::DnsFailed)
                     } else {
+                        hot_cache.remember(query, &response, &addresses);
                         Ok(addresses)
                     }
                 };
@@ -160,6 +184,7 @@ impl DnsResolver {
                     _ = cancel.cancelled() => Err(RuntimeNetError::Cancelled),
                     result = tokio::time::timeout_at(deadline, lookup) => {
                         if cancel.is_cancelled() { Err(RuntimeNetError::Cancelled) }
+                        else if tokio::time::Instant::now() >= deadline { Err(RuntimeNetError::Timeout) }
                         else { result.map_err(|_| RuntimeNetError::Timeout)? }
                     }
                 }
@@ -242,6 +267,7 @@ impl DnsResolver {
             resolver,
             hosts,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+            hot_cache: Arc::new(HotCache::default()),
         })
     }
 
@@ -290,29 +316,52 @@ impl DnsResolver {
                 }
             }
         }
+        let deadline = tokio::time::Instant::now() + TOTAL_TIMEOUT;
         let lookup = async {
+            // A cached fallback family alone cannot bypass the preferred
+            // family's lookup: UDP retains Hickory's existing sequential policy.
+            let preferred_query = Query::query(name.clone(), record_types[0]);
+            if let Some(result) =
+                self.hot_cache
+                    .get(&preferred_query, port, std::time::Instant::now())
+            {
+                return Ok(result);
+            }
             let _permit = self
                 .permits
                 .acquire()
                 .await
                 .map_err(|_| RuntimeNetError::DnsFailed)?;
+            if let Some(result) =
+                self.hot_cache
+                    .get(&preferred_query, port, std::time::Instant::now())
+            {
+                return Ok(result);
+            }
             let response = self
                 .resolver
-                .lookup_ip(name)
+                .lookup_ip(name.clone())
                 .await
                 .map_err(|_| RuntimeNetError::DnsFailed)?;
             let result = bounded_addresses(response.iter(), port);
             if result.is_empty() {
                 return Err(RuntimeNetError::DnsFailed);
             }
+            self.hot_cache.remember(
+                Query::query(name, response.query().query_type()),
+                response.as_lookup(),
+                &result,
+            );
             Ok(result)
         };
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(RuntimeNetError::Cancelled),
-            result = tokio::time::timeout(TOTAL_TIMEOUT, lookup) => {
+            result = tokio::time::timeout_at(deadline, lookup) => {
                 if cancel.is_cancelled() {
                     Err(RuntimeNetError::Cancelled)
+                } else if tokio::time::Instant::now() >= deadline {
+                    Err(RuntimeNetError::Timeout)
                 } else {
                     result.map_err(|_| RuntimeNetError::Timeout)?
                 }

@@ -1,7 +1,8 @@
 use super::*;
-use hickory_resolver::proto::op::Message;
+use hickory_resolver::lookup::Lookup;
+use hickory_resolver::proto::op::{Message, ResponseCode};
 use hickory_resolver::proto::rr::{
-    rdata::{A, AAAA},
+    rdata::{A, AAAA, SOA},
     RData, Record, RecordType,
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -17,6 +18,7 @@ enum Answer {
     V4SilentV6,
     V6SilentV4,
     Both,
+    Negative,
 }
 
 struct Fixture {
@@ -28,6 +30,10 @@ struct Fixture {
 
 impl Fixture {
     async fn start(answer: Answer) -> Self {
+        Self::start_with_ttl(answer, 3600).await
+    }
+
+    async fn start_with_ttl(answer: Answer, ttl: u32) -> Self {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = socket.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -64,14 +70,14 @@ impl Fixture {
                     (Answer::V4 | Answer::V4SilentV6 | Answer::Both, RecordType::A) => {
                         response.add_answer(Record::from_rdata(
                             query.name().clone(),
-                            3600,
+                            ttl,
                             RData::A(A(Ipv4Addr::new(192, 0, 2, 7))),
                         ));
                     }
                     (Answer::V6 | Answer::V6SilentV4 | Answer::Both, RecordType::AAAA) => {
                         response.add_answer(Record::from_rdata(
                             query.name().clone(),
-                            3600,
+                            ttl,
                             RData::AAAA(AAAA("2001:db8::7".parse::<Ipv6Addr>().unwrap())),
                         ));
                     }
@@ -79,10 +85,26 @@ impl Fixture {
                         for last in 1..=20 {
                             response.add_answer(Record::from_rdata(
                                 query.name().clone(),
-                                3600,
+                                ttl,
                                 RData::A(A(Ipv4Addr::new(192, 0, 2, last))),
                             ));
                         }
+                    }
+                    (Answer::Negative, _) => {
+                        response.metadata.response_code = ResponseCode::NXDomain;
+                        response.add_authority(Record::from_rdata(
+                            query.name().clone(),
+                            ttl,
+                            RData::SOA(SOA::new(
+                                exact_name("ns.example").unwrap(),
+                                exact_name("hostmaster.example").unwrap(),
+                                1,
+                                3600,
+                                60,
+                                86400,
+                                ttl,
+                            )),
+                        ));
                     }
                     _ => {}
                 }
@@ -574,4 +596,331 @@ async fn response_count_and_invalid_inputs_are_bounded() {
         RuntimeNetError::DnsFailed.to_string(),
         "runtime_dns_lookup_failed"
     );
+}
+
+#[tokio::test]
+async fn tcp_and_udp_hot_cache_bypass_full_admission() {
+    for ipv6 in [false, true] {
+        let fixture = Fixture::start(Answer::Both).await;
+        let resolver = fixture.resolver_with_ipv6(ipv6);
+        let cancel = CancellationToken::new();
+        let target = TargetAddress::Domain("hot-both.example".into());
+        let mut warm = resolver.tcp_lookup(&target, 443, &cancel).unwrap();
+        while let Some(result) = warm.next().await {
+            assert_eq!(result.unwrap().len(), 1);
+        }
+        let queries = fixture.seen.lock().unwrap().len();
+        assert_eq!(queries, 2);
+        let _held = resolver
+            .permits
+            .acquire_many(MAX_CONCURRENT as u32)
+            .await
+            .unwrap();
+        let shared = resolver.clone();
+        let udp = tokio::time::timeout(
+            Duration::from_millis(100),
+            shared.resolve(&target, 8443, &cancel),
+        )
+        .await
+        .expect("warm UDP lookup must not wait for DNS admission")
+        .unwrap();
+        assert_eq!(udp.len(), 1);
+        assert_eq!(udp[0].is_ipv6(), ipv6);
+        assert_eq!(udp[0].port(), 8443);
+        let mut tcp = shared.tcp_lookup(&target, 9443, &cancel).unwrap();
+        for expected_ipv6 in [ipv6, !ipv6] {
+            let batch = tokio::time::timeout(Duration::from_millis(100), tcp.next())
+                .await
+                .expect("warm TCP family must not wait for DNS admission")
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].is_ipv6(), expected_ipv6);
+            assert_eq!(batch[0].port(), 9443);
+        }
+        assert!(tcp.next().await.is_none());
+        assert_eq!(resolver.permits.available_permits(), 0);
+        assert_eq!(fixture.seen.lock().unwrap().len(), queries);
+    }
+}
+
+#[tokio::test]
+async fn udp_hot_cache_is_shared_with_tcp_without_querying_the_other_family() {
+    for ipv6 in [false, true] {
+        let fixture = Fixture::start(Answer::Both).await;
+        let resolver = fixture.resolver_with_ipv6(ipv6);
+        let target = TargetAddress::Domain("hot-udp-first.example".into());
+        let cancel = CancellationToken::new();
+        resolver.resolve(&target, 443, &cancel).await.unwrap();
+        assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+        let _held = resolver
+            .permits
+            .acquire_many(MAX_CONCURRENT as u32)
+            .await
+            .unwrap();
+        let mut tcp = resolver.tcp_lookup(&target, 9443, &cancel).unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(100), tcp.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].is_ipv6(), ipv6);
+        assert_eq!(batch[0].port(), 9443);
+        drop(tcp);
+        assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+        assert_eq!(resolver.permits.available_permits(), 0);
+    }
+}
+
+#[tokio::test]
+async fn udp_hot_fallback_does_not_skip_its_preferred_family() {
+    let fixture = Fixture::start(Answer::V6).await;
+    let resolver = fixture.resolver();
+    let target = TargetAddress::Domain("hot-fallback.example".into());
+    let cancel = CancellationToken::new();
+    let expected = resolver.resolve(&target, 443, &cancel).await.unwrap();
+    assert!(expected.iter().all(SocketAddr::is_ipv6));
+    let queries = fixture.seen.lock().unwrap().len();
+    let held = resolver
+        .permits
+        .acquire_many(MAX_CONCURRENT as u32)
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_millis(50),
+        resolver.resolve(&target, 443, &cancel),
+    )
+    .await
+    .is_err());
+    assert_eq!(fixture.seen.lock().unwrap().len(), queries);
+    drop(held);
+    assert_eq!(
+        resolver.resolve(&target, 443, &cancel).await.unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn hosts_in_the_other_family_override_a_hot_network_answer() {
+    let fixture = Fixture::start(Answer::V4).await;
+    let mut resolver = fixture.resolver();
+    let target = TargetAddress::Domain("hot-hosts.example".into());
+    let cancel = CancellationToken::new();
+    resolver.resolve(&target, 443, &cancel).await.unwrap();
+    let mut hosts = Hosts::default();
+    hosts
+        .read_hosts_conf(b"2001:db8::18 hot-hosts.example\n".as_slice())
+        .unwrap();
+    set_hosts(&mut resolver, hosts);
+    let _held = resolver
+        .permits
+        .acquire_many(MAX_CONCURRENT as u32)
+        .await
+        .unwrap();
+    let expected = vec!["[2001:db8::18]:8443".parse::<SocketAddr>().unwrap()];
+    assert_eq!(
+        resolver.resolve(&target, 8443, &cancel).await.unwrap(),
+        expected
+    );
+    let mut tcp = resolver.tcp_lookup(&target, 8443, &cancel).unwrap();
+    assert_eq!(tcp.next().await.unwrap().unwrap(), expected);
+    assert!(tcp.next().await.is_none());
+    assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn hot_cache_does_not_override_cancellation_or_a_tcp_lookup_deadline() {
+    let fixture = Fixture::start(Answer::Both).await;
+    let resolver = fixture.resolver();
+    let target = TargetAddress::Domain("hot-cancel.example".into());
+    let cancel = CancellationToken::new();
+    let mut warm = resolver.tcp_lookup(&target, 443, &cancel).unwrap();
+    while let Some(batch) = warm.next().await {
+        batch.unwrap();
+    }
+    let _held = resolver
+        .permits
+        .acquire_many(MAX_CONCURRENT as u32)
+        .await
+        .unwrap();
+    let mut tcp = resolver.tcp_lookup(&target, 443, &cancel).unwrap();
+    cancel.cancel();
+    assert_eq!(
+        resolver.resolve(&target, 443, &cancel).await,
+        Err(RuntimeNetError::Cancelled)
+    );
+    for _ in 0..2 {
+        assert_eq!(tcp.next().await.unwrap(), Err(RuntimeNetError::Cancelled));
+    }
+    let mut expired = resolver
+        .tcp_lookup(&target, 443, &CancellationToken::new())
+        .unwrap();
+    // Hickory uses std::time::Instant. Advancing Tokio time leaves the positive
+    // cache live, so only the per-lookup deadline can reject these addresses.
+    tokio::time::pause();
+    tokio::time::advance(TOTAL_TIMEOUT + Duration::from_millis(1)).await;
+    for _ in 0..2 {
+        assert_eq!(expired.next().await.unwrap(), Err(RuntimeNetError::Timeout));
+    }
+    assert_eq!(fixture.seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_new_resolver_does_not_inherit_hot_addresses_from_old_servers() {
+    let original = Fixture::start(Answer::V4).await;
+    let replacement = Fixture::start(Answer::V6).await;
+    let first = original.resolver();
+    let second = replacement.resolver();
+    let target = TargetAddress::Domain("hot-isolation.example".into());
+    let cancel = CancellationToken::new();
+    assert!(first
+        .resolve(&target, 443, &cancel)
+        .await
+        .unwrap()
+        .iter()
+        .all(SocketAddr::is_ipv4));
+    let held = second
+        .permits
+        .acquire_many(MAX_CONCURRENT as u32)
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_millis(50),
+        second.resolve(&target, 443, &cancel),
+    )
+    .await
+    .is_err());
+    assert!(replacement.seen.lock().unwrap().is_empty());
+    drop(held);
+    assert!(second
+        .resolve(&target, 443, &cancel)
+        .await
+        .unwrap()
+        .iter()
+        .all(SocketAddr::is_ipv6));
+    assert!(!replacement.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn expired_positive_addresses_cannot_bypass_full_admission() {
+    let fixture = Fixture::start_with_ttl(Answer::V4, 1).await;
+    let resolver = fixture.resolver();
+    let target = TargetAddress::Domain("hot-expiry.example".into());
+    let cancel = CancellationToken::new();
+    resolver.resolve(&target, 443, &cancel).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let held = resolver
+        .permits
+        .acquire_many(MAX_CONCURRENT as u32)
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_millis(50),
+        resolver.resolve(&target, 443, &cancel),
+    )
+    .await
+    .is_err());
+    drop(held);
+    resolver.resolve(&target, 443, &cancel).await.unwrap();
+    assert_eq!(fixture.seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn negative_responses_keep_hickory_cache_and_expire_without_becoming_addresses() {
+    let fixture = Fixture::start_with_ttl(Answer::Negative, 1).await;
+    let resolver = fixture.resolver();
+    let target = TargetAddress::Domain("hot-negative.example".into());
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        resolver.resolve(&target, 443, &cancel).await,
+        Err(RuntimeNetError::DnsFailed)
+    );
+    let queries = fixture.seen.lock().unwrap().len();
+    assert!(queries >= 2);
+    let mut tcp = resolver.tcp_lookup(&target, 443, &cancel).unwrap();
+    for _ in 0..2 {
+        assert_eq!(tcp.next().await.unwrap(), Err(RuntimeNetError::DnsFailed));
+    }
+    assert_eq!(fixture.seen.lock().unwrap().len(), queries);
+    assert_eq!(resolver.hot_cache.len(), 0);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        resolver.resolve(&target, 443, &cancel).await,
+        Err(RuntimeNetError::DnsFailed)
+    );
+    assert!(fixture.seen.lock().unwrap().len() > queries);
+    assert_eq!(resolver.hot_cache.len(), 0);
+}
+
+fn cached_lookup(query: &Query, valid_until: std::time::Instant) -> Lookup {
+    Lookup::new_with_deadline(
+        query.clone(),
+        [Record::from_rdata(
+            query.name().clone(),
+            3600,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 7))),
+        )],
+        valid_until,
+    )
+}
+
+#[test]
+fn hot_cache_uses_lookup_deadline_without_extending_it_on_reads_or_reinsertion() {
+    let cache = HotCache::default();
+    let query = Query::query(exact_name("hot-deadline.example").unwrap(), RecordType::A);
+    let now = std::time::Instant::now();
+    let deadline = now + Duration::from_secs(10);
+    let response = cached_lookup(&query, deadline);
+    let addresses = vec!["192.0.2.7:443".parse::<SocketAddr>().unwrap()];
+    cache.remember(query.clone(), &response, &addresses);
+    assert_eq!(
+        cache.get(&query, 8443, now),
+        Some(vec!["192.0.2.7:8443".parse().unwrap()])
+    );
+    assert!(cache
+        .get(&query, 443, deadline - Duration::from_nanos(1))
+        .is_some());
+    // A repeated completion with a later deadline cannot renew a live entry.
+    let repeated = cached_lookup(&query, deadline + Duration::from_secs(30));
+    cache.remember(query.clone(), &repeated, &addresses);
+    assert!(cache.get(&query, 443, deadline).is_none());
+    assert!(cache
+        .get(&query, 443, deadline + Duration::from_secs(1))
+        .is_none());
+    let empty = Query::query(exact_name("hot-empty.example").unwrap(), RecordType::A);
+    cache.remember(empty.clone(), &response, &[]);
+    assert!(cache.get(&empty, 443, now).is_none());
+    let expired = Query::query(
+        exact_name("hot-already-expired.example").unwrap(),
+        RecordType::A,
+    );
+    cache.remember(expired.clone(), &cached_lookup(&expired, now), &addresses);
+    assert!(cache.get(&expired, 443, now).is_none());
+}
+
+#[test]
+fn hot_cache_capacity_and_result_count_are_bounded() {
+    let cache = HotCache::default();
+    let now = std::time::Instant::now();
+    let deadline = now + Duration::from_secs(300);
+    let addresses: Vec<SocketAddr> = (1..=20)
+        .map(|last| SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), 443)))
+        .collect();
+    for index in 0..hot_cache::MAX_HOT_CACHE_ENTRIES {
+        let query = Query::query(
+            exact_name(&format!("hot-{index}.example")).unwrap(),
+            RecordType::A,
+        );
+        cache.remember(query.clone(), &cached_lookup(&query, deadline), &addresses);
+    }
+    assert_eq!(cache.len(), hot_cache::MAX_HOT_CACHE_ENTRIES);
+    let first = Query::query(exact_name("hot-0.example").unwrap(), RecordType::A);
+    assert_eq!(cache.get(&first, 443, now).unwrap().len(), MAX_RESULTS);
+    cache.remember(first.clone(), &cached_lookup(&first, deadline), &addresses);
+    let next = Query::query(exact_name("hot-new.example").unwrap(), RecordType::A);
+    cache.remember(next.clone(), &cached_lookup(&next, deadline), &addresses);
+    assert_eq!(cache.len(), hot_cache::MAX_HOT_CACHE_ENTRIES);
+    assert!(cache.get(&first, 443, now).is_none());
+    assert!(cache.get(&next, 443, now).is_some());
 }
