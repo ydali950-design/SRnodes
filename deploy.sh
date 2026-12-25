@@ -14,12 +14,13 @@ exec 2>/dev/null
 fail() { builtin printf '%s\n' "$1" >&3; exit 1; }
 usage() {
     builtin printf '%s\n' \
-        'Usage: bash deploy.sh (no arguments defaults to program deployment)' \
+        '用法：bash deploy.sh（无参数默认独立程序/systemd 部署）' \
+        '       bash deploy.sh --install-manager（只安装 SR 中文管理命令）' \
         '       bash deploy.sh program|docker [--version v0.1.1] [--node-id ID]' \
         '       [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off]' \
         '       [--proxy-protocol off|required]' \
-        'Initial installation reads three private stdin lines, or prompts on a terminal.' \
-        'Requires root, Linux amd64 and curl 7.61+; GitHub login is not required.'
+        '首次安装会依次询问站点地址、API 密钥和节点 ID，也支持三行私有标准输入。' \
+        '需要 root、Linux amd64 和 curl 7.61+，无需登录 GitHub。'
 }
 safe_directory() {
     local path=$1 part cursor= uid mode
@@ -39,9 +40,11 @@ safe_directory() {
 valid_id() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( 10#$1 <= 2147483647 )); }
 
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
-[[ ${BASH_VERSINFO[0]} -gt 4 || ( ${BASH_VERSINFO[0]} == 4 && ${BASH_VERSINFO[1]} -ge 3 ) ]] || fail 'Bash 4.3 or newer is required.'
+[[ ${BASH_VERSINFO[0]} -gt 4 || ( ${BASH_VERSINFO[0]} == 4 && ${BASH_VERSINFO[1]} -ge 3 ) ]] || fail '需要 Bash 4.3 或更新版本。'
+manager_only=0
+if [[ $# == 1 && $1 == --install-manager ]]; then manager_only=1; shift; fi
 mode=${1-program}
-[[ $mode == program || $mode == docker ]] || fail 'Invalid deployment mode; use --help.'
+[[ $mode == program || $mode == docker ]] || fail '部署模式无效，请用 --help 查看中文说明。'
 if (( $# > 0 )); then shift; fi
 version=v0.1.1
 requested_id= version_seen=0 replace_seen=0
@@ -51,32 +54,60 @@ install_args=("$mode")
 while (( $# )); do
     case $1 in
         --version)
-            [[ $# -ge 2 && $version_seen == 0 && $2 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Invalid deployment arguments.'
+            [[ $# -ge 2 && $version_seen == 0 && $2 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '部署参数无效。'
             version=$2; version_seen=1; shift 2 ;;
         --node-id)
-            [[ $# -ge 2 && -z $requested_id ]] && valid_id "$2" || fail 'Invalid deployment arguments.'
+            [[ $# -ge 2 && -z $requested_id ]] && valid_id "$2" || fail '部署参数无效。'
             requested_id=$2; install_args+=("$1" "$2"); shift 2 ;;
         --replace-legacy)
-            [[ $mode == docker && $replace_seen == 0 ]] || fail 'Invalid deployment arguments.'
+            [[ $mode == docker && $replace_seen == 0 ]] || fail '部署参数无效。'
             replace_seen=1; install_args+=("$1"); shift ;;
         --bind-ipv4|--bind-ipv6|--proxy-protocol)
-            [[ $# -ge 2 && -n $2 && ! -v setting_seen[$1] ]] || fail 'Invalid deployment arguments.'
+            [[ $# -ge 2 && -n $2 && ! -v setting_seen[$1] ]] || fail '部署参数无效。'
             setting_seen[$1]=1; settings_count=$((settings_count + 1)); install_args+=("$1" "$2"); shift 2 ;;
-        *) fail 'Invalid deployment arguments; use --help.' ;;
+        *) fail '部署参数无效，请用 --help 查看中文说明。' ;;
     esac
 done
-[[ -z $requested_id || $settings_count == 0 ]] || fail '--node-id reuses existing configuration and cannot change listener or PROXY protocol settings.'
-[[ $EUID == 0 ]] || fail 'Run as root.'
-[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail 'Linux amd64 is required.'
+[[ -z $requested_id || $settings_count == 0 ]] || fail '--node-id 仅复用已有配置，不能同时修改监听或 PROXY protocol 设置。'
+[[ $EUID == 0 ]] || fail '请使用 root 运行。'
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail '仅支持 Linux amd64。'
 for utility in curl stat mktemp mkdir chmod sha256sum tar awk; do
-    command -v "$utility" >/dev/null || fail "Missing deployment dependency: $utility."
+    command -v "$utility" >/dev/null || fail "缺少部署依赖：$utility。"
 done
-safe_directory /root || fail 'The root private directory is unsafe.'
+safe_directory /root || fail 'root 私有目录权限不安全。'
 cache=/root/srnodes-releases
-if [[ ! -e $cache && ! -L $cache ]]; then mkdir -m 700 -- "$cache" || fail 'Could not create the private release directory.'; fi
-safe_directory "$cache" && [[ $(stat -c '%a' -- "$cache") == 700 ]] || fail 'The private release directory is unsafe.'
-stage=$(mktemp -d "$cache/release-$version.XXXXXXXX") || fail 'Could not create a private release directory.'
-trap 'unset input_site input_key input_node; fail "Deployment interrupted or failed; private release files have been retained."' ERR INT TERM
+if [[ ! -e $cache && ! -L $cache ]]; then mkdir -m 700 -- "$cache" || fail '无法创建私有下载目录。'; fi
+safe_directory "$cache" && [[ $(stat -c '%a' -- "$cache") == 700 ]] || fail '私有下载目录权限不安全。'
+stage=$(mktemp -d "$cache/release-$version.XXXXXXXX") || fail '无法创建私有下载目录。'
+trap 'unset input_site input_key input_node; fail "部署中断或失败，私有下载文件已保留。"' ERR INT TERM
+
+# Pin the management script independently of the unchanged runtime release.
+manager_commit=ce7285991af0acc0893699a2fa4ad10268f99397
+manager_sha256=b705136e03f77d2202c48c67b6ce564ae4a4b8183f4a8607f7264962008b91e9
+manager_raw=https://raw.githubusercontent.com/ydali950-design/SRnodes/$manager_commit/deploy/nodes/rust-deploy/manage.sh
+manager_api=https://api.github.com/repos/ydali950-design/SRnodes/contents/deploy/nodes/rust-deploy/manage.sh?ref=$manager_commit
+manager_curl=(curl --disable --fail --silent --show-error --location
+    --proto '=https' --proto-redir '=https' --disallow-username-in-url
+    --max-redirs 5 --connect-timeout 15 --max-time 60 --max-filesize 131072)
+builtin printf '%s\n' '正在下载并校验 SR 中文管理命令……' >&3
+if ! "${manager_curl[@]}" --output "$stage/manage.sh" --url "$manager_raw" </dev/null >/dev/null; then
+    builtin printf '%s\n' '主下载入口不可用，正在尝试 GitHub 官方备用入口……' >&3
+    "${manager_curl[@]}" --header 'Accept: application/vnd.github.raw+json' \
+        --output "$stage/manage.sh" --url "$manager_api" </dev/null >/dev/null \
+        || fail 'SR 管理命令下载失败，尚未安装节点。'
+fi
+[[ -f $stage/manage.sh && ! -L $stage/manage.sh && $(stat -c '%u:%h' -- "$stage/manage.sh") == 0:1 && $(stat -c '%s' -- "$stage/manage.sh") -le 131072 ]] || fail 'SR 管理脚本文件不安全。'
+chmod 600 -- "$stage/manage.sh"
+manager_actual=$(sha256sum -- "$stage/manage.sh")
+[[ ${manager_actual%% *} == "$manager_sha256" ]] || fail 'SR 管理脚本校验失败，尚未安装节点。'
+/bin/bash -n "$stage/manage.sh" || fail 'SR 管理脚本语法校验失败。'
+/bin/bash "$stage/manage.sh" --check-register 2>&3 || fail 'SR 注册路径检查失败，尚未安装节点。'
+if [[ $manager_only == 1 ]]; then
+    /bin/bash "$stage/manage.sh" --register 2>&3 || fail 'SR 管理命令注册失败，节点配置未修改。'
+    trap - ERR INT TERM
+    builtin printf '%s\n' '中文管理命令已就绪，请输入 SR 打开菜单。' >&3
+    exit 0
+fi
 
 archive=jz-node-linux-amd64.tar.gz
 release_url=https://github.com/ydali950-design/SRnodes/releases/download/$version
@@ -90,16 +121,16 @@ for file in "$archive" "$archive.sha256"; do
         --max-redirs 5 --connect-timeout 15 --max-time 180 \
         --max-filesize "$download_limit" \
         --output "$stage/$file" --url "$release_url/$file" </dev/null >/dev/null \
-        || fail 'Release download failed. Verify HTTPS access and the exact release version; nothing was installed.'
+        || fail '安装包下载失败，请检查 HTTPS 网络和发布版本；尚未安装节点。'
 done
 for file in "$archive" "$archive.sha256"; do
-    [[ -f $stage/$file && ! -L $stage/$file && $(stat -c '%u:%h' -- "$stage/$file") == 0:1 ]] || fail 'Downloaded release file is unsafe.'
+    [[ -f $stage/$file && ! -L $stage/$file && $(stat -c '%u:%h' -- "$stage/$file") == 0:1 ]] || fail '下载的安装包文件不安全。'
     chmod 600 -- "$stage/$file"
 done
-[[ $(stat -c '%s' -- "$stage/$archive") -le 134217728 && $(stat -c '%s' -- "$stage/$archive.sha256") -le 256 ]] || fail 'Downloaded release size is invalid.'
+[[ $(stat -c '%s' -- "$stage/$archive") -le 134217728 && $(stat -c '%s' -- "$stage/$archive.sha256") -le 256 ]] || fail '下载文件大小超出限制。'
 mapfile -t checksums < "$stage/$archive.sha256"
-[[ ${#checksums[@]} == 1 && ${checksums[0]} =~ ^[0-9a-f]{64}\ \ jz-node-linux-amd64\.tar\.gz$ ]] || fail 'The release checksum manifest is invalid.'
-(cd -- "$stage"; sha256sum --check --strict "$archive.sha256" >/dev/null) || fail 'The release checksum does not match; nothing was installed.'
+[[ ${#checksums[@]} == 1 && ${checksums[0]} =~ ^[0-9a-f]{64}\ \ jz-node-linux-amd64\.tar\.gz$ ]] || fail '安装包摘要清单无效。'
+(cd -- "$stage"; sha256sum --check --strict "$archive.sha256" >/dev/null) || fail '安装包摘要不匹配，尚未安装节点。'
 
 # Validate exact names and regular-file types, then stream each fixed member.
 # No archive path, owner, symlink, hardlink or mode is applied to the filesystem.
@@ -107,44 +138,44 @@ bundle_name=jznode-rust-bundle
 files=(jz-node ca-certificates.crt SHA256SUMS install.sh configured-install.sh Dockerfile .dockerignore README.md BUILD.md)
 declare -A expected=(["$bundle_name/"]=1)
 for file in "${files[@]}"; do expected["$bundle_name/$file"]=1; done
-tar -tzf "$stage/$archive" > "$stage/members.txt" || fail 'Could not read the release archive.'
+tar -tzf "$stage/$archive" > "$stage/members.txt" || fail '无法读取安装归档。'
 member_count=0
 while IFS= read -r member || [[ -n $member ]]; do
     case $member in
         "$bundle_name/"|"$bundle_name/jz-node"|"$bundle_name/ca-certificates.crt"|"$bundle_name/SHA256SUMS"|"$bundle_name/install.sh"|"$bundle_name/configured-install.sh"|"$bundle_name/Dockerfile"|"$bundle_name/.dockerignore"|"$bundle_name/README.md"|"$bundle_name/BUILD.md") ;;
-        *) fail 'The release archive contains an unexpected member.' ;;
+        *) fail '安装归档包含未允许的文件。' ;;
     esac
-    [[ -v expected[$member] && ${expected[$member]} == 1 ]] || fail 'The release archive contains unexpected or repeated members.'
+    [[ -v expected[$member] && ${expected[$member]} == 1 ]] || fail '安装归档包含未允许或重复的文件。'
     expected[$member]=0
     ((member_count+=1))
 done < "$stage/members.txt"
-[[ $member_count == 10 ]] || fail 'The release archive is incomplete.'
-tar --numeric-owner -tvzf "$stage/$archive" > "$stage/member-types.txt" || fail 'Could not inspect the release archive.'
+[[ $member_count == 10 ]] || fail '安装归档不完整。'
+tar --numeric-owner -tvzf "$stage/$archive" > "$stage/member-types.txt" || fail '无法检查安装归档。'
 awk '
     substr($1,1,1)=="d" { directories++; if ($NF!="jznode-rust-bundle/") bad=1; next }
     substr($1,1,1)!="-" { bad=1 }
     $3 !~ /^[0-9]+$/ || $3 > 134217728 { bad=1 }
     { files++; total+=$3 }
     END { exit (bad || directories!=1 || files!=9 || total>268435456) }
-' "$stage/member-types.txt" || fail 'The archive contains unsupported members or sizes.'
+' "$stage/member-types.txt" || fail '安装归档中的文件类型或大小不受支持。'
 bundle=$stage/$bundle_name
 mkdir -m 700 -- "$bundle"
 for file in "${files[@]}"; do
-    tar -xOzf "$stage/$archive" -- "$bundle_name/$file" > "$bundle/$file" || fail 'Could not extract a required release file.'
+    tar -xOzf "$stage/$archive" -- "$bundle_name/$file" > "$bundle/$file" || fail '无法解出必需的安装文件。'
     chmod 600 -- "$bundle/$file"
 done
 chmod 700 -- "$bundle/jz-node"
 
 if [[ -z $requested_id && -t 0 ]]; then
-    exec {tty_fd}<> /dev/tty || fail 'No controlling terminal is available; supply three private stdin lines.'
+    exec {tty_fd}<> /dev/tty || fail '无法打开交互终端，请通过私有标准输入提供三行配置。'
     input_site= input_key= input_node=
     export -n input_site input_key input_node
-    builtin printf '%s' 'HTTPS site URL: ' >&"$tty_fd"
-    IFS= read -r input_site <&"$tty_fd" || fail 'Input was cancelled.'
-    builtin printf '%s' 'API key (hidden): ' >&"$tty_fd"
-    IFS= read -r -s input_key <&"$tty_fd" || fail 'Input was cancelled.'
-    builtin printf '\n%s' 'Node ID: ' >&"$tty_fd"
-    IFS= read -r input_node <&"$tty_fd" || fail 'Input was cancelled.'
+    builtin printf '%s' '请输入站点 HTTPS 地址：' >&"$tty_fd"
+    IFS= read -r input_site <&"$tty_fd" || fail '输入已取消。'
+    builtin printf '%s' '请输入 API 密钥（输入不显示）：' >&"$tty_fd"
+    IFS= read -r -s input_key <&"$tty_fd" || fail '输入已取消。'
+    builtin printf '\n%s' '请输入节点 ID：' >&"$tty_fd"
+    IFS= read -r input_node <&"$tty_fd" || fail '输入已取消。'
     exec {tty_fd}>&-
     builtin printf '%s\n' "$input_site" "$input_key" "$input_node" | /bin/bash "$bundle/install.sh" "${install_args[@]}" 2>&3
     unset input_site input_key input_node
@@ -152,4 +183,6 @@ else
     /bin/bash "$bundle/install.sh" "${install_args[@]}" 2>&3
 fi
 trap - ERR INT TERM
-builtin printf 'Release files retained at: %s\n' "$stage" >&3
+/bin/bash "$stage/manage.sh" --register 2>&3 || fail '节点安装成功，但 SR 管理命令注册失败；请用 --install-manager 单独重试。'
+builtin printf '%s\n' '安装完成。输入 SR 可打开中文管理菜单。' >&3
+builtin printf '安装文件保留于：%s\n' "$stage" >&3

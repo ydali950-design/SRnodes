@@ -34,11 +34,14 @@ Docker 模式仅把 `--mode` 改为 `docker`，使用另一套干净环境和全
 
 下载入口回归包含无参数默认 `program`，并核对非法模式及显式空模式在下载前拒绝；显式 `program` / `docker` 参数保持兼容。
 
-下载入口另有 `bootstrap.py`，只在 Linux amd64/root且回环隔离网络、全新 `/root/srnodes-releases` 环境运行。它使用导出的 Bash `curl` 函数模拟下载，`gh` 函数若被调用则记录并失败，不修改系统 curl 或 GitHub CLI；真实 `deploy.sh` 源文件不变。模拟器严格核对首参数禁用curlrc、HTTPS与重定向限制、超时、大小上限、固定仓库URL和目标文件，不接受额外认证参数。通过合成安装器核验初装参数、私有stdin、无密钥升级、显式发布版本、继承GitHub Token时仍不使用认证、stderr可见性、参数冲突，以及归档/摘要下载失败、摘要错误、额外成员、目录穿越、重复成员、符号链接、硬链接的拒绝。结果明确标记为模拟下载，不代表真实GitHub匿名下载、实际curl配置行为、交互TTY或产品安装已通过；这些需要独立验收。它只清理本轮身份一致的下载缓存，保留输出中的合成归档与摘要结果。
+中文管理接入回归增加固定提交/SHA 的管理脚本、只注册管理命令、主下载失败后的官方 API 备用、全部管理下载失败、管理脚本摘要不符，以及真实伪终端的中文三项输入和密钥隐藏。`--manager` 必须指向与下载入口固定摘要相同的 `manage.sh`。登记操作执行真实脚本，测试前要求 SR 和注册目录均不存在，测试后按身份清理；产品安装仍使用合成安装器。独立菜单和真实节点控制验证见 [管理命令测试](MANAGER.md)。
+
+下载入口另有 `bootstrap.py`，只在 Linux amd64/root且回环隔离网络、全新 `/root/srnodes-releases` 环境运行。它使用导出的 Bash `curl` 函数模拟下载，`gh` 函数若被调用则记录并失败，不修改系统 curl 或 GitHub CLI；真实 `deploy.sh` 源文件不变。模拟器严格核对首参数禁用curlrc、HTTPS与重定向限制、超时、大小上限、固定仓库URL和目标文件，不接受额外认证参数。通过合成安装器核验初装参数、私有stdin、无密钥升级、显式发布版本、继承GitHub Token时仍不使用认证、stderr可见性、参数冲突，以及归档/摘要下载失败、摘要错误、额外成员、目录穿越、重复成员、符号链接、硬链接的拒绝。结果明确标记为模拟下载，不代表真实GitHub匿名下载、实际curl配置行为或产品安装已通过；这些需要独立验收。中文输入使用真实伪终端，实际执行结果记录在 tty_tested。它只清理本轮身份一致的下载缓存与管理登记，身份无法确认则保留现场并标记清理失败；输出中的合成归档与摘要结果保留。
 
 ```bash
 python3 /root/source/deploy/nodes/rust-deploy/tests/bootstrap.py \
   --script /root/source/deploy.sh \
+  --manager /root/source/deploy/nodes/rust-deploy/manage.sh \
   --fixture /root/source/deploy/nodes/rust-runtime-acceptance/run.py \
   --output /root/results/bootstrap-new
 ```

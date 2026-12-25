@@ -38,6 +38,26 @@ bash ./deploy.sh docker
 
 脚本默认匿名下载固定版本 `v0.1.1`，校验摘要和归档成员后安装。下载忽略 `.curlrc`，不使用 GitHub Token，仅允许 HTTPS 及 HTTPS 重定向，并限制超时和文件大小。终端会询问站点 HTTPS 根地址、API key（隐藏输入）和节点 ID；也兼容三行私有 stdin。凭据不进入命令参数或环境，下载包保存在 `/root/srnodes-releases/` 下0700私有目录。包内包含静态程序、CA、Dockerfile 和安装脚本，无需编译或拉取基础镜像。
 
+## SR 中文管理菜单
+
+通过最新 `deploy.sh` 安装成功后，在 root 终端输入：
+
+```bash
+SR
+```
+
+菜单和安装提示均为中文。可按节点 ID 查看状态与最近日志、启动、停止、重启、新增独立程序或 Docker 节点，以及更新选定节点。停止、重启和卸载会显示目标并再次确认。新增和更新复用原安装器，不自动切换部署模式。程序原始日志保留原文。
+
+卸载分为“卸载选定节点”和“卸载 SR 管理命令”：前者仅处理所选节点；独立程序移除服务注册，保留配置、程序版本和日志，Docker 容器停止后改名备份并关闭自动重启，以保留容器日志。后者只移除管理命令，保留正在运行的节点。不会一次清除全部节点或清空磁盘上的恢复材料。
+
+已有节点只补装管理命令，在源码目录运行 `bash ./deploy.sh --install-manager`；不重新填写站点或密钥，不重装节点。没有源码目录时，可用 GitHub 官方 API 下载后执行：
+
+```bash
+(f=$(mktemp /root/srnodes-deploy.XXXXXXXX) && trap 'rm -f -- "$f"' EXIT && curl -qfsSL --retry 3 --connect-timeout 15 --max-time 60 --proto '=https' --proto-redir '=https' -H 'Accept: application/vnd.github.raw+json' -o "$f" 'https://api.github.com/repos/ydali950-design/SRnodes/contents/deploy.sh?ref=main' && bash "$f" --install-manager)
+```
+
+管理脚本按固定 Git 提交和 SHA256 校验，注册到 `/usr/local/bin/SR`；已有其他同名命令会拒绝覆盖。原安装包不包含此管理命令；离线包用户可用上面的补装入口。
+
 升级已有实例只传节点 ID，沿用受保护的已有配置：
 
 ```bash

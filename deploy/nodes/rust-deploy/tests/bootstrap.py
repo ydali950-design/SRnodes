@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
 """Exercise the real download script with a local curl fixture, on isolated Linux only."""
 import argparse
+import errno
 import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import pty
+import re
+import select
 import secrets
+import signal
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
+import time
 
 
 CACHE = Path("/root/srnodes-releases")
 ARCHIVE = "jz-node-linux-amd64.tar.gz"
+MANAGER_COMMAND = Path("/usr/local/bin/SR")
+MANAGER_ROOT = Path("/usr/local/lib/srnodes-manager")
 FILES = ("jz-node", "ca-certificates.crt", "SHA256SUMS", "install.sh",
          "configured-install.sh", "Dockerfile", ".dockerignore", "README.md", "BUILD.md")
 
@@ -63,18 +71,49 @@ gh() {
     return 89
 }
 curl() {
-    local argument limit destination url file
+    local argument limit destination url file duration api=0
     local -a expected=(--disable --fail --silent --show-error --location
         --proto '=https' --proto-redir '=https' --disallow-username-in-url
-        --max-redirs 5 --connect-timeout 15 --max-time 180 --max-filesize)
+        --max-redirs 5 --connect-timeout 15 --max-time)
     for argument in "${expected[@]}"; do
         [[ $# -gt 0 && $1 == "$argument" ]] || return 81
         shift
     done
-    [[ $# == 5 && $2 == --output && $4 == --url ]] || return 82
+    [[ $# -ge 7 && $2 == --max-filesize ]] || return 82
+    duration=$1
+    shift 2
     limit=$1
-    destination=$3
-    url=$5
+    shift
+    if [[ ${1-} == --header ]]; then
+        [[ ${2-} == 'Accept: application/vnd.github.raw+json' ]] || return 88
+        api=1
+        shift 2
+    fi
+    [[ $# == 4 && $1 == --output && $3 == --url ]] || return 82
+    destination=$2
+    url=$4
+    if [[ $duration == 60 ]]; then
+        [[ $limit == 131072 && $destination == "/root/srnodes-releases/release-$SRNODES_TEST_VERSION."*"/manage.sh" ]] || return 87
+        if [[ $api == 0 ]]; then
+            [[ $url == "https://raw.githubusercontent.com/ydali950-design/SRnodes/$SRNODES_TEST_MANAGER_COMMIT/deploy/nodes/rust-deploy/manage.sh" ]] || return 83
+            file=manager_raw
+        else
+            [[ $url == "https://api.github.com/repos/ydali950-design/SRnodes/contents/deploy/nodes/rust-deploy/manage.sh?ref=$SRNODES_TEST_MANAGER_COMMIT" ]] || return 83
+            file=manager_api
+        fi
+        builtin printf '%s\n' "$file" >> "$SRNODES_TEST_DOWNLOADS"
+        if [[ $SRNODES_TEST_FAILURE == manager_download || ( $SRNODES_TEST_FAILURE == manager_fallback && $api == 0 ) ]]; then
+            builtin printf '%s\n' 'partial failed download' > "$destination"
+            return 22
+        fi
+        if [[ $SRNODES_TEST_FAILURE == manager_checksum ]]; then
+            builtin printf '%s\n' 'untrusted manager content' > "$destination"
+        else
+            cp -- "$SRNODES_TEST_MANAGER" "$destination"
+        fi
+        return 0
+    fi
+    [[ $duration == 180 && $api == 0 ]] || return 87
     case $url in
         "https://github.com/ydali950-design/SRnodes/releases/download/$SRNODES_TEST_VERSION/jz-node-linux-amd64.tar.gz")
             file=jz-node-linux-amd64.tar.gz ;;
@@ -118,6 +157,67 @@ print('synthetic_installer_reached',file=sys.stderr)
 '''
 
 
+def interactive_run(command, env, inputs):
+    """Use a real controlling TTY, responding only to the three Chinese prompts."""
+    pid, terminal = pty.fork()
+    if pid == 0:
+        try:
+            os.execvpe(command[0], command, env)
+        except BaseException:
+            os._exit(127)
+    transcript = bytearray()
+    prompts = ("请输入站点 HTTPS 地址：", "请输入 API 密钥（输入不显示）：", "请输入节点 ID：")
+    sent, status, eof = 0, None, False
+    deadline = time.monotonic() + 45
+    try:
+        while not (eof and status is not None):
+            require(time.monotonic() < deadline, "chinese_tty_timeout")
+            if not eof and select.select([terminal], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(terminal, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                if not chunk:
+                    eof = True
+                else:
+                    transcript.extend(chunk)
+                    require(len(transcript) <= 1024 * 1024, "chinese_tty_output_limit")
+                    while sent < len(prompts) and prompts[sent].encode() in transcript:
+                        os.write(terminal, inputs[sent] + b"\n")
+                        sent += 1
+            if status is None:
+                reaped, value = os.waitpid(pid, os.WNOHANG)
+                if reaped:
+                    status = value
+            if eof and status is None:
+                time.sleep(0.02)
+        require(sent == len(prompts), "chinese_tty_prompts")
+        return subprocess.CompletedProcess(command, os.waitstatus_to_exitcode(status), b"", bytes(transcript))
+    except BaseException:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        stop_deadline = time.monotonic() + 2
+        while status is None and time.monotonic() < stop_deadline:
+            reaped, value = os.waitpid(pid, os.WNOHANG)
+            if reaped:
+                status = value
+            else:
+                time.sleep(0.02)
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if status is None:
+            _, status = os.waitpid(pid, 0)
+        raise
+    finally:
+        os.close(terminal)
+
+
 def build_archive(path, variant):
     with tarfile.open(path, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
         folder = tarfile.TarInfo("jznode-rust-bundle/")
@@ -150,23 +250,34 @@ def main():
     os.umask(0o077)
     output = None
     cache_identity = None
+    manager_identity = None
+    baseline_verified = False
     result = {"status": "failed", "checks": [], "mock_download": True,
               "real_github_download_tested": False, "tty_tested": False}
     try:
         parser = Parser(allow_abbrev=False, add_help=False)
-        for name in ("script", "fixture", "output"):
+        for name in ("script", "manager", "fixture", "output"):
             parser.add_argument("--" + name, type=Path, required=True)
         args = parser.parse_args()
         require(sys.platform == "linux" and os.geteuid() == 0 and os.uname().machine == "x86_64",
                 "isolated_linux_amd64_root_required")
         safe(args.script)
         safe(args.fixture)
+        safe(args.manager)
+        source = args.script.read_text()
+        manager_commit = re.search(r"^manager_commit=([0-9a-f]{40})$", source, re.M)
+        require(manager_commit is not None, "pinned_manager_commit")
+        manager_sha = hashlib.sha256(args.manager.read_bytes()).hexdigest()
+        require("manager_sha256=" + manager_sha + "\n" in source, "pinned_manager_digest")
         spec = importlib.util.spec_from_file_location("srnodes_bootstrap_fixture", args.fixture)
         require(spec is not None and spec.loader is not None, "fixture_module")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         module.Fixture.isolation(Probe())
         require(not CACHE.exists() and not CACHE.is_symlink(), "release_cache_must_not_exist")
+        require(not MANAGER_COMMAND.exists() and not MANAGER_COMMAND.is_symlink(), "manager_command_must_not_exist")
+        require(not MANAGER_ROOT.exists() and not MANAGER_ROOT.is_symlink(), "manager_root_must_not_exist")
+        baseline_verified = True
         require(not args.output.exists() and not args.output.is_symlink(), "output_must_be_new")
         safe(args.output.parent, directory=True)
         require(args.output.is_absolute() and ".." not in args.output.parts, "absolute_output_required")
@@ -177,6 +288,11 @@ def main():
         key = secrets.token_hex(24)
         data = ("https://bootstrap.example.test\n" + key + "\n17\n").encode()
         cases = [
+            ("manager_only", "valid", ["--install-manager"], b"", True),
+            ("manager_fallback", "manager_fallback", [], data, True),
+            ("manager_download", "manager_download", [], data, False),
+            ("manager_checksum", "manager_checksum", [], data, False),
+            ("tty_chinese_initial", "valid", [], data, True),
             ("default_program", "valid", [], data, True),
             ("invalid_mode", "valid", ["invalid"], data, False),
             ("empty_mode", "valid", [""], data, False),
@@ -209,31 +325,50 @@ def main():
             env.update(SRNODES_TEST_ARCHIVE=str(archive), SRNODES_TEST_RECORDER=str(recorder),
                        SRNODES_TEST_RESULT=str(record), SRNODES_TEST_FAILURE=variant,
                        SRNODES_TEST_DOWNLOADS=str(downloads), SRNODES_TEST_GH_CALL=str(gh_call),
+                       SRNODES_TEST_MANAGER=str(args.manager),
+                       SRNODES_TEST_MANAGER_COMMIT=manager_commit.group(1),
                        SRNODES_TEST_VERSION="v0.1.0" if name == "explicit_release_version" else "v0.1.1",
                        GH_HOST="wrong-host.example.test")
             if name == "inherited_github_tokens":
                 env.update(GH_TOKEN="synthetic-unused-gh-token", GITHUB_TOKEN="synthetic-unused-github-token")
-            completed = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
-                                        "bootstrap-fixture", str(args.script), *arguments],
-                                       input=stdin, env=env, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, timeout=45, check=False)
+            command = ["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
+                       "bootstrap-fixture", str(args.script), *arguments]
+            if name == "tty_chinese_initial":
+                completed = interactive_run(command, env, stdin.splitlines())
+                result["tty_tested"] = True
+            else:
+                completed = subprocess.run(command, input=stdin, env=env, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, timeout=45, check=False)
             if cache_identity is None and CACHE.exists():
                 cache_identity = identity(CACHE)
+            if manager_identity is None and MANAGER_ROOT.exists():
+                manager_identity = identity(MANAGER_ROOT)
             require((completed.returncode == 0) == success, name + "_exit_status")
-            require(record.exists() == success, name + "_installer_reachability")
+            installer_reached = success and name != "manager_only"
+            require(record.exists() == installer_reached, name + "_installer_reachability")
             require(key.encode() not in completed.stdout + completed.stderr, name + "_credential_output")
             require(not gh_call.exists(), name + "_github_cli_not_used")
-            expected_downloads = [ARCHIVE, ARCHIVE + ".sha256"]
+            expected_downloads = ["manager_raw", ARCHIVE, ARCHIVE + ".sha256"]
             if name in ("invalid_mode", "empty_mode", "node_id_settings_conflict",
                         "duplicate_option", "version_path_rejected"):
                 expected_downloads = []
             elif variant == "download":
-                expected_downloads = [ARCHIVE]
+                expected_downloads = ["manager_raw", ARCHIVE]
+            elif name in ("manager_only", "manager_checksum"):
+                expected_downloads = ["manager_raw"]
+            elif name == "manager_download":
+                expected_downloads = ["manager_raw", "manager_api"]
+            elif name == "manager_fallback":
+                expected_downloads.insert(1, "manager_api")
             require((downloads.read_text().splitlines() if downloads.exists() else []) == expected_downloads,
                     name + "_anonymous_download_contract")
             if success:
+                require(MANAGER_COMMAND.is_file() and not MANAGER_COMMAND.is_symlink()
+                        and hashlib.sha256(MANAGER_COMMAND.read_bytes()).hexdigest() == manager_sha,
+                        name + "_manager_registered")
+            if installer_reached:
                 item = json.loads(record.read_text())
-                installer_arguments = ["program"] if name in ("default_program", "explicit_release_version") else arguments
+                installer_arguments = ["program"] if not arguments or name == "explicit_release_version" else arguments
                 require(item == {"args": installer_arguments, "stdin_sha256": hashlib.sha256(stdin).hexdigest(),
                                  "credential_in_environment": False}, name + "_arguments_or_stdin")
                 require(b"synthetic_installer_reached" in completed.stderr, name + "_installer_stderr")
@@ -246,6 +381,31 @@ def main():
         if isinstance(error, Failure):
             result["failure_code"] = str(error)
     finally:
+        if baseline_verified and manager_identity is None and (
+                MANAGER_ROOT.exists() or MANAGER_ROOT.is_symlink()
+                or MANAGER_COMMAND.exists() or MANAGER_COMMAND.is_symlink()):
+            result["manager_cleanup_completed"] = False
+            result["manager_cleanup_error"] = "unrecorded_manager_state_retained"
+            result["status"] = "failed"
+        if baseline_verified and cache_identity is None and (CACHE.exists() or CACHE.is_symlink()):
+            result["cleanup_completed"] = False
+            result["cleanup_error"] = "unrecorded_cache_state_retained"
+            result["status"] = "failed"
+        if manager_identity is not None:
+            try:
+                require(identity(MANAGER_ROOT) == manager_identity and not MANAGER_ROOT.is_symlink(),
+                        "manager_identity_changed")
+                require({item.name for item in MANAGER_ROOT.iterdir()} == {"managed", "register.lock"},
+                        "unexpected_manager_files")
+                safe(MANAGER_COMMAND)
+                require(hashlib.sha256(MANAGER_COMMAND.read_bytes()).hexdigest() == manager_sha,
+                        "registered_manager_changed")
+                MANAGER_COMMAND.unlink()
+                shutil.rmtree(MANAGER_ROOT)
+                result["manager_cleanup_completed"] = True
+            except Exception:
+                result["manager_cleanup_completed"] = False
+                result["status"] = "failed"
         if cache_identity is not None:
             try:
                 require(identity(CACHE) == cache_identity and not CACHE.is_symlink(), "cache_identity_changed")

@@ -30,6 +30,12 @@ bash ./deploy.sh docker
 
 终端运行时会依次询问 HTTPS 站点根地址、隐藏输入的 API key 和节点 ID；非终端运行时沿用下面的三行私有标准输入。凭据不进入命令参数或环境。`--node-id ID` 升级已有实例不会询问凭据；其他首次设置不能与 `--node-id` 混用。
 
+最新下载入口会在安装前下载固定提交的中文管理脚本、验证 SHA256 和注册路径，节点安装成功后才注册 `/usr/local/bin/SR`。输入 `SR` 打开中文交互菜单，按节点 ID 管理程序和 Docker 实例；可查看状态、启停、重启、最近日志、新增和更新节点。已有节点可单独执行 `bash ./deploy.sh --install-manager`，只安装管理入口，不重新配置或重启节点。
+
+SR 的注册凭据保存在 root 私有目录 `/usr/local/lib/srnodes-manager`；不覆盖无本项目注册凭据的同名文件。节点操作核对原有 `managed`、配置摘要和准确的 systemd 服务或 Docker 身份，并与安装器共用部署锁。新增/更新从官方入口完整下载部署脚本，原始地址失败时使用 GitHub Contents API；不在持有部署锁时调用安装器。旧 Release 的安装包和清单保持不变，离线安装不会自动添加 SR。
+
+卸载节点须明确确认所选 ID。程序模式优雅停止并移除服务注册，保留原配置、程序版本和日志；Docker 模式优雅停止、关闭自动重启并改名为备份容器，保留日志。备份记录放在该节点私有 `backups` 目录，原 `managed` 和配置不删除，可选择“更新当前节点”复用配置重新安装。卸载 SR 管理命令只移除已验证的管理入口，不停止任何节点，保留注册锁以便以后重新安装。
+
 ```bash
 bash ./deploy.sh program --node-id 17
 bash ./deploy.sh docker --node-id 18
