@@ -88,11 +88,15 @@ python3 diagnose.py --binary /root/artifacts/jz-node \
 
 它启动四个真实Mihomo profile，默认依次轮换共40次，每个profile恰好10次。显式样本参数只改变选择和次数，结果保存 `requested_profiles`、`requested_attempts` 与实际 `completed_attempts`。每次新建SOCKS TCP连接后，立即以一次sendall发送原稳定验收相同的大块payload，明确关闭目标接入屏障；失败只记录，不重试、不拆块、不替换客户端或生产codec。每次发送前后等待抓包线程排空现有队列，仅用于把新SYN与本次连接精确关联，不在SOCKS完成与sendall之间添加操作。
 
-连接间隔只放在前一次 `Fixture.tcp` 返回与下一次调用之间；已有诊断处理时间计入间隔，不足指定秒数才等待。结果保存 `attempt_interval_seconds`、每次 `interval_wait_seconds` 和实际 `interval_after_previous_attempt_seconds`（首轮为null）。设为1.1秒用于跨过运行时连接错误日志的全局1秒限流；省略参数保留连续即时大块诊断。间隔不会改变同一次SOCKS完成至payload发送路径，也不会补发或重试。
+连接间隔只放在前一次 `Fixture.tcp` 返回与下一次调用之间；已有诊断处理时间计入间隔，不足指定秒数才等待。结果保存 `attempt_interval_seconds`、每次 `interval_wait_seconds` 和实际 `interval_after_previous_attempt_seconds`（首轮为null）。设为1.1秒用于跨过旧版运行时连接错误日志的全局1秒限流；省略参数保留连续即时大块诊断。间隔不会改变同一次SOCKS完成至payload发送路径，也不会补发或重试；增加间隔也不能将新版周期摘要归到单次连接。
 
 每次保存 `runtime.stderr.log` 的 `runtime_log_window.start/end` 字节范围，程序完全退出后再统一解析日志。`runtime_errors` 与 `runtime_fixed_reasons` 只输出已读源码中精确白名单的TransportError/DaemonError及嵌套固定原因；未知原因/阶段/格式仅标为 `unrecognized_error`，不复制原文。没有观察到错误时明确 `none_observed`，不能解释成没有发生错误。日志累计上限8MiB，文件缩短/窗口重叠或越界会使诊断失败。
 
-`runtime_log_observation.unattributed` 保留启动、连接间隔、清理期间以及跨窗口/未结束行的安全分类、字节位置和相邻attempt编号。窗口内日志也只是时间关联，没有连接ID，不能据此证明所属连接。限流日志的 `reported_failure_count` 是上次输出后累计失败数，当前reason只代表这次被输出的错误；不能将累计数量都归给该reason。白名单未覆盖的值和延迟到达日志不会被猜测归属。
+`runtime_log_observation.unattributed` 保留启动、连接间隔、清理期间以及跨窗口/未结束行的安全分类、字节位置和相邻attempt编号。窗口内日志也只是时间关联，没有连接ID，不能据此证明所属连接。旧版 `connection_failures` 限流日志的 `reported_failure_count` 是上次输出后累计失败数，当前reason只代表这次被输出的错误；不能将累计数量都归给该reason。既有 `connection_error_rate_limit_seconds` 和 `reported_count_scope` 字段仅描述这一旧格式，`reported_count_scope_applies_to` 明确标注适用事件。白名单未覆盖的值和延迟到达日志不会被猜测归属。
+
+新版 `connection_summary` 按阶段、结果和固定原因每5秒汇总，并在关闭时输出剩余计数。诊断解析只接受 `ConnectionStage::code()` 的精确阶段值和已核对的固定原因。`outcome` 为 `failure`、`closed` 或 `cancelled`；空输入关闭及主动取消不能改写为连接失败。每条摘要保留 `count`、`timed_count`、`elapsed_ms_total`、`elapsed_ms_max`；验证整数范围、计时数量不超过总数及耗时总数与最大值的关系。`diagnostics / connection_diagnostics_overflow` 只表示超出分类容量的汇总，其耗时必须为0，不代表某种协议错误的次数。
+
+所有新摘要均以 `fixed_connection_summary` 放入 `runtime_log_observation.unattributed`，并标记 `aggregate_unattributed`；即使输出行完整落在某次尝试窗口内，也不加入该次的 `runtime_errors` 或 `runtime_fixed_reasons`。未知摘要只保留 `unrecognized_summary` 和固定事件类别，不复制原文。这些字段是本地诊断结果，未改变站点API。摘要的输出时间不能证明其统计事件发生于该窗口，`none_observed` 仍不能证明没有故障。
 
 AF_PACKET使用SOCK_DGRAM并绑定lo，由内核移除链路头。它只保留源/目的均127.0.0.1、目的为本Fixture四个SSR端口的TCP数据；同时对精确反向tuple保留FIN/RST及客户端相对ACK终止元数据，不保留服务端载荷。不保存API、SOCKS或echo目标载荷，不代理、注入或重定向任何连接。重组身份是四元组加首次SYN序号；流中偏移按模2^32计算。乱序分片排序后逐字节比较重叠区间，去除lo双帧和重传；发现冲突不选择其中一份继续推断。
 

@@ -46,11 +46,13 @@ MAX_RUNTIME_LOG_BYTES = 8 * 1024 * 1024
 TRANSPORT_REASONS = frozenset(b"""
 transport_cancelled transport_timed_out transport_identity_invalid
 transport_policy_denied transport_audit_denied transport_limit_exceeded
-transport_header_invalid transport_state_invalid
+transport_header_invalid transport_state_invalid transport_empty_input
 runtime_operation_cancelled runtime_operation_timeout runtime_dns_initialization_failed
 runtime_dns_target_invalid runtime_dns_lookup_failed runtime_audit_expression_unsupported
 runtime_audit_compile_failed runtime_audit_execution_failed runtime_resource_limit_exceeded
-runtime_rate_invalid runtime_session_configuration_invalid runtime_session_listener_changed
+runtime_rate_invalid runtime_proxy_header_invalid runtime_proxy_header_too_large
+runtime_proxy_header_unsupported runtime_proxy_header_io_failed
+runtime_session_configuration_invalid runtime_session_listener_changed
 runtime_session_identity_unmapped runtime_session_identity_changed
 runtime_session_generation_mismatch runtime_session_limit_exceeded
 runtime_session_not_authenticated runtime_session_input_finished
@@ -104,6 +106,17 @@ runtime_health_response_invalid runtime_health_state_unavailable
 CONNECTION_ERROR_LINE = re.compile(
     rb"event=connection_failures stage=(tcp_accept|tcp_capacity|tcp_session) "
     rb"count=([1-9][0-9]{0,19}) reason=([^\r\n ]+)\n")
+# Exact ConnectionStage::code values; never infer stages from arbitrary text.
+CONNECTION_SUMMARY_STAGES = frozenset(b"""
+tcp_accept tcp_capacity tcp_session tcp_setup proxy_header handshake audit
+target_dns target_connect tcp_relay tcp_idle udp_relay udp_idle diagnostics
+""".split())
+CONNECTION_CANCELLED_REASONS = frozenset((b"transport_cancelled", b"runtime_operation_cancelled"))
+CONNECTION_SUMMARY_LINE = re.compile(
+    rb"event=connection_summary stage=([^\r\n ]+) outcome=(failure|closed|cancelled) "
+    rb"count=([1-9][0-9]{0,19}) timed_count=(0|[1-9][0-9]{0,19}) "
+    rb"elapsed_ms_total=(0|[1-9][0-9]{0,38}) elapsed_ms_max=(0|[1-9][0-9]{0,19}) "
+    rb"reason=([^\r\n ]+)\n")
 DAEMON_ERROR_LINE = re.compile(
     rb"event=runtime_error stage=(configuration_preserved|account_restriction_rejected|node_status) "
     rb"reason=([^\r\n ]+)\n")
@@ -151,10 +164,45 @@ def capture_budget_exceeded(evidence):
         "flow_byte_limit" in flow["capture_errors"] for flow in evidence["flows"])
 
 
+def classify_connection_summary(line):
+    """Validate one daemon aggregate; it cannot identify a single connection."""
+    unknown = {"classification": "unrecognized_summary", "event": "connection_summary",
+               "attribution": "aggregate_unattributed"}
+    match = CONNECTION_SUMMARY_LINE.fullmatch(line) if len(line) <= 4096 else None
+    if not match or match[1] not in CONNECTION_SUMMARY_STAGES:
+        return unknown
+    stage, outcome, reason = match[1], match[2], match[7]
+    count, timed, total, maximum = (int(match[index]) for index in range(3, 7))
+    if (not count <= (1 << 64) - 1 or not timed <= count
+            or not total <= (1 << 128) - 1 or not maximum <= (1 << 64) - 1):
+        return unknown
+    if (timed == 0 and (total != 0 or maximum != 0)) or not maximum <= total <= timed * maximum:
+        return unknown
+    overflow = reason == b"connection_diagnostics_overflow"
+    if stage == b"diagnostics" or overflow:
+        if not (stage == b"diagnostics" and overflow and outcome == b"failure" and timed == 0):
+            return unknown
+    else:
+        if reason not in TRANSPORT_REASONS:
+            return unknown
+        expected_outcome = (b"closed" if reason == b"transport_empty_input" else
+                            b"cancelled" if reason in CONNECTION_CANCELLED_REASONS else b"failure")
+        if outcome != expected_outcome:
+            return unknown
+    return {"classification": "fixed_connection_summary", "event": "connection_summary",
+            "stage": stage.decode("ascii"), "outcome": outcome.decode("ascii"),
+            "reason": reason.decode("ascii"), "count": count, "timed_count": timed,
+            "elapsed_ms_total": total, "elapsed_ms_max": maximum,
+            "count_scope": "unclassified_overflow" if overflow else "per_stage_outcome_reason",
+            "attribution": "aggregate_unattributed"}
+
+
 def classify_runtime_line(line):
     """Return only reviewed fixed codes; never serialize unknown log content."""
     if not line.endswith(b"\n"):
         return {"classification": "incomplete_line"}
+    if line.startswith(b"event=connection_summary"):
+        return classify_connection_summary(line)
     if line.startswith((b"event=connection_failures", b"event=runtime_error")):
         if len(line) <= 4096:
             match = CONNECTION_ERROR_LINE.fullmatch(line)
@@ -179,6 +227,9 @@ def annotate_runtime_errors(logs, attempts):
               "other_complete_lines": 0, "attribution": "byte_window_only",
               "connection_error_rate_limit_seconds": 1,
               "reported_count_scope": "accumulated_failures_not_per_reason",
+              "reported_count_scope_applies_to": "connection_failures",
+              "connection_summary_interval_seconds": 5,
+              "connection_summary_attribution": "aggregate_unattributed",
               "absent_error_does_not_prove_success": True}
     if len(logs) > MAX_RUNTIME_LOG_BYTES:
         result["status"] = "runtime_log_limit_exceeded"
@@ -204,6 +255,7 @@ def annotate_runtime_errors(logs, attempts):
             event.update(byte_start=offset, byte_end=end)
             owner = next((attempt for attempt in attempts
                           if event["classification"] != "incomplete_line"
+                          and event.get("event") != "connection_summary"
                           and attempt["runtime_log_window"]["start"] <= offset
                           and end <= attempt["runtime_log_window"]["end"]), None)
             if owner is not None:

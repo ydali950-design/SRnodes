@@ -26,6 +26,13 @@ def ipv4_tcp(source, destination, sequence, flags, payload=b"", acknowledgment=0
     return ip + tcp + payload
 
 
+def connection_summary(stage="handshake", outcome="failure", count=3, timed_count=2,
+                       elapsed_ms_total=30, elapsed_ms_max=20, reason="transport_timed_out"):
+    return (f"event=connection_summary stage={stage} outcome={outcome} count={count} "
+            f"timed_count={timed_count} elapsed_ms_total={elapsed_ms_total} "
+            f"elapsed_ms_max={elapsed_ms_max} reason={reason}\n").encode()
+
+
 class BoundaryTests(unittest.TestCase):
     def test_fragmentation_duplicates_overlap_and_sequence_wrap(self):
         data, syn = records(), SEQ_MASK - 2
@@ -242,6 +249,132 @@ class DiagnosticLogTests(unittest.TestCase):
             self.assertEqual(result["classification"], "fixed_error")
             self.assertEqual(result["reason"], reason)
             self.assertEqual(result["reported_failure_count"], 2)
+
+    def test_connection_summary_keeps_exact_stage_reason_and_timing(self):
+        stages = ("tcp_accept", "tcp_capacity", "tcp_session", "tcp_setup", "proxy_header",
+                  "handshake", "audit", "target_dns", "target_connect", "tcp_relay", "tcp_idle",
+                  "udp_relay", "udp_idle")
+        for stage in stages:
+            result = classify_runtime_line(connection_summary(stage=stage))
+            self.assertEqual(result, {
+                "classification": "fixed_connection_summary", "event": "connection_summary",
+                "stage": stage, "outcome": "failure", "reason": "transport_timed_out",
+                "count": 3, "timed_count": 2, "elapsed_ms_total": 30, "elapsed_ms_max": 20,
+                "count_scope": "per_stage_outcome_reason", "attribution": "aggregate_unattributed",
+            })
+        for reason in ("runtime_proxy_header_invalid", "runtime_proxy_header_too_large",
+                       "runtime_proxy_header_unsupported", "runtime_proxy_header_io_failed"):
+            result = classify_runtime_line(connection_summary(stage="proxy_header", reason=reason))
+            self.assertEqual(result["reason"], reason)
+
+    def test_connection_summary_distinguishes_empty_close_and_cancellation(self):
+        for outcome, reason in (("closed", "transport_empty_input"),
+                                ("cancelled", "transport_cancelled"),
+                                ("cancelled", "runtime_operation_cancelled")):
+            result = classify_runtime_line(connection_summary(outcome=outcome, reason=reason))
+            self.assertEqual(result["outcome"], outcome)
+            self.assertEqual(result["classification"], "fixed_connection_summary")
+            self.assertNotIn("reported_failure_count", result)
+            self.assertEqual(result["reason"], reason)
+
+    def test_connection_summary_valid_numeric_limits_and_untimed_events(self):
+        limit = (1 << 64) - 1
+        for values in (
+                {"timed_count": 0, "elapsed_ms_total": 0, "elapsed_ms_max": 0},
+                {"timed_count": 2, "elapsed_ms_total": 0, "elapsed_ms_max": 0},
+                {"count": limit, "timed_count": limit,
+                 "elapsed_ms_total": limit * limit, "elapsed_ms_max": limit}):
+            result = classify_runtime_line(connection_summary(**values))
+            self.assertEqual(result["classification"], "fixed_connection_summary")
+            for key, value in values.items():
+                self.assertEqual(result[key], value)
+
+    def test_connection_summary_rejects_inconsistent_and_out_of_range_totals(self):
+        invalid = (
+            {"count": 0}, {"count": 1 << 64}, {"count": "01"}, {"count": -1},
+            {"timed_count": 4}, {"timed_count": 1 << 64}, {"timed_count": "00"},
+            {"elapsed_ms_total": 1 << 128}, {"elapsed_ms_total": "030"},
+            {"elapsed_ms_max": 1 << 64}, {"elapsed_ms_max": "020"},
+            {"elapsed_ms_total": 19}, {"elapsed_ms_total": 41},
+            {"elapsed_ms_max": 0}, {"timed_count": 0},
+            {"timed_count": 0, "elapsed_ms_total": 0, "elapsed_ms_max": 1},
+            {"count": (1 << 64) - 1, "timed_count": (1 << 64) - 1,
+             "elapsed_ms_total": (1 << 128) - 1, "elapsed_ms_max": (1 << 64) - 1},
+        )
+        for values in invalid:
+            result = classify_runtime_line(connection_summary(**values))
+            self.assertEqual(result["classification"], "unrecognized_summary", values)
+            self.assertNotIn("count", result)
+
+    def test_connection_summary_overflow_has_no_fabricated_stage_timing(self):
+        values = {"stage": "diagnostics", "reason": "connection_diagnostics_overflow",
+                  "timed_count": 0, "elapsed_ms_total": 0, "elapsed_ms_max": 0}
+        result = classify_runtime_line(connection_summary(**values))
+        self.assertEqual(result["classification"], "fixed_connection_summary")
+        self.assertEqual(result["count_scope"], "unclassified_overflow")
+        for changes in ({"stage": "handshake"}, {"reason": "transport_timed_out"},
+                        {"outcome": "cancelled"}, {"timed_count": 1}):
+            result = classify_runtime_line(connection_summary(**(values | changes)))
+            self.assertEqual(result["classification"], "unrecognized_summary")
+
+    def test_connection_summary_unknown_content_and_mismatched_outcome_stay_redacted(self):
+        unknown = {"classification": "unrecognized_summary", "event": "connection_summary",
+                   "attribution": "aggregate_unattributed"}
+        invalid = (
+            {"stage": "private-secret"}, {"stage": "HANDSHAKE"},
+            {"outcome": "private-secret"}, {"reason": "private-secret"},
+            {"outcome": "closed"}, {"outcome": "cancelled"},
+            {"reason": "transport_empty_input"}, {"reason": "transport_cancelled"},
+            {"reason": "runtime_operation_cancelled"},
+        )
+        lines = [connection_summary(**values) for values in invalid]
+        lines.extend((connection_summary()[:-1] + b" private-secret\n",
+                      b"event=connection_summary " + b"private-secret" * 500 + b"\n"))
+        for line in lines:
+            result = classify_runtime_line(line)
+            self.assertEqual(result, unknown)
+            self.assertNotIn("private-secret", json.dumps(result))
+
+    def test_connection_summaries_never_belong_to_attempt_output_windows(self):
+        lines = [connection_summary(),
+                 connection_summary(outcome="closed", reason="transport_empty_input"),
+                 connection_summary(outcome="cancelled", reason="transport_cancelled"),
+                 connection_summary(reason="private-secret")]
+        logs = b"".join(lines)
+        middle = len(lines[0]) + len(lines[1]) // 2
+        attempts = [{"attempt": 1, "runtime_log_window": {"start": 0, "end": middle}},
+                    {"attempt": 2, "runtime_log_window": {"start": middle, "end": len(logs)}}]
+        result = annotate_runtime_errors(logs, attempts)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(len(result["unattributed"]), 4)
+        self.assertEqual(result["connection_summary_attribution"], "aggregate_unattributed")
+        for event in result["unattributed"]:
+            self.assertEqual(event["attribution"], "aggregate_unattributed")
+        for attempt in attempts:
+            self.assertEqual(attempt["runtime_errors"], [])
+            self.assertEqual(attempt["runtime_fixed_reasons"], [])
+            self.assertEqual(attempt["runtime_error_observation"], "none_observed")
+        self.assertNotIn("private-secret", json.dumps(result))
+
+    def test_legacy_failure_counts_keep_their_scope_next_to_new_summaries(self):
+        legacy = b"event=connection_failures stage=tcp_session count=9 reason=transport_timed_out\n"
+        logs = legacy + connection_summary()
+        attempts = [{"attempt": 1, "runtime_log_window": {"start": 0, "end": len(logs)}}]
+        result = annotate_runtime_errors(logs, attempts)
+        self.assertEqual(result["reported_count_scope"], "accumulated_failures_not_per_reason")
+        self.assertEqual(result["reported_count_scope_applies_to"], "connection_failures")
+        self.assertEqual(attempts[0]["runtime_errors"][0]["reported_failure_count"], 9)
+        self.assertEqual(len(attempts[0]["runtime_errors"]), 1)
+        self.assertEqual(result["unattributed"][0]["count"], 3)
+        self.assertEqual(result["unattributed"][0]["count_scope"], "per_stage_outcome_reason")
+
+    def test_unfinished_connection_summary_remains_redacted_and_unattributed(self):
+        logs = connection_summary(reason="private-secret")[:-1]
+        attempts = [{"attempt": 1, "runtime_log_window": {"start": 0, "end": len(logs)}}]
+        result = annotate_runtime_errors(logs, attempts)
+        self.assertEqual(attempts[0]["runtime_errors"], [])
+        self.assertEqual(result["unattributed"][0]["classification"], "incomplete_line")
+        self.assertNotIn("private-secret", json.dumps(result))
 
     def test_daemon_error_keeps_exact_stage_and_fixed_code(self):
         result = classify_runtime_line(
