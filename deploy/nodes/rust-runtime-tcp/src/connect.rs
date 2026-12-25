@@ -14,6 +14,7 @@ use jz_runtime_transport::{
     CONNECT_TIMEOUT,
 };
 use tokio::net::TcpStream;
+use tokio::sync::SemaphorePermit;
 use tokio::time::Instant;
 
 const STAGGER: Duration = Duration::from_millis(250);
@@ -22,6 +23,7 @@ const MAX_IN_FLIGHT: usize = 4;
 const MAX_ADDRESSES: usize = 32;
 
 type Dial<'a> = Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + 'a>>;
+type Admission<'a> = Pin<Box<dyn Future<Output = io::Result<SemaphorePermit<'a>>> + Send + 'a>>;
 
 // Test seams exercise scheduling/cancellation without relying on WAN failures.
 trait AddressLookup {
@@ -37,7 +39,10 @@ impl AddressLookup for TcpLookup {
 
 struct Attempt<'a> {
     future: Dial<'a>,
+    admission: Admission<'a>,
+    permit: Option<SemaphorePermit<'a>>,
     started: Instant,
+    dial_started: Option<Instant>,
     ipv6: bool,
     diagnostics: Option<&'a ConnectDiagnostics>,
 }
@@ -55,16 +60,38 @@ impl Drop for Attempt<'_> {
     }
 }
 
-fn poll_attempts(
-    attempts: &mut [Attempt<'_>],
-    cx: &mut Context<'_>,
-) -> Poll<(usize, io::Result<TcpStream>)> {
+enum AttemptEvent {
+    Admitted,
+    Completed(usize, io::Result<TcpStream>),
+}
+
+fn poll_attempts(attempts: &mut [Attempt<'_>], cx: &mut Context<'_>) -> Poll<AttemptEvent> {
+    let mut admitted = false;
     for (index, attempt) in attempts.iter_mut().enumerate() {
+        if attempt.dial_started.is_none() {
+            match attempt.admission.as_mut().poll(cx) {
+                Poll::Ready(Ok(permit)) => {
+                    attempt.permit = Some(permit);
+                    attempt.dial_started = Some(Instant::now());
+                    admitted = true;
+                }
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(AttemptEvent::Completed(index, Err(error)));
+                }
+                Poll::Pending => continue,
+            }
+        }
         if let Poll::Ready(result) = attempt.future.as_mut().poll(cx) {
-            return Poll::Ready((index, result));
+            return Poll::Ready(AttemptEvent::Completed(index, result));
         }
     }
-    Poll::Pending
+    if admitted {
+        // Recompute rotation timers after admission, even when every socket is
+        // still pending and no DNS result or stagger timer will wake the loop.
+        Poll::Ready(AttemptEvent::Admitted)
+    } else {
+        Poll::Pending
+    }
 }
 
 pub(super) async fn target(
@@ -145,7 +172,7 @@ async fn schedule<'a>(
     let mut last_family = None;
     let mut denied = false;
     let mut last = TransportError::Policy;
-    let mut completed: Option<(usize, io::Result<TcpStream>)> = None;
+    let mut event = None;
     loop {
         context.ensure_active()?;
         let now = Instant::now();
@@ -155,7 +182,7 @@ async fn schedule<'a>(
             }
             return Err(TransportError::Timeout);
         }
-        if let Some((index, result)) = completed.take() {
+        if let Some(AttemptEvent::Completed(index, result)) = event.take() {
             let mut attempt: Attempt<'a> = attempts.remove(index);
             match result {
                 Ok(stream) => {
@@ -171,24 +198,33 @@ async fn schedule<'a>(
                 }
             }
         }
-        // Only displace slow sockets when another approved address is waiting.
+        // Approved addresses waiting for global admission are alternatives too.
+        // They must be able to displace a slow permit holder when the address
+        // queue is empty. Admission wait itself never consumes a socket's slice.
         // A single address, or the final live group, keeps the full ten-second budget.
-        if !queued.is_empty() {
+        if !queued.is_empty()
+            || attempts
+                .iter()
+                .any(|attempt| attempt.dial_started.is_none())
+        {
             // A wakeup at the rotation boundary may also have made a socket
             // successful. Poll it before discarding any slow attempt.
-            completed = poll_fn(|cx| {
+            event = poll_fn(|cx| {
                 Poll::Ready(match poll_attempts(&mut attempts, cx) {
                     Poll::Ready(result) => Some(result),
                     Poll::Pending => None,
                 })
             })
             .await;
-            if completed.is_some() {
+            if event.is_some() {
                 continue;
             }
             let mut index = 0;
             while index < attempts.len() {
-                if now.duration_since(attempts[index].started) >= ROTATE_AFTER {
+                if attempts[index]
+                    .dial_started
+                    .is_some_and(|started| now >= started + ROTATE_AFTER)
+                {
                     let mut attempt = attempts.remove(index);
                     attempt.finish(ConnectAttemptOutcome::TimedOut);
                     last = TransportError::Timeout;
@@ -211,20 +247,22 @@ async fn schedule<'a>(
                 denied = true;
                 continue;
             }
-            let operation = dial(address);
-            let future = Box::pin(async move {
-                let _permit = context
+            let admission = Box::pin(async move {
+                let permit = context
                     .services
                     .tcp_dial_slots
                     .acquire()
                     .await
                     .map_err(|_| io::Error::from(io::ErrorKind::Other))?;
                 context.account.ensure_active()?;
-                operation.await
+                Ok(permit)
             });
             attempts.push(Attempt {
-                future,
+                future: dial(address),
+                admission,
+                permit: None,
                 started: now,
+                dial_started: None,
                 ipv6: address.is_ipv6(),
                 diagnostics: Some(&context.services.connect_diagnostics),
             });
@@ -248,19 +286,25 @@ async fn schedule<'a>(
             });
         }
         let mut wake = deadline;
-        if !queued.is_empty() {
-            if attempts.len() < MAX_IN_FLIGHT {
-                wake = Some(wake.map_or(next_start, |wake| wake.min(next_start)));
-            }
+        if !queued.is_empty() && attempts.len() < MAX_IN_FLIGHT {
+            wake = Some(wake.map_or(next_start, |wake| wake.min(next_start)));
+        }
+        if !queued.is_empty()
+            || attempts
+                .iter()
+                .any(|attempt| attempt.dial_started.is_none())
+        {
             for attempt in &attempts {
-                let rotate = attempt.started + ROTATE_AFTER;
-                wake = Some(wake.map_or(rotate, |wake| wake.min(rotate)));
+                if let Some(started) = attempt.dial_started {
+                    let rotate = started + ROTATE_AFTER;
+                    wake = Some(wake.map_or(rotate, |wake| wake.min(rotate)));
+                }
             }
         }
         tokio::select! {
             biased;
             result = poll_fn(|cx| poll_attempts(&mut attempts, cx)), if !attempts.is_empty() => {
-                completed = Some(result);
+                event = Some(result);
             }
             batch = lookup.next(), if !dns_done => {
                 match batch {

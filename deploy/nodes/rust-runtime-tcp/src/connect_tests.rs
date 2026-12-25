@@ -69,7 +69,9 @@ async fn sockets() -> (TcpStream, TcpStream) {
 
 #[tokio::test(start_paused = true)]
 async fn single_address_keeps_ten_seconds_and_records_one_timeout() {
-    let (_registry, context) = setup();
+    let (_registry, mut context) = setup();
+    Arc::get_mut(&mut context.services).unwrap().tcp_dial_slots =
+        Arc::new(tokio::sync::Semaphore::new(1));
     let probe = Arc::new(Probe::default());
     let start = Instant::now();
     let error = race(
@@ -84,6 +86,7 @@ async fn single_address_keeps_ten_seconds_and_records_one_timeout() {
     assert_eq!(start.elapsed(), CONNECT_TIMEOUT);
     assert_eq!(probe.starts.lock().unwrap().len(), 1);
     assert_eq!(probe.live.load(Ordering::SeqCst), 0);
+    assert_eq!(context.services.tcp_dial_slots.available_permits(), 1);
     let summaries = context.services.connect_diagnostics.take();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].to_string(), "event=target_connect_attempt_summary family=ipv4 outcome=timed_out count=1 elapsed_ms_total=10000 elapsed_ms_max=10000");
@@ -233,6 +236,139 @@ async fn global_dial_admission_wait_is_bounded_and_cancellable() {
     assert_eq!(start.elapsed(), CONNECT_TIMEOUT);
     drop(held);
     assert_eq!(context.services.tcp_dial_slots.available_permits(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_global_slot_rotates_blackhole_for_the_second_waiting_address() {
+    let (_registry, mut context) = setup();
+    Arc::get_mut(&mut context.services).unwrap().tcp_dial_slots =
+        Arc::new(tokio::sync::Semaphore::new(1));
+    let (connected, _peer) = sockets().await;
+    let mut connected = Some(connected);
+    let targets = addresses(2);
+    let healthy = targets[1];
+    let probe = Arc::new(Probe::default());
+    let mut scheduled = Vec::new();
+    let start = Instant::now();
+    let _stream = race(
+        &context,
+        TcpLookup::from_addresses(targets),
+        start,
+        |address| {
+            scheduled.push((address, Instant::now()));
+            let (delay, result) = if address == healthy {
+                (Duration::ZERO, Ok(connected.take().unwrap()))
+            } else {
+                (Duration::from_secs(30), blackhole())
+            };
+            let probe = probe.clone();
+            Box::pin(async move { probe.dial(address, delay, result).await })
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(scheduled.len(), 2);
+    assert_eq!(scheduled[1].1.duration_since(start), STAGGER);
+    let starts = probe.starts.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0].1.duration_since(start), Duration::ZERO);
+    assert_eq!(starts[1].0, healthy);
+    assert_eq!(starts[1].1.duration_since(start), ROTATE_AFTER);
+    assert_eq!(start.elapsed(), ROTATE_AFTER);
+    assert_eq!(probe.maximum.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.live.load(Ordering::SeqCst), 0);
+    assert_eq!(context.services.tcp_dial_slots.available_permits(), 1);
+    assert_eq!(context.user.meter.snapshot().unwrap().u, 0);
+    assert_eq!(context.user.meter.snapshot().unwrap().d, 0);
+    let summaries: Vec<_> = context
+        .services
+        .connect_diagnostics
+        .take()
+        .into_iter()
+        .map(|row| row.to_string())
+        .collect();
+    assert_eq!(summaries.len(), 2);
+    assert!(summaries.iter().any(|row| row == "event=target_connect_attempt_summary family=ipv4 outcome=timed_out count=1 elapsed_ms_total=3000 elapsed_ms_max=3000"));
+    assert!(summaries.iter().any(|row| row == "event=target_connect_attempt_summary family=ipv4 outcome=connected count=1 elapsed_ms_total=2750 elapsed_ms_max=2750"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_admission_wait_does_not_consume_socket_rotation_budget() {
+    let (_registry, mut context) = setup();
+    Arc::get_mut(&mut context.services).unwrap().tcp_dial_slots =
+        Arc::new(tokio::sync::Semaphore::new(1));
+    let held = context.services.tcp_dial_slots.acquire().await.unwrap();
+    let (connected, _peer) = sockets().await;
+    let mut connected = Some(connected);
+    let targets = addresses(2);
+    let healthy = targets[1];
+    let probe = Arc::new(Probe::default());
+    let start = Instant::now();
+    let connection = race(
+        &context,
+        TcpLookup::from_addresses(targets),
+        start,
+        |address| {
+            let (delay, result) = if address == healthy {
+                (Duration::ZERO, Ok(connected.take().unwrap()))
+            } else {
+                (Duration::from_secs(30), blackhole())
+            };
+            let probe = probe.clone();
+            Box::pin(async move { probe.dial(address, delay, result).await })
+        },
+    );
+    let release = async move {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(connection, release);
+    let _stream = result.unwrap();
+    let starts = probe.starts.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0].1.duration_since(start), Duration::from_secs(4));
+    assert_eq!(starts[1].0, healthy);
+    assert_eq!(starts[1].1.duration_since(start), Duration::from_secs(7));
+    assert_eq!(start.elapsed(), Duration::from_secs(7));
+    assert_eq!(probe.maximum.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.live.load(Ordering::SeqCst), 0);
+    assert_eq!(context.services.tcp_dial_slots.available_permits(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_global_slot_keeps_the_last_socket_until_the_total_deadline() {
+    let (_registry, mut context) = setup();
+    Arc::get_mut(&mut context.services).unwrap().tcp_dial_slots =
+        Arc::new(tokio::sync::Semaphore::new(1));
+    let probe = Arc::new(Probe::default());
+    let start = Instant::now();
+    let error = race(
+        &context,
+        TcpLookup::from_addresses(addresses(2)),
+        start,
+        |address| {
+            let probe = probe.clone();
+            Box::pin(async move {
+                probe
+                    .dial(address, Duration::from_secs(30), blackhole())
+                    .await
+            })
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, TransportError::Timeout));
+    let starts = probe.starts.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0].1.duration_since(start), Duration::ZERO);
+    assert_eq!(starts[1].1.duration_since(start), ROTATE_AFTER);
+    assert_eq!(start.elapsed(), CONNECT_TIMEOUT);
+    assert_eq!(probe.maximum.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.live.load(Ordering::SeqCst), 0);
+    assert_eq!(context.services.tcp_dial_slots.available_permits(), 1);
+    let summaries = context.services.connect_diagnostics.take();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].to_string(), "event=target_connect_attempt_summary family=ipv4 outcome=timed_out count=2 elapsed_ms_total=12750 elapsed_ms_max=9750");
 }
 
 #[tokio::test(start_paused = true)]
@@ -469,30 +605,43 @@ async fn simultaneous_success_drops_loser_without_sending_payload() {
 
 #[tokio::test(start_paused = true)]
 async fn listener_cancel_and_account_retirement_drop_every_pending_attempt() {
-    for retire in [false, true] {
-        let (mut registry, context) = setup();
-        let probe = Arc::new(Probe::default());
-        let start = Instant::now();
-        let cancelled = async {
-            tokio::time::sleep(Duration::from_millis(900)).await;
-            if retire {
-                registry.retire_all().unwrap();
-            } else {
-                context.view.cancel.cancel();
-            }
-        };
-        let connection = context.guard(race(
-            &context,
-            TcpLookup::from_addresses(addresses(8)),
-            start,
-            |address| probe.dial(address, Duration::from_secs(30), blackhole()),
-        ));
-        let (result, _) = tokio::join!(connection, cancelled);
-        assert!(matches!(result, Err(TransportError::Cancelled)));
-        assert_eq!(probe.starts.lock().unwrap().len(), 4);
-        assert_eq!(probe.live.load(Ordering::SeqCst), 0);
-        assert_eq!(context.user.meter.snapshot().unwrap().u, 0);
-        assert_eq!(context.user.meter.snapshot().unwrap().d, 0);
+    for slots in [1, 4] {
+        for retire in [false, true] {
+            let (mut registry, mut context) = setup();
+            Arc::get_mut(&mut context.services).unwrap().tcp_dial_slots =
+                Arc::new(tokio::sync::Semaphore::new(slots));
+            let probe = Arc::new(Probe::default());
+            let start = Instant::now();
+            let cancelled = async {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                if retire {
+                    registry.retire_all().unwrap();
+                } else {
+                    context.view.cancel.cancel();
+                }
+            };
+            let connection = context.guard(race(
+                &context,
+                TcpLookup::from_addresses(addresses(8)),
+                start,
+                |address| {
+                    let probe = probe.clone();
+                    Box::pin(async move {
+                        probe
+                            .dial(address, Duration::from_secs(30), blackhole())
+                            .await
+                    })
+                },
+            ));
+            let (result, _) = tokio::join!(connection, cancelled);
+            assert!(matches!(result, Err(TransportError::Cancelled)));
+            assert_eq!(probe.starts.lock().unwrap().len(), slots);
+            assert_eq!(probe.maximum.load(Ordering::SeqCst), slots);
+            assert_eq!(probe.live.load(Ordering::SeqCst), 0);
+            assert_eq!(context.services.tcp_dial_slots.available_permits(), slots);
+            assert_eq!(context.user.meter.snapshot().unwrap().u, 0);
+            assert_eq!(context.user.meter.snapshot().unwrap().d, 0);
+        }
     }
 }
 
