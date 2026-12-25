@@ -161,6 +161,7 @@ impl DnsResolver {
                     {
                         return Ok(addresses);
                     }
+                    let lookup_started = std::time::Instant::now();
                     let response = resolver
                         .lookup(name, record_type)
                         .await
@@ -175,7 +176,7 @@ impl DnsResolver {
                     if addresses.is_empty() {
                         Err(RuntimeNetError::DnsFailed)
                     } else {
-                        hot_cache.remember(query, &response, &addresses);
+                        hot_cache.remember(query, &response, &addresses, lookup_started);
                         Ok(addresses)
                     }
                 };
@@ -338,6 +339,7 @@ impl DnsResolver {
             {
                 return Ok(result);
             }
+            let lookup_started = std::time::Instant::now();
             let response = self
                 .resolver
                 .lookup_ip(name.clone())
@@ -351,6 +353,7 @@ impl DnsResolver {
                 Query::query(name, response.query().query_type()),
                 response.as_lookup(),
                 &result,
+                lookup_started,
             );
             Ok(result)
         };

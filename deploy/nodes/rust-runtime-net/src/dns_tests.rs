@@ -2,7 +2,7 @@ use super::*;
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::proto::op::{Message, ResponseCode};
 use hickory_resolver::proto::rr::{
-    rdata::{A, AAAA, SOA},
+    rdata::{A, AAAA, CNAME, SOA},
     RData, Record, RecordType,
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -19,6 +19,7 @@ enum Answer {
     V6SilentV4,
     Both,
     Negative,
+    CnameV6,
 }
 
 struct Fixture {
@@ -104,6 +105,19 @@ impl Fixture {
                                 86400,
                                 ttl,
                             )),
+                        ));
+                    }
+                    (Answer::CnameV6, RecordType::AAAA) => {
+                        let target = exact_name("alias-target.example").unwrap();
+                        response.add_answer(Record::from_rdata(
+                            query.name().clone(),
+                            ttl,
+                            RData::CNAME(CNAME(target.clone())),
+                        ));
+                        response.add_answer(Record::from_rdata(
+                            target,
+                            ttl.saturating_add(30),
+                            RData::AAAA(AAAA("2001:db8::7".parse::<Ipv6Addr>().unwrap())),
                         ));
                     }
                     _ => {}
@@ -804,12 +818,13 @@ async fn a_new_resolver_does_not_inherit_hot_addresses_from_old_servers() {
 
 #[tokio::test]
 async fn expired_positive_addresses_cannot_bypass_full_admission() {
-    let fixture = Fixture::start_with_ttl(Answer::V4, 1).await;
+    let fixture = Fixture::start_with_ttl(Answer::V4, 2).await;
     let resolver = fixture.resolver();
     let target = TargetAddress::Domain("hot-expiry.example".into());
     let cancel = CancellationToken::new();
     resolver.resolve(&target, 443, &cancel).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(resolver.hot_cache.len(), 1);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
     let held = resolver
         .permits
         .acquire_many(MAX_CONCURRENT as u32)
@@ -873,29 +888,36 @@ fn hot_cache_uses_lookup_deadline_without_extending_it_on_reads_or_reinsertion()
     let deadline = now + Duration::from_secs(10);
     let response = cached_lookup(&query, deadline);
     let addresses = vec!["192.0.2.7:443".parse::<SocketAddr>().unwrap()];
-    cache.remember(query.clone(), &response, &addresses);
+    cache.remember(query.clone(), &response, &addresses, now);
     assert_eq!(
         cache.get(&query, 8443, now),
         Some(vec!["192.0.2.7:8443".parse().unwrap()])
     );
     assert!(cache
-        .get(&query, 443, deadline - Duration::from_nanos(1))
+        .get(&query, 443, now + Duration::from_secs(1))
         .is_some());
     // A repeated completion with a later deadline cannot renew a live entry.
     let repeated = cached_lookup(&query, deadline + Duration::from_secs(30));
-    cache.remember(query.clone(), &repeated, &addresses);
-    assert!(cache.get(&query, 443, deadline).is_none());
+    cache.remember(query.clone(), &repeated, &addresses, now);
+    assert!(cache
+        .get(&query, 443, deadline - Duration::from_secs(1))
+        .is_none());
     assert!(cache
         .get(&query, 443, deadline + Duration::from_secs(1))
         .is_none());
     let empty = Query::query(exact_name("hot-empty.example").unwrap(), RecordType::A);
-    cache.remember(empty.clone(), &response, &[]);
+    cache.remember(empty.clone(), &response, &[], now);
     assert!(cache.get(&empty, 443, now).is_none());
     let expired = Query::query(
         exact_name("hot-already-expired.example").unwrap(),
         RecordType::A,
     );
-    cache.remember(expired.clone(), &cached_lookup(&expired, now), &addresses);
+    cache.remember(
+        expired.clone(),
+        &cached_lookup(&expired, now),
+        &addresses,
+        now,
+    );
     assert!(cache.get(&expired, 443, now).is_none());
 }
 
@@ -912,15 +934,195 @@ fn hot_cache_capacity_and_result_count_are_bounded() {
             exact_name(&format!("hot-{index}.example")).unwrap(),
             RecordType::A,
         );
-        cache.remember(query.clone(), &cached_lookup(&query, deadline), &addresses);
+        cache.remember(
+            query.clone(),
+            &cached_lookup(&query, deadline),
+            &addresses,
+            now,
+        );
     }
     assert_eq!(cache.len(), hot_cache::MAX_HOT_CACHE_ENTRIES);
     let first = Query::query(exact_name("hot-0.example").unwrap(), RecordType::A);
     assert_eq!(cache.get(&first, 443, now).unwrap().len(), MAX_RESULTS);
-    cache.remember(first.clone(), &cached_lookup(&first, deadline), &addresses);
+    cache.remember(
+        first.clone(),
+        &cached_lookup(&first, deadline),
+        &addresses,
+        now,
+    );
     let next = Query::query(exact_name("hot-new.example").unwrap(), RecordType::A);
-    cache.remember(next.clone(), &cached_lookup(&next, deadline), &addresses);
+    cache.remember(
+        next.clone(),
+        &cached_lookup(&next, deadline),
+        &addresses,
+        now,
+    );
     assert_eq!(cache.len(), hot_cache::MAX_HOT_CACHE_ENTRIES);
     assert!(cache.get(&first, 443, now).is_none());
     assert!(cache.get(&next, 443, now).is_some());
+}
+
+#[test]
+fn hot_cache_margin_covers_query_scheduling_and_rejects_insufficient_ttl() {
+    let cache = HotCache::default();
+    let now = std::time::Instant::now();
+    let query = Query::query(
+        exact_name("hot-delayed-lookup.example").unwrap(),
+        RecordType::A,
+    );
+    let response = cached_lookup(&query, now + Duration::from_secs(10));
+    let addresses = vec!["192.0.2.7:443".parse::<SocketAddr>().unwrap()];
+    // Model a lookup paused for three seconds before its result is retained.
+    cache.remember(
+        query.clone(),
+        &response,
+        &addresses,
+        now - Duration::from_secs(3),
+    );
+    assert!(cache.get(&query, 443, now).is_some());
+    assert!(cache
+        .get(&query, 443, now + Duration::from_secs(6))
+        .is_none());
+
+    for ttl in [Duration::ZERO, Duration::from_secs(1)] {
+        let short = Query::query(exact_name("hot-short-ttl.example").unwrap(), RecordType::A);
+        cache.remember(
+            short.clone(),
+            &cached_lookup(&short, now + ttl),
+            &addresses,
+            now,
+        );
+        assert!(cache.get(&short, 443, now).is_none());
+    }
+    let paused = Query::query(
+        exact_name("hot-paused-past-ttl.example").unwrap(),
+        RecordType::A,
+    );
+    cache.remember(
+        paused.clone(),
+        &response,
+        &addresses,
+        now - Duration::from_secs(10),
+    );
+    assert!(cache.get(&paused, 443, now).is_none());
+}
+
+#[tokio::test]
+async fn hickory_cache_reconstruction_and_hot_eviction_cannot_extend_original_expiry() {
+    // Exercise ordinary records and a CNAME whose own TTL is shorter than the
+    // terminal address record. Only Hickory sees the first native lookup.
+    for (answer, ipv6, record_type) in [
+        (Answer::V4, false, RecordType::A),
+        (Answer::CnameV6, true, RecordType::AAAA),
+    ] {
+        let fixture = Fixture::start_with_ttl(answer, 2).await;
+        let resolver = fixture.resolver_with_ipv6(ipv6);
+        let name = exact_name("hot-native-prewarm.example").unwrap();
+        let query = Query::query(name.clone(), record_type);
+        let original = resolver.resolver.lookup(name, record_type).await.unwrap();
+        let original_deadline = original.valid_until();
+        // The CNAME branch must retain the shorter alias TTL, not terminal TTL.
+        assert!(original_deadline <= std::time::Instant::now() + Duration::from_secs(2));
+        assert_eq!(resolver.hot_cache.len(), 0);
+        let cancel = CancellationToken::new();
+        let target = TargetAddress::Domain("hot-native-prewarm.example".into());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let expected = resolver.resolve(&target, 443, &cancel).await.unwrap();
+        assert!(resolver
+            .hot_cache
+            .get(&query, 443, std::time::Instant::now())
+            .is_some());
+        assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+
+        // Remove only the new hot entry through its normal bounded FIFO. The
+        // native Hickory response remains live, so re-filling must also subtract
+        // the reconstruction margin even though there is no old hot deadline.
+        let filler_addresses = [SocketAddr::from((Ipv4Addr::new(192, 0, 2, 99), 443))];
+        for index in 0..hot_cache::MAX_HOT_CACHE_ENTRIES {
+            let filler = Query::query(
+                exact_name(&format!("eviction-{index}.example")).unwrap(),
+                RecordType::A,
+            );
+            let now = std::time::Instant::now();
+            resolver.hot_cache.remember(
+                filler.clone(),
+                &cached_lookup(&filler, now + Duration::from_secs(300)),
+                &filler_addresses,
+                now,
+            );
+        }
+        assert!(resolver
+            .hot_cache
+            .get(&query, 443, std::time::Instant::now())
+            .is_none());
+        assert_eq!(
+            resolver.resolve(&target, 443, &cancel).await.unwrap(),
+            expected
+        );
+        assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+        assert!(resolver
+            .hot_cache
+            .get(&query, 443, std::time::Instant::now())
+            .is_some());
+        tokio::time::sleep_until(
+            tokio::time::Instant::from_std(original_deadline) + Duration::from_millis(20),
+        )
+        .await;
+        let _held = resolver
+            .permits
+            .acquire_many(MAX_CONCURRENT as u32)
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(
+            Duration::from_millis(50),
+            resolver.resolve(&target, 443, &cancel),
+        )
+        .await
+        .is_err());
+        let mut tcp = resolver.tcp_lookup(&target, 443, &cancel).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), tcp.next())
+            .await
+            .is_err());
+        assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn cname_fallback_hot_key_preserves_original_name_case_and_final_dot() {
+    let fixture = Fixture::start_with_ttl(Answer::CnameV6, 30).await;
+    let resolver = fixture.resolver();
+    let cancel = CancellationToken::new();
+    let original = TargetAddress::Domain("MiXeD-Alias.Example".into());
+    let equivalent = TargetAddress::Domain("mixed-alias.example.".into());
+    let expected = resolver.resolve(&original, 443, &cancel).await.unwrap();
+    assert_eq!(
+        expected,
+        vec!["[2001:db8::7]:443".parse::<SocketAddr>().unwrap()]
+    );
+    let queries = fixture.seen.lock().unwrap().len();
+    assert_eq!(queries, 2);
+    let _held = resolver
+        .permits
+        .acquire_many(MAX_CONCURRENT as u32)
+        .await
+        .unwrap();
+    let mut tcp = resolver.tcp_lookup(&equivalent, 8443, &cancel).unwrap();
+    let actual = tokio::time::timeout(Duration::from_millis(100), tcp.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        actual,
+        vec!["[2001:db8::7]:8443".parse::<SocketAddr>().unwrap()]
+    );
+    drop(tcp);
+    // Only AAAA is hot; case normalization must not accidentally skip UDP's A.
+    assert!(tokio::time::timeout(
+        Duration::from_millis(50),
+        resolver.resolve(&equivalent, 443, &cancel)
+    )
+    .await
+    .is_err());
+    assert_eq!(fixture.seen.lock().unwrap().len(), queries);
 }

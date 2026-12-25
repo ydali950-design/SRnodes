@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::proto::op::Query;
@@ -12,7 +12,8 @@ pub(super) const MAX_HOT_CACHE_ENTRIES: usize = 1_024;
 
 /// A small successful-address cache in front of DNS admission. Hickory still
 /// owns negative caching, upstream query coalescing and DNS response validation.
-/// Each entry keeps the resolver's absolute deadline, never a restarted TTL.
+/// Each entry conservatively shortens the resolver's deadline. Hickory rounds
+/// elapsed cache age down to seconds when reconstructing a cached Lookup.
 #[derive(Default)]
 pub(super) struct HotCache {
     entries: Mutex<Entries>,
@@ -51,10 +52,14 @@ impl HotCache {
         )
     }
 
-    pub(super) fn remember(&self, query: Query, response: &Lookup, addresses: &[SocketAddr]) {
-        let now = Instant::now();
-        let valid_until = response.valid_until();
-        if addresses.is_empty() || now >= valid_until {
+    pub(super) fn remember(
+        &self,
+        query: Query,
+        response: &Lookup,
+        addresses: &[SocketAddr],
+        lookup_started: Instant,
+    ) {
+        if addresses.is_empty() {
             return;
         }
         let mut entries = self
@@ -62,6 +67,21 @@ impl HotCache {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
+        // Hickory exposes no cache-only lookup or original cache deadline.
+        // Its cached Lookup deadline can be almost one second later than the
+        // original response's deadline. Remove that entire rounding allowance
+        // and all time spent in the lookup (including scheduling and this lock)
+        // before retaining addresses outside Hickory. Short-lived results still
+        // serve the current request, but cannot enter this admission bypass.
+        let Some(safety_margin) = now
+            .checked_duration_since(lookup_started)
+            .and_then(|elapsed| elapsed.checked_add(Duration::from_secs(1)))
+        else {
+            return;
+        };
+        let Some(valid_until) = response.valid_until().checked_sub(safety_margin) else {
+            return;
+        };
         if now >= valid_until {
             return;
         }
