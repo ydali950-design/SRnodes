@@ -38,6 +38,7 @@ sudo unshare --net /bin/bash -c '
 | 验收 | 实际证据 |
 | --- | --- |
 | CLI configure/identity/check/health | 0600配置、不覆盖已有内容、严格两行ID/站点摘要；check只发GET，未启动控制端点；health命令成功 |
+| 连接关闭分类与周期汇总 | 启动Mihomo前实际建立7个零输入EOF、2个单字节EOF及1个静默握手超时；严格核对3种阶段/结果/原因计数与超时耗时，未制造后续错误也能观察到5秒周期输出；连接归零且新空批次到达后，目标接收和所有用户u/d仍为0 |
 | 普通 chacha20-ietf / aes-256-cfb | 两个真实Mihomo进程分别进行大块TCP与UDP逐字节echo比对 |
 | Host / Protocol多用户 | 另外两个Mihomo进程分别使用carrier密码、逻辑 `id:password`、逻辑mu_host；TCP和UDP都实际往返 |
 | 稳定阶段上传计费 | API收到的全部 `u` 按逻辑UID求和，严格等于echo目标实际recv到的TCP+UDP字节；carrier ID不得计费 |
@@ -52,9 +53,12 @@ sudo unshare --net /bin/bash -c '
 | 空流量周期 | 连续三个实际空流量POST，间隔符合1秒更新周期的有界调度 |
 | POST慢3秒 | 记录POST开始/完成，pending窗口内仍收到GET，health读取<1秒，配置revision继续增长 |
 | GET期间取消 | 收到延迟GET后向实际Rust PID发SIGTERM，8秒内退出；等待旧响应实际尝试写回，再确认端点和全部旧端口无复活 |
+| 退出时诊断尾数 | 保留GET期间取消检查后停止Mihomo，独立启动同配置的 `runtime-tail`；health从0变为3证明新连接已接受，3个静默socket保持打开且停止前没有摘要。SIGTERM后取消计数合计恰好3，同阶段不重复、每行计时数量等于计数、正常停止标志仅1条，最终目标接收与u/d不增且监听全部关闭 |
 | 请求契约和脱敏 | 每个API请求的路径/查询键/UA、每个上报body键和行键均验证；日志不得包含URL、令牌、代理密码或返回体随机哨兵 |
 
 稳定阶段仅对上传明文字节做精确相等断言。下载沿用运行时编码后计费口径，不能拿目标echo明文字节与 `d` 作相等比较。丢响应和拒绝场景按实际已收体的POST求和，不将“服务端没返回成功”误当成“请求未送达”。
+
+退出尾数检查使用新进程及独立日志排除旧连接和未输出汇总的干扰。健康端点证明连接已占用接入名额，但不能证明每个任务都已进入握手读取，所以取消阶段仅接受已定义的 `tcp_setup` 或 `handshake`，不凭调度时机强行归到握手。它不依靠固定sleep等待周期；证据由接入快照、停止前仍开放的socket、SIGTERM后的完整日志和进程退出组成。新进程和探测socket均纳入既有清理路径，原运行时日志仍保留并参加脱敏检查。
 
 正常新建TCP连接在SOCKS请求前记录事件游标，等待相同UID的echo目标产生新 `target_accept` 事件后，再以一次 `sendall` 发送原有完整payload；不添加探针字节、不拆分payload、不重试连接。`tcp_target_barrier` 记录对应接入事件ID和原payload长度。错误密码、旧凭据负例显式使用 `wait_for_target=False`，立即发送并验证失败。该屏障只用于稳定验收，不证明即时大块发送的问题已经修复；即时发送诊断继续使用同一方法的 `wait_for_target=False` 路径。
 

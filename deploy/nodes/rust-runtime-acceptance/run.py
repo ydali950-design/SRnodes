@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -823,6 +824,80 @@ def connection_diagnostics(f):
             and not any(f.traffic_total("d").values()))
 
 
+def shutdown_connection_diagnostics(f):
+    """Only shutdown can end this fresh daemon's accepted, silent probes."""
+    f.phase = "shutdown_connection_diagnostics"
+    require(f.runtime is None, "tail_previous_runtime_stopped")
+    # Old clients may reconnect automatically; stop them before starting the
+    # fresh daemon, whose log and counters cannot include an old pending bucket.
+    for info in f.client_info.values():
+        f.stop(info["process"], seconds=8)
+
+    def previous_targets_drained():
+        with f.lock:
+            return not f.target_connections
+
+    f.wait(previous_targets_drained, "tail_previous_targets_drained", seconds=3)
+    f.update(users_delay=0)
+    before_u, before_d, before_target = f.traffic_total(), f.traffic_total("d"), f.target_total()
+    runtime = f.spawn("runtime-tail", [str(f.binary), "run", "--config", str(f.config)], env=f.env)
+    f.runtime = runtime
+    snapshot = f.wait(lambda: f.ready(), "tail_runtime_ready", seconds=18)
+    require(snapshot["active_connections"] == 0, "tail_runtime_empty_baseline")
+    log_path = f.output / "runtime-tail.stderr.log"
+    probes = []
+    try:
+        prepared_at = time.monotonic()
+        for _ in range(3):
+            stream = socket.create_connection(("127.0.0.1", f.rows[0]["port"]), timeout=2)
+            probes.append(stream)
+        accepted = f.wait(
+            lambda: (value if (value := f.ready()) and value["active_connections"] == len(probes) else None),
+            "tail_connections_accepted", seconds=3)
+        prepared_seconds = time.monotonic() - prepared_at
+        require(prepared_seconds < 8, "tail_handshake_deadline_not_reached")
+        require(not select.select(probes, [], [], 0)[0], "tail_connections_open_before_stop")
+        require(b"event=connection_summary" not in log_path.read_bytes(), "tail_no_summary_before_stop")
+        started = time.monotonic()
+        runtime.terminate()
+        runtime.wait(timeout=8)
+        elapsed = time.monotonic() - started
+        require(runtime.returncode == 0, "tail_cancel_exit_status")
+        f.runtime = None
+        for stream in probes:
+            stream.settimeout(2)
+            require(stream.recv(1) == b"", "tail_connection_closed_after_stop")
+
+        logs = log_path.read_bytes()
+        rows = []
+        for line in logs.splitlines(keepends=True):
+            if line.startswith(b"event=connection_summary"):
+                require(line.endswith(b"\n"), "tail_summary_complete_line")
+                fields = dict(item.split(b"=", 1) for item in line.split())
+                rows.append(fields)
+        keys = [(row[b"stage"], row[b"outcome"], row[b"reason"]) for row in rows]
+        allowed = {(stage, b"cancelled", b"transport_cancelled")
+                   for stage in (b"tcp_setup", b"handshake")}
+        counts = [int(row[b"count"]) for row in rows]
+        f.check("shutdown_flushes_accepted_connection_cancellations_once",
+                bool(rows) and set(keys) <= allowed and len(keys) == len(set(keys))
+                and all(count > 0 for count in counts) and sum(counts) == len(probes)
+                and all(int(row[b"timed_count"]) == int(row[b"count"]) for row in rows)
+                and all(0 <= int(row[b"elapsed_ms_max"]) <= int(row[b"elapsed_ms_total"])
+                        <= int(row[b"count"]) * int(row[b"elapsed_ms_max"]) for row in rows)
+                and logs.splitlines().count(b"event=runtime_stopped result=ok") == 1,
+                accepted_connections=accepted["active_connections"], reported_cancellations=sum(counts),
+                summary_lines=len(rows), stages=[key[0].decode("ascii") for key in keys if key in allowed],
+                prepared_seconds=prepared_seconds, exit_seconds=elapsed)
+        f.check("shutdown_diagnostic_probes_leave_no_billing_or_listener",
+                elapsed < 8 and f.health() is None and all(f.port_closed(row["port"]) for row in f.rows)
+                and f.target_total() == before_target and f.traffic_total() == before_u
+                and f.traffic_total("d") == before_d)
+    finally:
+        for stream in probes:
+            stream.close()
+
+
 def execute(f):
     f.setup()
     f.phase = "cli_contract"
@@ -1073,6 +1148,7 @@ def execute(f):
     f.check("cancel_during_get_timely_no_late_listener_revival",
             elapsed < 8 and f.health() is None and all(f.port_closed(row["port"]) for row in f.rows),
             request=hit["request"], late_response_event=late["id"], exit_seconds=elapsed)
+    shutdown_connection_diagnostics(f)
 
 
 class SafeParser(argparse.ArgumentParser):
