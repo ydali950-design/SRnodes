@@ -21,6 +21,10 @@ TcpRateLimiter::wait_for(&self, bytes: usize, cancel: &CancellationToken)
 
 ## DNS
 
+TCP使用`DnsResolver::tcp_lookup`获得由调用者轮询的`TcpLookup`，通过`next()`逐批取得A/AAAA结果。两族复用同一解析器缓存和64个查询许可，共享5秒总期限（含排队）；首批返回无需等待另一族。每族最多16地址，丢弃lookup会取消未完成工作，不启动脱管任务。数字IP不查询DNS；hosts任一家族命中时，两族hosts结果具有权威性，不从网络补充。
+
+下面的旧优先家族策略描述`resolve`，UDP继续使用此入口及原有首地址语义。TCP两族查询及后续地址选择与UDP分开，不能把TCP回退解释为UDP载荷重发。
+
 - 固定 hickory-resolver 0.26.4；沿用旧启动探测：IPv6 UDP 可连接 `::1` 时先 AAAA、后 A，否则先 A、后 AAAA。首个地址族有结果便不查询另一个地址族。不会使用默认的双族并发策略。
 - 数字 IP 直接返回。其余名称按绝对 DNS 名称处理，不读取系统搜索后缀；ASCII 标签校验允许字母、数字、`-`、`_`。不隐式做 IDNA 转换。
 - 读取一次系统 hosts，静态查询与 Hickory 共享同一份快照。网络查询之前先按既定地址族顺序检查 hosts；首选族没有 hosts 记录时先检查另一族，任一族命中便直接返回，不发上游请求。两族都有 hosts 记录时只返回首选族。使用显式传入的两个 DNS，重复服务器去重。UDP 查询支持 TCP 回退。没有外部备用 DNS。

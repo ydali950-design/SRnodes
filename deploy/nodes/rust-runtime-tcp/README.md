@@ -12,7 +12,7 @@ pub async fn run_connection(
 ) -> Result<(), jz_runtime_transport::TransportError>
 ```
 
-调用方负责取得全局 TCP permit，并将整个 future 同时注册到全局及 `view.tasks`。worker 不再次取得 permit、不 spawn 任务。监听配置换代必须取消旧 view 并等待它的任务结束；账户换代使用现有 meter 撤销。所有异步阶段都处于监听取消保护下，身份确认后同时处于 `SessionContext::guard` 的账户撤销保护下。实际 connect、目标 write 和客户端 write 使用 relay 的账户门控接口。
+调用方负责取得全局 TCP 会话 permit，并将整个 future 同时注册到全局及 `view.tasks`。worker 不重复取得会话 permit、不 spawn 任务；未完成拨号另受共享 `tcp_dial_slots` 限制，其容量与 `max_tcp` 相同。监听配置换代必须取消旧 view 并等待它的任务结束；账户换代使用现有 meter 撤销。所有异步阶段都处于监听取消保护下，身份确认后同时处于 `SessionContext::guard` 的账户撤销保护下。实际 connect、目标 write 和客户端 write 使用 relay 的账户门控接口。
 
 ## 顺序、计费和背压
 
@@ -26,7 +26,11 @@ pub async fn run_connection(
 
 ## 生命周期
 
-握手在可选 PROXY 头解析及会话初始化完成后计算，固定 10 秒，不因零碎输入重新计时。DNS 沿用 resolver 的 5 秒总上限；多个目标地址的 connect 共用 10 秒，只有 connect 尚未成功时可尝试下一个地址，绝不向第二个目标重放载荷。两端启用 TCP_NODELAY；Unix MSS 通过固定版本 socket2 的 `SockRef::tcp_mss()` 读取，501–1500 范围外或读取失败均沿用旧值 1460。
+握手在可选 PROXY 头解析及会话初始化完成后计算，固定 10 秒，不因零碎输入重新计时。TCP 的 A/AAAA 查询共享 5 秒解析期限，任一家族返回即可开始拨号，另一家族继续解析。每家族保留最多16地址，总计32；UDP解析顺序保持原逻辑。
+
+首次拨号开始后，所有地址共用10秒期限（包含全局拨号许可排队）。后续地址250ms错峰，每会话最多4个在途；有已通过ACL的地址排队时，3秒未完成的尝试让出槽位。没有后续地址时保留现有尝试到总截止，慢DNS不会提前消耗单地址的10秒预算。新到地址族优先参与下一空槽；四槽已满时可能等待首次3秒轮换。期限内不保证尝试全部32地址。
+
+每次拨号前检查两层ACL和账户代次，取得全局许可后才轮询真实socket。选定唯一成功连接后才发送业务载荷，其余future随父调用释放，不向其他目标重放。两端启用 TCP_NODELAY；Unix MSS 通过固定版本 socket2 的 `SockRef::tcp_mss()` 读取，501–1500 范围外或读取失败均沿用旧值1460。
 
 建立目标后，120 秒没有实际 socket 读写进展即超时。客户端 EOF 必须通过 codec 的三层完整性校验；上行排空后关闭目标写半边，下行响应继续。目标 EOF 后下行排空即向客户端发送 FIN，上行仍继续；如果此后客户端又要求下行协议控制回复，仅忽略无法发送的控制字节，同次解码产生的有效上行照常转发和计费。单次 I/O 错误只保留 ErrorKind，不包含地址、UID 或载荷。
 
@@ -42,7 +46,9 @@ connecttype8 的初始地址/端口仅表示模式，不执行占位目标 DNS �
 
 ## 连接诊断
 
-连接错误附带固定阶段及该阶段耗时：`tcp_setup`、`proxy_header`、`handshake`、`audit`、`target_dns`（含解析后的目标筛选）、`target_connect`、`tcp_relay`、`udp_relay`。阶段计时从对应操作开始，不包含此前阶段。审计、DNS、connect 期间并行写控制回复时，写失败先标记为 `tcp_relay`，不会被外层错误标记改成 DNS 或连接目标失败。嵌套错误保留最内层阶段，错误原因仍通过 `root_cause()` 读取。
+连接错误附带固定阶段及耗时：`tcp_setup`、`proxy_header`、`handshake`、`audit`、`target_dns`、`target_connect`、`tcp_relay`、`udp_relay`。TCP解析与拨号现在重叠执行；纯DNS失败保留`target_dns`，`target_connect`失败的外层计时包含本次重叠解析/拨号窗口，不能全部当成远端socket耗时。审计、DNS、connect期间并行写控制回复时，写失败先标记为`tcp_relay`。嵌套错误保留最内层阶段，原因通过`root_cause()`读取。
+
+逐次尝试另汇总为`event=target_connect_attempt_summary`，只含地址族、固定结果类别、次数、耗时总和与最大值；daemon每5秒及退出时输出，锁外打印。此耗时包含全局许可排队；`abandoned`也包括竞速落选及父任务取消，不能算作远端连接失败。不记录目标域名/IP、账号或原始错误文本。
 
 TCP 建立后没有收到任何 SSR 字节就 EOF，返回 `EmptyInput`，分类为正常关闭而非混淆协议失败。合法 PROXY 头不算 SSR 输入，之后零 SSR 字节 EOF 同样处理。已经收到至少一个 SSR 字节后仍执行原完整性校验，半条混淆记录不能走零输入关闭分支；缺少或非法 PROXY 头仍由原 PROXY 解析器处理。
 
