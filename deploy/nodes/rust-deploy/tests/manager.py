@@ -69,13 +69,28 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def process_stopped(probe):
+    try:
+        fields = (Path('/proc') / str(probe['pid']) / 'stat').read_text().split(') ', 1)[1].split()
+        return fields[19] != probe['starttime'] or fields[0] == 'Z'
+    except FileNotFoundError:
+        return True
+
+
 class Probe:
     def check(self, name, condition=True, **evidence):
         require(condition, name)
 
 
 WRAPPER = r'''
-timeout() { python3 "$SR_MANAGER_BACKEND" "$@"; }
+timeout() {
+    if [[ ${SR_MANAGER_SLOW_QUERY-} == 1 ]]; then
+        local -a original=("$@") options=()
+        if [[ ${1-} == --foreground ]]; then options+=("$1"); shift; fi
+        options+=("$1" "$2")
+        command timeout "${options[@]}" python3 "$SR_MANAGER_BACKEND" "${original[@]}"
+    else python3 "$SR_MANAGER_BACKEND" "$@"; fi
+}
 curl() { python3 "$SR_MANAGER_BACKEND" curl "$@"; }
 sha256sum() {
     if [[ ${SR_MANAGER_SLOW_DIGEST-} == 1 && ${2-} == /etc/jznode-rust/901/config.json ]]; then
@@ -96,14 +111,26 @@ def done(value='',code=0):
     path.write_text(json.dumps(state))
     if value: print(value)
     sys.exit(code)
-if args[0]=='blocked-digest':
+def blocked_probe():
     signal.signal(signal.SIGTERM,signal.SIG_IGN)
     signal.signal(signal.SIGINT,signal.SIG_IGN)
     process=pathlib.Path('/proc/self/stat').read_text().split(') ',1)[1].split()
     probe={'pid':os.getpid(),'starttime':process[19],'pgid':os.getpgrp(),
-           'ignores_term':signal.getsignal(signal.SIGTERM)==signal.SIG_IGN}
+           'ignores_term':signal.getsignal(signal.SIGTERM)==signal.SIG_IGN,
+           'timeout_ancestors':[]}
+    parent=int(process[1])
+    while parent>1:
+        directory=pathlib.Path('/proc')/str(parent)
+        status=(directory/'stat').read_text().split(') ',1)[1].split()
+        command=(directory/'cmdline').read_bytes().decode().rstrip('\0').split('\0')
+        if command and pathlib.Path(command[0]).name=='timeout':
+            probe['timeout_ancestors'].append({'pid':parent,'pgid':int(status[2]),
+                                              'starttime':status[19],'command':command})
+            if '--menu-snapshot' in command: break
+        parent=int(status[1])
     pathlib.Path(os.environ['SR_MANAGER_PROBE']).write_text(json.dumps(probe))
     while True: time.sleep(1)
+if args[0]=='blocked-digest': blocked_probe()
 if args[0]=='curl':
     url=args[-1]
     out=pathlib.Path(args[args.index('--output')+1])
@@ -139,11 +166,15 @@ if args[0]=='install':
                                   stderr=subprocess.PIPE,check=False,timeout=10)
             if result.returncode: done('synthetic_registration_failed',result.returncode)
     done('synthetic_installer_reached')
+if args[0]=='--foreground': args=args[1:]
 assert args[0]=='--kill-after=2s' and args[1].endswith('s')
 budget=int(args[1][:-1])
 args=args[2:]
 command=args.pop(0)
 if command=='systemctl':
+    if (os.environ.get('SR_MANAGER_SLOW_QUERY')=='1' and
+        args==['show','--property=FragmentPath','--value','jznode-rust-901.service']):
+        blocked_probe()
     if args==['daemon-reload']:
         if state.pop('reload_fail_once',False): done(code=1)
         done()
@@ -313,6 +344,50 @@ class Harness:
                 and COMMAND.read_bytes() == (self.output / 'manager-next.sh').read_bytes()
                 and (REGISTRY / 'managed').read_text().splitlines() == ['srnodes-manager-v1', sha(COMMAND)]
                 and stat.S_IMODE(COMMAND.stat().st_mode) == 0o700)
+
+    def readonly_timeout_probe(self, kind):
+        probe_path = self.output / ('slow-' + kind + '-probe.json')
+        flag = 'SR_MANAGER_SLOW_DIGEST' if kind == 'digest' else 'SR_MANAGER_SLOW_QUERY'
+        environment = dict(self.env, **{flag: '1', 'SR_MANAGER_PROBE': str(probe_path)})
+        started = time.monotonic()
+        transcript = self.menu([('请输入选项：', b'0\n')], env=environment)
+        elapsed = time.monotonic() - started
+        probe = json.loads(probe_path.read_text())
+        processes = [probe, *probe['timeout_ancestors']]
+        try:
+            stopped = all(process_stopped(item) for item in processes)
+            released = False
+            try:
+                with (CONFIG / 'deploy.lock').open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    released = True
+            except BlockingIOError:
+                pass
+            ancestors = probe['timeout_ancestors']
+            outer = [item for item in ancestors if '--menu-snapshot' in item['command']]
+            inner = [item for item in ancestors if str(self.output / 'backend.py') in item['command']]
+            shared_group = (len(outer) == 1 and outer[0]['pid'] == probe['pgid']
+                            and all(item['pgid'] == probe['pgid'] for item in ancestors))
+            foreground = len(inner) == 1 and '--foreground' in inner[0]['command']
+            key = 'readonly_timeout_probe' if kind == 'digest' else 'readonly_backend_timeout_probe'
+            self.result[key] = {
+                'elapsed_seconds': round(elapsed, 3), 'term_ignored': probe['ignores_term'],
+                'processes_stopped': stopped, 'deployment_lock_released': released,
+                'real_gnu_timeout': True, 'shared_process_group': shared_group,
+                'inner_timeout_foreground': foreground, 'probe': probe_path.name}
+            self.check('real_timeout_kills_term_ignoring_' + kind + '_and_releases_lock',
+                       stopped and released and probe['ignores_term'] and shared_group
+                       and (kind == 'digest' or foreground)
+                       and 3 <= elapsed < 7 and '查询超时或失败' in transcript)
+        finally:
+            # A regressed process-group boundary must not leak the test probe.
+            # Only terminate the exact PID/starttime identities recorded above.
+            for item in processes:
+                if not process_stopped(item):
+                    try:
+                        os.kill(item['pid'], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     def menu(self, steps, interrupt=None, expected=0, env=None):
         self.menu_count += 1
@@ -522,29 +597,18 @@ class Harness:
         self.check('overview_shared_query_budget', elapsed < 7
                    and ('其余节点或状态尚未读取' in transcript or '查询超时或失败' in transcript))
         self.patch_state(slow_queries=False)
-        probe_path = self.output / 'slow-digest-probe.json'
-        environment = dict(self.env, SR_MANAGER_SLOW_DIGEST='1', SR_MANAGER_PROBE=str(probe_path))
-        started = time.monotonic()
-        transcript = self.menu([('请输入选项：', b'0\n')], env=environment)
-        elapsed = time.monotonic() - started
-        probe = json.loads(probe_path.read_text())
-        require(probe['ignores_term'], 'slow_digest_probe_must_ignore_term')
-        process = Path('/proc') / str(probe['pid']) / 'stat'
-        try:
-            fields = process.read_text().split(') ', 1)[1].split()
-            stopped = fields[19] != probe['starttime'] or fields[0] == 'Z'
-        except FileNotFoundError:
-            stopped = True
-        with (CONFIG / 'deploy.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.result['readonly_timeout_probe'] = {
-            'elapsed_seconds': round(elapsed, 3), 'term_ignored': probe['ignores_term'],
-            'process_stopped': stopped, 'deployment_lock_released': True,
-            'real_gnu_timeout': True, 'probe': probe_path.name}
-        self.check('real_timeout_kills_term_ignoring_digest_and_releases_lock',
-                   stopped and 3 <= elapsed < 7 and '查询超时或失败' in transcript)
+        self.readonly_timeout_probe('digest')
+        self.readonly_timeout_probe('backend')
         self.check('program_health_status', '健康检查通过' in self.execute(['状态', '901']))
-        self.execute(['停止', '901'])
+        before_calls = len(self.calls.read_text().splitlines())
+        self.env['readonly_query'] = '1'
+        try:
+            self.execute(['停止', '901'])
+        finally:
+            self.env.pop('readonly_query')
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
+        self.check('write_timeout_not_changed_by_inherited_readonly_flag',
+                   calls and all('--foreground' not in call for call in calls))
         self.check('program_stop_only_selected', self.state_value('901') == 'inactive' and self.state_value('902') == 'active')
         self.execute(['启动', '901'])
         self.execute(['重启', '901'])

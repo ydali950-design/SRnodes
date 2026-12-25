@@ -3,9 +3,11 @@
 set +x
 set -Eeuo pipefail
 umask 077
+readonly_query=0
 if [[ $# == 2 && ( $1 == --menu-snapshot || $1 == --node-details ) ]]; then
     # Keep the complete read-only subtree within the outer timeout/KILL group,
     # even when a metadata or digest process refuses graceful termination.
+    readonly_query=1
     trap '' INT TERM
 fi
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -47,13 +49,17 @@ private_file() { safe_file "$1" && [[ $(stat -c '%a' -- "$1") == 600 ]]; }
 private_dir() { safe_chain "$1" && [[ $(stat -c '%a' -- "$1") == 700 ]]; }
 bounded() {
     local budget=$1 remaining
+    local -a timeout_options=()
     shift
     if [[ -n ${query_deadline-} ]]; then
         remaining=$((query_deadline - SECONDS))
         (( remaining > 0 )) || return 124
         if (( ${budget%s} > remaining )); then budget=${remaining}s; fi
     fi
-    timeout --kill-after=2s "$budget" "$@" </dev/null
+    # The outer read-only deadline owns the process group and its final KILL.
+    # A nested timeout must not move backend queries into another group.
+    if [[ $readonly_query == 1 ]]; then timeout_options+=(--foreground); fi
+    timeout "${timeout_options[@]}" --kill-after=2s "$budget" "$@" </dev/null
 }
 manager_version=v0.1.4
 paint() {
