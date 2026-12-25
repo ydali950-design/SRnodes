@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+mod diagnostics;
 mod manager;
 mod reports;
 pub use manager::ListenerManager;
@@ -293,6 +294,7 @@ pub async fn run(
     updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut health_ticks = tokio::time::interval(Duration::from_secs(1));
     health_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut diagnostic_ticks = diagnostics::interval();
     let mut fetches = JoinSet::new();
     let mut reports = JoinSet::new();
     let outcome = async {
@@ -329,6 +331,7 @@ pub async fn run(
                         shutting_down:false,
                     })?;
                 }
+                _ = diagnostic_ticks.tick() => state.manager.flush_diagnostics(),
                 _ = updates.tick(), if fetches.is_empty() => {
                     fetches.spawn(fetch(api.clone(), cancel.clone()));
                 }
@@ -348,6 +351,9 @@ pub async fn run(
     let stop = state.manager.stop_all().await;
     services.tasks.close();
     let drain = tokio::time::timeout(Duration::from_secs(5), services.tasks.wait()).await;
+    // A completed drain includes the final cancellation/connection outcomes.
+    // Emit the remaining buckets even if no later connection produces an event.
+    state.manager.flush_diagnostics();
     while fetches.join_next().await.is_some() {}
     // Existing submissions have their own 10s bound and finish once. Cancelling
     // a task before its first poll must not silently lose a captured batch.

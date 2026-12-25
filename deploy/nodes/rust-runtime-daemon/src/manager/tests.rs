@@ -563,6 +563,68 @@ async fn shutdown_tracks_accepted_connection_until_cancellation_and_returns_perm
 }
 
 #[tokio::test]
+async fn stopped_connections_from_all_listeners_remain_in_the_final_summary() {
+    struct CancelledDriver;
+    impl TransportDriver for CancelledDriver {
+        fn tcp(
+            &self,
+            stream: TcpStream,
+            _peer: SocketAddr,
+            view: Arc<ListenerView>,
+            _services: Arc<Services>,
+        ) -> DriverFuture {
+            Box::pin(async move {
+                let _stream = stream;
+                view.cancel.cancelled().await;
+                Err(TransportError::Cancelled
+                    .at(ConnectionStage::TcpRelay, Duration::from_millis(11)))
+            })
+        }
+
+        fn udp(
+            &self,
+            socket: Arc<UdpSocket>,
+            views: watch::Receiver<Arc<ListenerView>>,
+            services: Arc<Services>,
+            cancel: CancellationToken,
+        ) -> DriverFuture {
+            Driver.udp(socket, views, services, cancel)
+        }
+    }
+
+    let services = services();
+    let config = config();
+    let mut registry = AccountRegistry::new().unwrap();
+    let mut manager = ListenerManager::new(Arc::new(CancelledDriver));
+    let isolated_manager = ListenerManager::new(Arc::new(Driver));
+    let [first, second] = free_ports();
+    let plan = manager
+        .prepare(
+            snapshot(json!([user(7, first, 0), user(8, second, 0)]), -1),
+            audit(),
+            &config,
+            &services,
+        )
+        .unwrap();
+    manager
+        .publish(plan, &mut registry, &services)
+        .await
+        .unwrap();
+    let _first = accepted_connection(first, &services).await;
+    let _second = accepted_connection(second, &services).await;
+    assert!(manager.diagnostics.take().is_empty());
+    manager.stop_all().await.unwrap();
+    services.tasks.close();
+    services.tasks.wait().await;
+    assert_eq!(services.tcp_slots.available_permits(), 4);
+    assert!(isolated_manager.diagnostics.take().is_empty());
+    let summaries = manager.diagnostics.take();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].to_string(), "event=connection_summary stage=tcp_relay outcome=cancelled count=2 timed_count=2 elapsed_ms_total=22 elapsed_ms_max=11 reason=transport_cancelled");
+    assert!(manager.diagnostics.take().is_empty());
+}
+
+#[tokio::test]
 async fn unchanged_refresh_retains_view_lifecycle_and_codec_replay_generation() {
     let services = services();
     let config = config();

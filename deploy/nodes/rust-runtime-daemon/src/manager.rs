@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use jz_node_config::{ListenerConfig, MultiUserMode, NodeSnapshot};
 use jz_node_control::TrafficRequest;
@@ -9,14 +9,14 @@ use jz_node_runtime_host::RuntimeConfig;
 use jz_runtime_core::AccountRegistry;
 use jz_runtime_net::AuditMatcher;
 use jz_runtime_session::ListenerSecurity;
-use jz_runtime_transport::{ListenerView, Services, TransportError};
+use jz_runtime_transport::{ConnectionStage, ListenerView, Services, TransportError};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::{DaemonError, TransportDriver};
+use crate::{diagnostics::ConnectionDiagnostics, DaemonError, TransportDriver};
 
 // Bounds replicated MU credential/policy state, independently of the API's row bound.
 const MAX_CREDENTIAL_BINDINGS: usize = 262_144;
@@ -97,6 +97,7 @@ pub struct ListenerManager {
     slots: BTreeMap<u16, ListenerSlot>,
     next_generation: u64,
     unsubmitted: Option<TrafficRequest>,
+    diagnostics: Arc<ConnectionDiagnostics>,
 }
 impl ListenerManager {
     pub fn new(driver: Arc<dyn TransportDriver>) -> Self {
@@ -105,6 +106,7 @@ impl ListenerManager {
             slots: BTreeMap::new(),
             next_generation: 1,
             unsubmitted: None,
+            diagnostics: Arc::new(ConnectionDiagnostics::default()),
         }
     }
     pub fn len(&self) -> usize {
@@ -112,6 +114,10 @@ impl ListenerManager {
     }
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    pub(crate) fn flush_diagnostics(&self) {
+        self.diagnostics.flush();
     }
 
     pub fn prepare(
@@ -236,7 +242,13 @@ impl ListenerManager {
                 let sockets = entry.sockets.ok_or(DaemonError::ListenerTask)?;
                 self.slots.insert(
                     port,
-                    spawn_slot(sockets, view, services.clone(), self.driver.clone()),
+                    spawn_slot(
+                        sockets,
+                        view,
+                        services.clone(),
+                        self.driver.clone(),
+                        self.diagnostics.clone(),
+                    ),
                 );
             }
         }
@@ -346,6 +358,7 @@ fn spawn_slot(
     view: Arc<ListenerView>,
     services: Arc<Services>,
     driver: Arc<dyn TransportDriver>,
+    diagnostics: Arc<ConnectionDiagnostics>,
 ) -> ListenerSlot {
     let (views, receiver) = watch::channel(view.clone());
     let cancel = CancellationToken::new();
@@ -357,6 +370,7 @@ fn spawn_slot(
             services.clone(),
             driver.clone(),
             cancel.clone(),
+            diagnostics.clone(),
         ));
         tasks.spawn(driver.udp(udp, receiver.clone(), services.clone(), cancel.clone()));
     }
@@ -374,13 +388,14 @@ async fn accept(
     services: Arc<Services>,
     driver: Arc<dyn TransportDriver>,
     cancel: CancellationToken,
+    diagnostics: Arc<ConnectionDiagnostics>,
 ) -> Result<(), TransportError> {
     loop {
         let accepted = tokio::select! { biased; _=cancel.cancelled()=>return Ok(()), result=listener.accept()=>result };
         let (stream, peer) = match accepted {
             Ok(connection) => connection,
             Err(error) => {
-                connection_error("tcp_accept", &TransportError::from(error));
+                diagnostics.record(ConnectionStage::TcpAccept, &TransportError::from(error));
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Ok(()),
@@ -394,14 +409,15 @@ async fn accept(
             continue;
         }
         let Ok(permit) = services.tcp_slots.clone().try_acquire_owned() else {
-            connection_error("tcp_capacity", &TransportError::Limit);
+            diagnostics.record(ConnectionStage::TcpCapacity, &TransportError::Limit);
             continue;
         };
         let operation = driver.tcp(stream, peer, view.clone(), services.clone());
+        let diagnostics = diagnostics.clone();
         let task = view.tasks.track_future(async move {
             let _permit = permit;
             if let Err(error) = operation.await {
-                connection_error("tcp_session", &error);
+                diagnostics.record(ConnectionStage::TcpSession, &error);
             }
         });
         // Registration precedes the final check, so cancel+wait cannot miss a
@@ -411,22 +427,6 @@ async fn accept(
             continue;
         }
         services.tasks.spawn(task);
-    }
-}
-
-fn connection_error(stage: &'static str, error: &TransportError) {
-    static LIMIT: OnceLock<Mutex<(Instant, u64)>> = OnceLock::new();
-    let mut state = LIMIT
-        .get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(1), 0)))
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    state.1 = state.1.saturating_add(1);
-    if state.0.elapsed() >= Duration::from_secs(1) {
-        eprintln!(
-            "event=connection_failures stage={stage} count={} reason={error}",
-            state.1
-        );
-        *state = (Instant::now(), 0);
     }
 }
 
