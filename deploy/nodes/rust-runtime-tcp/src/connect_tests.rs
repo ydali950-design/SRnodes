@@ -5,6 +5,10 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+// Scheduling tests start paused before creating sockets. Tokio 1.55.0 rounds
+// timer deadlines upward to milliseconds relative to TimeSource::start_time;
+// pausing after real socket setup leaves a fractional-tick clock base, so even
+// sleep(0) can advance it. Starting paused preserves exact timing assertions.
 struct Batches(VecDeque<(Instant, Result<Vec<SocketAddr>, RuntimeNetError>)>);
 impl AddressLookup for Batches {
     async fn next(&mut self) -> Option<Result<Vec<SocketAddr>, RuntimeNetError>> {
@@ -107,11 +111,10 @@ async fn slow_dns_does_not_shorten_the_single_address_connection_deadline() {
     assert_eq!(probe.live.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ninth_address_of_single_family_remains_available() {
     let (_registry, context) = setup();
     let (connected, _peer) = sockets().await;
-    tokio::time::pause();
     let mut connected = Some(connected);
     let targets = addresses(16);
     let healthy = targets[8];
@@ -135,11 +138,10 @@ async fn ninth_address_of_single_family_remains_available() {
     assert_eq!(probe.live.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ready_connection_at_rotation_boundary_is_not_discarded() {
     let (_registry, context) = setup();
     let (connected, _peer) = sockets().await;
-    tokio::time::pause();
     let mut connected = Some(connected);
     let targets = addresses(5);
     let first = targets[0];
@@ -261,11 +263,10 @@ async fn sixteen_blackholes_rotate_without_exceeding_four_sockets_or_total_deadl
     assert_eq!(probe.live.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn blackhole_first_address_cannot_delay_a_healthy_second_address() {
     let (_registry, context) = setup();
     let (connected, _peer) = sockets().await;
-    tokio::time::pause();
     let mut connected = Some(connected);
     let probe = Arc::new(Probe::default());
     let targets = addresses(2);
@@ -292,11 +293,10 @@ async fn blackhole_first_address_cannot_delay_a_healthy_second_address() {
     drop(stream);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn late_family_is_polled_and_gets_the_next_slot_ahead_of_queued_first_family() {
     let (_registry, context) = setup();
     let (connected, _peer) = sockets().await;
-    tokio::time::pause();
     let mut connected = Some(connected);
     let healthy: SocketAddr = "[2001:db8::7]:443".parse().unwrap();
     let probe = Arc::new(Probe::default());
@@ -321,11 +321,10 @@ async fn late_family_is_polled_and_gets_the_next_slot_ahead_of_queued_first_fami
     assert_eq!(probe.live.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn late_family_with_four_blackholes_uses_the_first_rotated_slot() {
     let (_registry, context) = setup();
     let (connected, _peer) = sockets().await;
-    tokio::time::pause();
     let mut connected = Some(connected);
     let healthy: SocketAddr = "[2001:db8::9]:443".parse().unwrap();
     let probe = Arc::new(Probe::default());
@@ -351,11 +350,10 @@ async fn late_family_with_four_blackholes_uses_the_first_rotated_slot() {
     assert_eq!(probe.live.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn waiting_dns_family_does_not_rotate_single_live_attempt_and_can_still_succeed() {
     let (_registry, context) = setup();
     let (connected, _peer) = sockets().await;
-    tokio::time::pause();
     let mut connected = Some(connected);
     let healthy: SocketAddr = "[2001:db8::8]:443".parse().unwrap();
     let probe = Arc::new(Probe::default());
@@ -388,11 +386,10 @@ async fn waiting_dns_family_does_not_rotate_single_live_attempt_and_can_still_su
     drop(stream);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn successful_dns_family_does_not_wait_for_later_dns_timeout() {
     let (_registry, context) = setup();
     let (connected, _peer) = sockets().await;
-    tokio::time::pause();
     let mut connected = Some(connected);
     let probe = Arc::new(Probe::default());
     let start = Instant::now();
@@ -433,12 +430,11 @@ async fn failed_ipv6_family_and_healthy_ipv4_family_select_one_payload_destinati
     assert_eq!(context.user.meter.snapshot().unwrap().u, bytes.len() as u64);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn simultaneous_success_drops_loser_without_sending_payload() {
     let (_registry, context) = setup();
     let (first, mut first_peer) = sockets().await;
     let (second, mut second_peer) = sockets().await;
-    tokio::time::pause();
     let mut streams = VecDeque::from([first, second]);
     let probe = Arc::new(Probe::default());
     let start = Instant::now();
