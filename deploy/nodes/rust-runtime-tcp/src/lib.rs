@@ -1,5 +1,6 @@
 //! One bounded SSR TCP connection. Listener admission and task tracking belong
 //! to the caller. No logging, configuration loading or detached tasks.
+mod connect;
 mod queue;
 mod tcp;
 mod udp;
@@ -12,9 +13,11 @@ use std::sync::Arc;
 use jz_node_config::header::{self, ConnectType, ParseResult, TargetHeader};
 use jz_node_relay::TcpDownload;
 use jz_runtime_session::{AuthTime, DecodedTcp, SessionCodec, SessionError, MAX_CONTROL_OUTPUT};
+#[cfg(all(test, target_os = "linux"))]
+use jz_runtime_transport::CONNECT_TIMEOUT;
 use jz_runtime_transport::{
     ConnectionStage, DatagramFactory, ListenerView, Services, SessionContext, TransportError,
-    CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, STREAM_BUFFER,
+    HANDSHAKE_TIMEOUT, STREAM_BUFFER,
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::{tcp::OwnedReadHalf, TcpStream};
@@ -110,20 +113,10 @@ pub async fn run_connection(
     located(ConnectionStage::TcpSetup, async { context.record_alive() }).await?;
     match initial.header.connect_type {
         ConnectType::Tcp => {
-            let targets = located(
-                ConnectionStage::TargetDns,
-                context.guard(while_writing(
-                    context.targets(&initial.header, false),
-                    &mut output,
-                    &mut client_write,
-                    Some(&context),
-                )),
-            )
-            .await?;
             let target = located(
                 ConnectionStage::TargetConnect,
                 context.guard(while_writing(
-                    connect(&context, targets),
+                    connect::target(&context, &initial.header),
                     &mut output,
                     &mut client_write,
                     Some(&context),
@@ -310,32 +303,12 @@ async fn while_writing<T>(
     }
 }
 
+#[cfg(test)]
 async fn connect(
     context: &SessionContext,
     targets: Vec<SocketAddr>,
 ) -> Result<TcpStream, TransportError> {
-    located(
-        ConnectionStage::TargetConnect,
-        context.guard(async {
-            tokio::time::timeout(CONNECT_TIMEOUT, async {
-                let mut last = TransportError::Policy;
-                for target in targets {
-                    context.ensure_active()?;
-                    match context.account.connect_tcp(target).await {
-                        Ok(stream) => {
-                            stream.set_nodelay(true)?;
-                            return Ok(stream);
-                        }
-                        Err(error) => last = error.into(),
-                    }
-                }
-                Err(last)
-            })
-            .await
-            .map_err(|_| TransportError::Timeout)?
-        }),
-    )
-    .await
+    connect::resolved(context, targets).await
 }
 
 async fn located<T>(

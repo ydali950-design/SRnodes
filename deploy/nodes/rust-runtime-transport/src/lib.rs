@@ -16,7 +16,9 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+mod connect_diagnostic;
 mod diagnostic;
+pub use connect_diagnostic::{ConnectAttemptOutcome, ConnectAttemptSummary, ConnectDiagnostics};
 pub use diagnostic::{ConnectionOutcome, ConnectionStage};
 
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -97,12 +99,15 @@ impl RuntimeClock {
 }
 
 pub struct Services {
+    pub connect_diagnostics: ConnectDiagnostics,
     /// Unauthenticated forwarding metadata; enabled only by explicit node configuration.
     pub proxy_protocol: bool,
     pub resolver: DnsResolver,
     pub events: EventBook,
     pub clock: RuntimeClock,
     pub tcp_slots: Arc<Semaphore>,
+    /// Bounds unfinished target sockets across all accepted TCP sessions.
+    pub tcp_dial_slots: Arc<Semaphore>,
     pub udp_slots: Arc<Semaphore>,
     pub udp_session_slots: Arc<Semaphore>,
     pub tasks: TaskTracker,
@@ -117,11 +122,13 @@ impl Services {
             return Err(TransportError::Limit);
         }
         Ok(Self {
+            connect_diagnostics: ConnectDiagnostics::default(),
             proxy_protocol: false,
             resolver,
             events: EventBook::default(),
             clock: RuntimeClock::default(),
             tcp_slots: Arc::new(Semaphore::new(max_tcp)),
+            tcp_dial_slots: Arc::new(Semaphore::new(max_tcp)),
             udp_slots: Arc::new(Semaphore::new(max_udp)),
             udp_session_slots: Arc::new(Semaphore::new(max_udp)),
             tasks: TaskTracker::new(),
@@ -344,6 +351,13 @@ impl SessionContext {
             }
         })
         .await
+    }
+    /// Every TCP address, including late DNS results, is checked immediately
+    /// before its authenticated socket operation is admitted.
+    pub fn allow_tcp_target(&self, target: SocketAddr) -> Result<bool, TransportError> {
+        self.ensure_active()?;
+        Ok(self.view.config.policy.allows_tcp(self.peer.ip(), target)
+            && self.user.config.policy.allows_tcp(self.peer.ip(), target))
     }
     /// Upload throttles actual client wire reads; download throttles target reads.
     /// These debts never become accounting counters.

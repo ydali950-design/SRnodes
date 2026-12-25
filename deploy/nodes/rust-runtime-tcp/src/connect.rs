@@ -1,0 +1,286 @@
+//! TCP-only streaming resolution and bounded staggered connection attempts.
+use std::collections::VecDeque;
+use std::future::{pending, poll_fn, Future};
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use jz_node_config::header::TargetHeader;
+use jz_runtime_net::{RuntimeNetError, TcpLookup};
+use jz_runtime_transport::{
+    ConnectAttemptOutcome, ConnectDiagnostics, ConnectionStage, SessionContext, TransportError,
+    CONNECT_TIMEOUT,
+};
+use tokio::net::TcpStream;
+use tokio::time::Instant;
+
+const STAGGER: Duration = Duration::from_millis(250);
+const ROTATE_AFTER: Duration = Duration::from_secs(3);
+const MAX_IN_FLIGHT: usize = 4;
+const MAX_ADDRESSES: usize = 32;
+
+type Dial<'a> = Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + 'a>>;
+
+// Test seams exercise scheduling/cancellation without relying on WAN failures.
+trait AddressLookup {
+    fn next(
+        &mut self,
+    ) -> impl Future<Output = Option<Result<Vec<SocketAddr>, RuntimeNetError>>> + Send;
+}
+impl AddressLookup for TcpLookup {
+    async fn next(&mut self) -> Option<Result<Vec<SocketAddr>, RuntimeNetError>> {
+        TcpLookup::next(self).await
+    }
+}
+
+struct Attempt<'a> {
+    future: Dial<'a>,
+    started: Instant,
+    ipv6: bool,
+    diagnostics: Option<&'a ConnectDiagnostics>,
+}
+impl Attempt<'_> {
+    fn finish(&mut self, outcome: ConnectAttemptOutcome) {
+        if let Some(diagnostics) = self.diagnostics.take() {
+            diagnostics.record(self.ipv6, outcome, self.started.elapsed());
+        }
+    }
+}
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        // Includes losing races and parent cancellation. No task/socket is detached.
+        self.finish(ConnectAttemptOutcome::Abandoned);
+    }
+}
+
+fn poll_attempts(
+    attempts: &mut [Attempt<'_>],
+    cx: &mut Context<'_>,
+) -> Poll<(usize, io::Result<TcpStream>)> {
+    for (index, attempt) in attempts.iter_mut().enumerate() {
+        if let Poll::Ready(result) = attempt.future.as_mut().poll(cx) {
+            return Poll::Ready((index, result));
+        }
+    }
+    Poll::Pending
+}
+
+pub(super) async fn target(
+    context: &SessionContext,
+    header: &TargetHeader,
+) -> Result<TcpStream, TransportError> {
+    let dns_started = Instant::now();
+    context.ensure_active()?;
+    let lookup = context
+        .services
+        .resolver
+        .tcp_lookup(&header.address, header.port, &context.view.cancel)
+        .map_err(|error| {
+            TransportError::from(error).at(ConnectionStage::TargetDns, dns_started.elapsed())
+        })?;
+    run(context, lookup, dns_started).await
+}
+
+#[cfg(test)]
+pub(super) async fn resolved(
+    context: &SessionContext,
+    addresses: Vec<SocketAddr>,
+) -> Result<TcpStream, TransportError> {
+    run(
+        context,
+        TcpLookup::from_addresses(addresses),
+        Instant::now(),
+    )
+    .await
+}
+
+async fn run(
+    context: &SessionContext,
+    lookup: TcpLookup,
+    started: Instant,
+) -> Result<TcpStream, TransportError> {
+    let mut dial_started = None;
+    let result = context
+        .guard(schedule(
+            context,
+            lookup,
+            started,
+            &mut dial_started,
+            |address| Box::pin(context.account.connect_tcp(address)),
+        ))
+        .await;
+    result.map_err(|error| match dial_started {
+        Some(started) => error.at(ConnectionStage::TargetConnect, started.elapsed()),
+        None => error.at(ConnectionStage::TargetDns, started.elapsed()),
+    })
+}
+
+#[cfg(test)]
+async fn race<'a>(
+    context: &'a SessionContext,
+    lookup: impl AddressLookup,
+    started: Instant,
+    dial: impl FnMut(SocketAddr) -> Dial<'a>,
+) -> Result<TcpStream, TransportError> {
+    schedule(context, lookup, started, &mut None, dial).await
+}
+
+async fn schedule<'a>(
+    context: &'a SessionContext,
+    mut lookup: impl AddressLookup,
+    started: Instant,
+    dial_started: &mut Option<Instant>,
+    mut dial: impl FnMut(SocketAddr) -> Dial<'a>,
+) -> Result<TcpStream, TransportError> {
+    let mut deadline = None;
+    let mut next_start = started;
+    let mut queued = VecDeque::new();
+    let mut seen = Vec::new();
+    let mut attempts: Vec<Attempt<'a>> = Vec::new();
+    let mut dns_done = false;
+    let mut last_dns = None;
+    let mut attempted = false;
+    let mut last_family = None;
+    let mut denied = false;
+    let mut last = TransportError::Policy;
+    let mut completed: Option<(usize, io::Result<TcpStream>)> = None;
+    loop {
+        context.ensure_active()?;
+        let now = Instant::now();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            for attempt in &mut attempts {
+                attempt.finish(ConnectAttemptOutcome::TimedOut);
+            }
+            return Err(TransportError::Timeout);
+        }
+        if let Some((index, result)) = completed.take() {
+            let mut attempt: Attempt<'a> = attempts.remove(index);
+            match result {
+                Ok(stream) => {
+                    context.ensure_active()?;
+                    stream.set_nodelay(true)?;
+                    attempt.finish(ConnectAttemptOutcome::Connected);
+                    return Ok(stream);
+                }
+                Err(error) => {
+                    attempt.finish(ConnectAttemptOutcome::Io(error.kind()));
+                    last = error.into();
+                    next_start = now;
+                }
+            }
+        }
+        // Only displace slow sockets when another approved address is waiting.
+        // A single address, or the final live group, keeps the full ten-second budget.
+        if !queued.is_empty() {
+            // A wakeup at the rotation boundary may also have made a socket
+            // successful. Poll it before discarding any slow attempt.
+            completed = poll_fn(|cx| {
+                Poll::Ready(match poll_attempts(&mut attempts, cx) {
+                    Poll::Ready(result) => Some(result),
+                    Poll::Pending => None,
+                })
+            })
+            .await;
+            if completed.is_some() {
+                continue;
+            }
+            let mut index = 0;
+            while index < attempts.len() {
+                if now.duration_since(attempts[index].started) >= ROTATE_AFTER {
+                    let mut attempt = attempts.remove(index);
+                    attempt.finish(ConnectAttemptOutcome::TimedOut);
+                    last = TransportError::Timeout;
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        if !queued.is_empty()
+            && attempts.len() < MAX_IN_FLIGHT
+            && (attempts.is_empty() || now >= next_start)
+        {
+            let index = queued
+                .iter()
+                .position(|address: &SocketAddr| Some(address.is_ipv6()) != last_family)
+                .unwrap_or(0);
+            let address = queued.remove(index).ok_or(TransportError::State)?;
+            // Recheck both ACL and account immediately before each socket operation.
+            if !context.allow_tcp_target(address)? {
+                denied = true;
+                continue;
+            }
+            let operation = dial(address);
+            let future = Box::pin(async move {
+                let _permit = context
+                    .services
+                    .tcp_dial_slots
+                    .acquire()
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::Other))?;
+                context.account.ensure_active()?;
+                operation.await
+            });
+            attempts.push(Attempt {
+                future,
+                started: now,
+                ipv6: address.is_ipv6(),
+                diagnostics: Some(&context.services.connect_diagnostics),
+            });
+            // DNS owns its separate five-second bound. A late first DNS answer
+            // never consumes the single-address ten-second connection budget.
+            deadline.get_or_insert(now + CONNECT_TIMEOUT);
+            dial_started.get_or_insert(now);
+            attempted = true;
+            last_family = Some(address.is_ipv6());
+            next_start = now + STAGGER;
+        }
+        if dns_done && queued.is_empty() && attempts.is_empty() {
+            return Err(if attempted {
+                last
+            } else if denied {
+                TransportError::Policy
+            } else {
+                last_dns
+                    .unwrap_or(TransportError::Policy)
+                    .at(ConnectionStage::TargetDns, started.elapsed())
+            });
+        }
+        let mut wake = deadline;
+        if !queued.is_empty() {
+            if attempts.len() < MAX_IN_FLIGHT {
+                wake = Some(wake.map_or(next_start, |wake| wake.min(next_start)));
+            }
+            for attempt in &attempts {
+                let rotate = attempt.started + ROTATE_AFTER;
+                wake = Some(wake.map_or(rotate, |wake| wake.min(rotate)));
+            }
+        }
+        tokio::select! {
+            biased;
+            result = poll_fn(|cx| poll_attempts(&mut attempts, cx)), if !attempts.is_empty() => {
+                completed = Some(result);
+            }
+            batch = lookup.next(), if !dns_done => {
+                match batch {
+                    None => dns_done = true,
+                    Some(Err(error)) => last_dns = Some(error.into()),
+                    Some(Ok(addresses)) => {
+                        for address in addresses {
+                            if seen.contains(&address) || seen.len() >= MAX_ADDRESSES { continue; }
+                            seen.push(address);
+                            if context.allow_tcp_target(address)? { queued.push_back(address); }
+                            else { denied = true; }
+                        }
+                    }
+                }
+            }
+            _ = async { if let Some(wake) = wake { tokio::time::sleep_until(wake).await } else { pending::<()>().await } } => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "connect_tests.rs"]
+mod tests;

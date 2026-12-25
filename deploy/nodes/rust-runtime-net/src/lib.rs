@@ -8,7 +8,7 @@ pub mod proxy_protocol;
 mod rate;
 
 pub use audit::AuditMatcher;
-pub use dns::DnsResolver;
+pub use dns::{DnsResolver, TcpLookup};
 pub use rate::TcpRateLimiter;
 
 /// Fixed categories only: never stores names, addresses, patterns or payloads.

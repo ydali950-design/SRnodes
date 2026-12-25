@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-fn setup() -> (AccountRegistry, SessionContext) {
+pub(super) fn setup() -> (AccountRegistry, SessionContext) {
     setup_mode(false)
 }
 

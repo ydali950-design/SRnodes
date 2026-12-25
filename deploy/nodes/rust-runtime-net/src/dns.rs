@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +19,51 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESULTS: usize = 16;
 const MAX_CONCURRENT: usize = 64;
 
+type FamilyLookup = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, RuntimeNetError>> + Send>>;
+
+/// A caller-polled TCP lookup: neither family waits for the other, and dropping
+/// the lookup cancels its outstanding work. UDP keeps its existing resolve path.
+pub struct TcpLookup {
+    ready: Option<Vec<SocketAddr>>,
+    first: Option<FamilyLookup>,
+    second: Option<FamilyLookup>,
+}
+
+impl TcpLookup {
+    /// Already-resolved addresses still pass transport ACLs before dialing.
+    pub fn from_addresses(addresses: Vec<SocketAddr>) -> Self {
+        Self {
+            ready: Some(addresses.into_iter().take(MAX_RESULTS).collect()),
+            first: None,
+            second: None,
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Result<Vec<SocketAddr>, RuntimeNetError>> {
+        if let Some(ready) = self.ready.take() {
+            return Some(Ok(ready));
+        }
+        match (&mut self.first, &mut self.second) {
+            (Some(first), Some(second)) => tokio::select! {
+                biased;
+                result = first => { self.first = None; Some(result) }
+                result = second => { self.second = None; Some(result) }
+            },
+            (Some(first), None) => {
+                let result = first.await;
+                self.first = None;
+                Some(result)
+            }
+            (None, Some(second)) => {
+                let result = second.await;
+                self.second = None;
+                Some(result)
+            }
+            (None, None) => None,
+        }
+    }
+}
+
 /// Clones share the resolver, bounded cache and admission semaphore.
 #[derive(Clone)]
 pub struct DnsResolver {
@@ -26,6 +73,105 @@ pub struct DnsResolver {
 }
 
 impl DnsResolver {
+    /// TCP consumes both address families as they complete. Hosts remains
+    /// authoritative across families; no network query supplements a hosts hit.
+    pub fn tcp_lookup(
+        &self,
+        target: &TargetAddress,
+        port: u16,
+        cancel: &CancellationToken,
+    ) -> Result<TcpLookup, RuntimeNetError> {
+        if cancel.is_cancelled() {
+            return Err(RuntimeNetError::Cancelled);
+        }
+        if port == 0 {
+            return Err(RuntimeNetError::DnsInvalid);
+        }
+        let host = match target {
+            TargetAddress::Ip(ip) => {
+                return Ok(TcpLookup::from_addresses(vec![SocketAddr::new(*ip, port)]));
+            }
+            TargetAddress::Domain(host) => host,
+        };
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(TcpLookup::from_addresses(vec![SocketAddr::new(ip, port)]));
+        }
+        let name = exact_name(host)?;
+        let types = if self.resolver.options().ip_strategy == LookupIpStrategy::Ipv6thenIpv4 {
+            [RecordType::AAAA, RecordType::A]
+        } else {
+            [RecordType::A, RecordType::AAAA]
+        };
+        let mut hosts = Vec::new();
+        for record_type in types {
+            if let Some(response) = self
+                .hosts
+                .lookup_static_host(&Query::query(name.clone(), record_type))
+            {
+                hosts.extend(bounded_addresses(
+                    response
+                        .answers()
+                        .iter()
+                        .filter_map(|record| record.data.ip_addr()),
+                    port,
+                ));
+            }
+        }
+        if !hosts.is_empty() {
+            // Unlike the UDP path, TCP may try both hosts families. Each keeps
+            // its original 16-address bound; the dialer fairly schedules both.
+            return Ok(TcpLookup {
+                ready: Some(hosts),
+                first: None,
+                second: None,
+            });
+        }
+        let deadline = tokio::time::Instant::now() + TOTAL_TIMEOUT;
+        let family = |record_type| {
+            let resolver = self.resolver.clone();
+            let permits = self.permits.clone();
+            let name = name.clone();
+            let cancel = cancel.clone();
+            Box::pin(async move {
+                let lookup = async {
+                    let _permit = permits
+                        .acquire()
+                        .await
+                        .map_err(|_| RuntimeNetError::DnsFailed)?;
+                    let response = resolver
+                        .lookup(name, record_type)
+                        .await
+                        .map_err(|_| RuntimeNetError::DnsFailed)?;
+                    let addresses = bounded_addresses(
+                        response
+                            .answers()
+                            .iter()
+                            .filter_map(|record| record.data.ip_addr()),
+                        port,
+                    );
+                    if addresses.is_empty() {
+                        Err(RuntimeNetError::DnsFailed)
+                    } else {
+                        Ok(addresses)
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(RuntimeNetError::Cancelled),
+                    result = tokio::time::timeout_at(deadline, lookup) => {
+                        if cancel.is_cancelled() { Err(RuntimeNetError::Cancelled) }
+                        else { result.map_err(|_| RuntimeNetError::Timeout)? }
+                    }
+                }
+            }) as FamilyLookup
+        };
+        Ok(TcpLookup {
+            ready: None,
+            first: Some(family(types[0])),
+            second: Some(family(types[1])),
+        })
+    }
+
     pub fn new(servers: [IpAddr; 2]) -> Result<Self, RuntimeNetError> {
         Self::with_server_addresses(servers.map(|ip| SocketAddr::new(ip, 53)))
     }

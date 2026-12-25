@@ -14,6 +14,9 @@ enum Answer {
     V6,
     Many,
     Silent,
+    V4SilentV6,
+    V6SilentV4,
+    Both,
 }
 
 struct Fixture {
@@ -45,6 +48,12 @@ impl Fixture {
                 if matches!(answer, Answer::Silent) {
                     continue;
                 }
+                if matches!(
+                    (answer, query.query_type()),
+                    (Answer::V4SilentV6, RecordType::AAAA) | (Answer::V6SilentV4, RecordType::A)
+                ) {
+                    continue;
+                }
                 let mut response = Message::response(request.metadata.id, request.metadata.op_code);
                 response.metadata.authoritative = true;
                 response.metadata.recursion_available = true;
@@ -52,14 +61,14 @@ impl Fixture {
                 response.edns = request.edns.clone();
                 response.add_query(query.clone());
                 match (answer, query.query_type()) {
-                    (Answer::V4, RecordType::A) => {
+                    (Answer::V4 | Answer::V4SilentV6 | Answer::Both, RecordType::A) => {
                         response.add_answer(Record::from_rdata(
                             query.name().clone(),
                             3600,
                             RData::A(A(Ipv4Addr::new(192, 0, 2, 7))),
                         ));
                     }
-                    (Answer::V6, RecordType::AAAA) => {
+                    (Answer::V6 | Answer::V6SilentV4 | Answer::Both, RecordType::AAAA) => {
                         response.add_answer(Record::from_rdata(
                             query.name().clone(),
                             3600,
@@ -107,6 +116,142 @@ fn set_hosts(resolver: &mut DnsResolver, hosts: Hosts) {
     let hosts = Arc::new(hosts);
     resolver.resolver.set_hosts(hosts.clone());
     resolver.hosts = hosts;
+}
+
+#[tokio::test]
+async fn tcp_first_family_progresses_while_other_dns_family_is_silent() {
+    for (answer, expected_ipv6) in [(Answer::V4SilentV6, false), (Answer::V6SilentV4, true)] {
+        let fixture = Fixture::start(answer).await;
+        // Prefer the silent family to prove preference cannot block the healthy one.
+        let resolver = fixture.resolver_with_ipv6(!expected_ipv6);
+        let cancel = CancellationToken::new();
+        let mut lookup = resolver
+            .tcp_lookup(
+                &TargetAddress::Domain("tcp-fast-family.example".into()),
+                443,
+                &cancel,
+            )
+            .unwrap();
+        let addresses = tokio::time::timeout(Duration::from_secs(1), lookup.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(addresses.len(), 1);
+        assert_eq!(addresses[0].is_ipv6(), expected_ipv6);
+        let seen = fixture.seen.lock().unwrap();
+        assert!(seen.iter().any(|(_, kind)| *kind == RecordType::A));
+        assert!(seen.iter().any(|(_, kind)| *kind == RecordType::AAAA));
+        drop(seen);
+        drop(lookup);
+        assert_eq!(resolver.permits.available_permits(), MAX_CONCURRENT);
+    }
+}
+
+#[tokio::test]
+async fn tcp_yields_both_families_and_shares_the_existing_dns_cache() {
+    let fixture = Fixture::start(Answer::Both).await;
+    let resolver = fixture.resolver();
+    let cancel = CancellationToken::new();
+    let target = TargetAddress::Domain("tcp-shared-cache.example".into());
+    let mut lookup = resolver.tcp_lookup(&target, 443, &cancel).unwrap();
+    let mut addresses = Vec::new();
+    while let Some(batch) = lookup.next().await {
+        addresses.extend(batch.unwrap());
+    }
+    assert_eq!(addresses.len(), 2);
+    assert!(addresses.iter().any(SocketAddr::is_ipv4));
+    assert!(addresses.iter().any(SocketAddr::is_ipv6));
+    let queries = fixture.seen.lock().unwrap().len();
+    assert_eq!(queries, 2);
+    // The unchanged UDP resolver uses the A record from this same resolver/cache.
+    assert!(resolver
+        .resolve(&target, 443, &cancel)
+        .await
+        .unwrap()
+        .iter()
+        .all(SocketAddr::is_ipv4));
+    assert_eq!(fixture.seen.lock().unwrap().len(), queries);
+}
+
+#[tokio::test]
+async fn tcp_single_family_retains_all_sixteen_unique_dns_results() {
+    let fixture = Fixture::start(Answer::Many).await;
+    let resolver = fixture.resolver();
+    let mut lookup = resolver
+        .tcp_lookup(
+            &TargetAddress::Domain("tcp-many.example".into()),
+            443,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let mut addresses = Vec::new();
+    while let Some(batch) = lookup.next().await {
+        if let Ok(batch) = batch {
+            addresses.extend(batch);
+        }
+    }
+    assert_eq!(addresses.len(), MAX_RESULTS);
+    assert!(addresses.iter().all(SocketAddr::is_ipv4));
+}
+
+#[tokio::test]
+async fn tcp_hosts_are_authoritative_and_numeric_targets_do_not_query_dns() {
+    let fixture = Fixture::start(Answer::Both).await;
+    let mut resolver = fixture.resolver_with_ipv6(true);
+    let mut hosts = Hosts::default();
+    hosts
+        .read_hosts_conf(b"192.0.2.18 tcp-hosts.example\n".as_slice())
+        .unwrap();
+    set_hosts(&mut resolver, hosts);
+    for target in [
+        TargetAddress::Domain("tcp-hosts.example".into()),
+        TargetAddress::Domain("192.0.2.18".into()),
+        TargetAddress::Ip("192.0.2.18".parse().unwrap()),
+    ] {
+        let mut lookup = resolver
+            .tcp_lookup(&target, 443, &CancellationToken::new())
+            .unwrap();
+        assert_eq!(
+            lookup.next().await.unwrap().unwrap(),
+            vec!["192.0.2.18:443".parse().unwrap()]
+        );
+        assert!(lookup.next().await.is_none());
+    }
+    assert!(fixture.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tcp_cancelled_queued_family_lookups_release_shared_admission() {
+    let fixture = Fixture::start(Answer::Silent).await;
+    let resolver = fixture.resolver();
+    let held = resolver
+        .permits
+        .acquire_many(MAX_CONCURRENT as u32)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut lookup = resolver
+        .tcp_lookup(
+            &TargetAddress::Domain("tcp-queued.example".into()),
+            443,
+            &cancel,
+        )
+        .unwrap();
+    let cancel_task = cancel.clone();
+    let cancellation = async move {
+        tokio::task::yield_now().await;
+        cancel_task.cancel();
+    };
+    let (first, _) = tokio::join!(lookup.next(), cancellation);
+    assert_eq!(first.unwrap().unwrap_err(), RuntimeNetError::Cancelled);
+    assert_eq!(
+        lookup.next().await.unwrap().unwrap_err(),
+        RuntimeNetError::Cancelled
+    );
+    drop(held);
+    assert_eq!(resolver.permits.available_permits(), MAX_CONCURRENT);
+    assert!(fixture.seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

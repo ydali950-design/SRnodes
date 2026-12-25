@@ -259,14 +259,14 @@ async fn actual_dns_failure_is_located_at_target_dns_after_a_query_was_received(
         connect_type: ConnectType::Tcp,
     };
     let started = Instant::now();
-    // Match the production targets + guard + control-write composition. The
+    // Match the production streaming TCP resolver + guard + control writes. The
     // resolver retains its own two-second attempts and five-second total bound.
     let outcome = timeout(
         Duration::from_secs(7),
         located(
-            ConnectionStage::TargetDns,
+            ConnectionStage::TargetConnect,
             context.guard(while_writing(
-                context.targets(&target, false),
+                connect::target(&context, &target),
                 &mut output,
                 &mut writer,
                 Some(&context),
