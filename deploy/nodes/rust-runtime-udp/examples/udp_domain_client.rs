@@ -160,7 +160,7 @@ fn configuration(line: &[u8]) -> Result<Configuration> {
 }
 
 fn decode_hex(text: &str) -> Result<Vec<u8>> {
-    if text.len() % 2 != 0 || text.len() > MAX_PAYLOAD_BYTES * 2 {
+    if !text.len().is_multiple_of(2) || text.len() > MAX_PAYLOAD_BYTES * 2 {
         return Err("invalid_payload");
     }
     fn digit(byte: u8) -> Result<u8> {
