@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use jz_node_api::{AccountData, ApiError, NodeApi};
 use jz_node_config::{AuditRules, ConfigError, MuTemplate, NodeSnapshot};
 use jz_node_runtime_host::{
-    health_check, serve_health, HealthSnapshot, HealthState, HostError, RuntimeConfig,
+    health_check, serve_health, HealthSnapshot, HealthState, HostError, OutboundPreference,
+    RuntimeConfig,
 };
 use jz_runtime_core::{AccountRegistry, RuntimeCoreError};
 use jz_runtime_net::{AuditMatcher, DnsResolver, RuntimeNetError};
@@ -95,7 +96,10 @@ async fn timed<T>(
 
 /// GET validation only. Does not bind proxy listeners or upload counters.
 pub async fn check(config: &RuntimeConfig, cancel: &CancellationToken) -> Result<(), DaemonError> {
-    let api = NodeApi::new(config.core())?;
+    let api = NodeApi::new_with_ipv6_preference(
+        config.core(),
+        config.outbound_preference() == OutboundPreference::Ipv6,
+    )?;
     let (node, users, rules) = tokio::join!(
         api.node_info(cancel),
         api.users(cancel),
@@ -242,10 +246,17 @@ pub async fn run(
     driver: Arc<dyn TransportDriver>,
     cancel: CancellationToken,
 ) -> Result<(), DaemonError> {
-    let api = Arc::new(NodeApi::new(config.core())?);
+    let prefer_ipv6 = config.outbound_preference() == OutboundPreference::Ipv6;
+    let api = Arc::new(NodeApi::new_with_ipv6_preference(
+        config.core(),
+        prefer_ipv6,
+    )?);
     let services = Arc::new(
         Services::new(
-            DnsResolver::new(config.dns_servers())?,
+            DnsResolver::with_server_addresses_and_ipv6(
+                config.dns_servers().map(|ip| SocketAddr::new(ip, 53)),
+                prefer_ipv6,
+            )?,
             config.max_tcp_connections(),
             config.max_udp_associations(),
         )?

@@ -168,6 +168,10 @@ fn creates_private_regular_configuration_accepted_by_runtime() {
         config.proxy_protocol_mode(),
         jz_node_runtime_host::ProxyProtocolMode::Auto
     );
+    assert_eq!(
+        config.outbound_preference(),
+        jz_node_runtime_host::OutboundPreference::Ipv4
+    );
     assert_eq!(stdfs::read_dir(directory.path()).unwrap().count(), 1);
 }
 
@@ -206,6 +210,7 @@ fn initial_network_settings_are_written_privately_without_overwriting_an_existin
         bind_ipv4: Some("127.0.0.2".parse().unwrap()),
         bind_ipv6: Some(None),
         proxy_protocol: Some(jz_node_runtime_host::ProxyProtocolMode::Required),
+        outbound_preference: Some(jz_node_runtime_host::OutboundPreference::Ipv6),
     };
     configure_with_options(&path, INPUT, &options).unwrap();
     let before = stdfs::symlink_metadata(&path).unwrap();
@@ -218,6 +223,11 @@ fn initial_network_settings_are_written_privately_without_overwriting_an_existin
     assert_eq!(config.bind_ipv6(), None);
     let fields: serde_json::Value = serde_json::from_slice(&original).unwrap();
     assert_eq!(fields["PROXY_PROTOCOL"], true);
+    assert_eq!(fields["OUTBOUND_PREFERENCE"], "ipv6");
+    assert_eq!(
+        config.outbound_preference(),
+        jz_node_runtime_host::OutboundPreference::Ipv6
+    );
     assert_eq!(before.mode() & 0o7777, 0o600);
     assert_eq!(
         configure_with_options(&path, INPUT, &ConfigureOptions::default()),

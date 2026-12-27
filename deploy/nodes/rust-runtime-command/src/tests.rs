@@ -163,6 +163,102 @@ fn configure_proxy_modes_preserve_exact_bytes_and_unspecified_config_shape() {
 }
 
 #[test]
+fn configure_outbound_preference_preserves_default_bytes_and_serializes_only_explicit_values() {
+    const BASE: &[u8] = br#"{"WEBAPI_URL":"https://panel.example.test","WEBAPI_TOKEN":"synthetic-secret-marker","NODE_ID":17}"#;
+    let json = input::configuration_json(INPUT).unwrap();
+    assert_eq!(json.as_slice(), BASE);
+    assert_eq!(
+        RuntimeConfig::from_json(&json)
+            .unwrap()
+            .outbound_preference(),
+        OutboundPreference::Ipv4
+    );
+    assert!(ConfigureOptions::default().outbound_preference.is_none());
+    for (value, expected) in [
+        ("ipv4", OutboundPreference::Ipv4),
+        ("ipv6", OutboundPreference::Ipv6),
+    ] {
+        let parsed = parse_args(&args(&[
+            "configure",
+            "--config",
+            "private-config-path",
+            "--outbound-preference",
+            value,
+        ]))
+        .unwrap();
+        let Command::Configure(_, options) = parsed else {
+            panic!("wrong command")
+        };
+        assert_eq!(options.outbound_preference, Some(expected));
+        let json = input::configuration_json_with_options(INPUT, &options).unwrap();
+        let mut bytes = BASE[..BASE.len() - 1].to_vec();
+        bytes.extend_from_slice(format!(",\"OUTBOUND_PREFERENCE\":\"{value}\"}}").as_bytes());
+        assert_eq!(json.as_slice(), bytes.as_slice());
+        assert_eq!(
+            RuntimeConfig::from_json(&json)
+                .unwrap()
+                .outbound_preference(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn configure_outbound_preference_rejects_invalid_duplicates_and_non_configure_use() {
+    for options in [
+        vec!["--outbound-preference"],
+        vec!["--outbound-preference", ""],
+        vec!["--outbound-preference", "IPV4"],
+        vec!["--outbound-preference", "IPv6"],
+        vec!["--outbound-preference", " ipv4"],
+        vec!["--outbound-preference", "ipv6 "],
+        vec!["--outbound-preference", "4"],
+        vec!["--outbound-preference", "auto"],
+        vec!["--outbound-preference", "synthetic-secret-marker"],
+        vec!["--outbound-preference=ipv4"],
+        vec!["--OUTBOUND-PREFERENCE", "ipv4"],
+        vec![
+            "--outbound-preference",
+            "ipv4",
+            "--outbound-preference",
+            "ipv6",
+        ],
+        vec![
+            "--outbound-preference",
+            "ipv6",
+            "--outbound-preference",
+            "ipv6",
+        ],
+    ] {
+        let mut values = vec!["configure", "--config", "private-config-path"];
+        values.extend(options);
+        let error = parse_args(&args(&values)).err().unwrap();
+        assert_eq!(error, CommandError::InvalidArguments);
+        assert_redacted(&error);
+    }
+    for verb in ["run", "check", "health", "identity", "dns-init"] {
+        let error = parse_args(&args(&[
+            verb,
+            "--config",
+            "private-config-path",
+            "--outbound-preference",
+            "ipv6",
+        ]))
+        .err()
+        .unwrap();
+        assert_eq!(error, CommandError::InvalidArguments);
+    }
+    assert!(parse_args(&args(&[
+        "configure",
+        "--outbound-preference",
+        "ipv4",
+        "--config",
+        "private-config-path",
+    ]))
+    .is_err());
+}
+
+#[test]
 fn configure_rejects_duplicate_malformed_and_wrong_command_options_without_echo() {
     for options in [
         vec!["--bind-ipv4"],

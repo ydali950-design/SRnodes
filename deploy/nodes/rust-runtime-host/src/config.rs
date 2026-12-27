@@ -12,6 +12,40 @@ use crate::{DnsConfig, HostError};
 
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
+/// Outbound address-family preference, independent of listener bind addresses.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub enum OutboundPreference {
+    #[default]
+    #[serde(rename = "ipv4")]
+    Ipv4,
+    #[serde(rename = "ipv6")]
+    Ipv6,
+}
+
+impl<'de> Deserialize<'de> for OutboundPreference {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PreferenceVisitor;
+
+        impl Visitor<'_> for PreferenceVisitor {
+            type Value = OutboundPreference;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("the string ipv4 or ipv6")
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "ipv4" => Ok(OutboundPreference::Ipv4),
+                    "ipv6" => Ok(OutboundPreference::Ipv6),
+                    _ => Err(E::custom("invalid outbound preference")),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(PreferenceVisitor)
+    }
+}
+
 /// Listener policy only; it contains no configuration secrets.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ProxyProtocolMode {
@@ -76,6 +110,7 @@ pub struct RuntimeConfig {
     max_udp_associations: usize,
     api_update_interval: Duration,
     proxy_protocol: ProxyProtocolMode,
+    outbound_preference: OutboundPreference,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +144,8 @@ struct RawConfig {
     api_update_time: u64,
     #[serde(rename = "PROXY_PROTOCOL", default)]
     proxy_protocol: ProxyProtocolMode,
+    #[serde(rename = "OUTBOUND_PREFERENCE", default)]
+    outbound_preference: OutboundPreference,
 }
 
 fn default_mu_regex() -> String {
@@ -215,6 +252,7 @@ impl RuntimeConfig {
             max_udp_associations: raw.max_udp_associations,
             api_update_interval: Duration::from_secs(raw.api_update_time),
             proxy_protocol: raw.proxy_protocol,
+            outbound_preference: raw.outbound_preference,
         };
         #[cfg(unix)]
         std::os::unix::net::SocketAddr::from_pathname(result.control_socket())
@@ -254,6 +292,9 @@ impl RuntimeConfig {
     }
     pub fn proxy_protocol_mode(&self) -> ProxyProtocolMode {
         self.proxy_protocol
+    }
+    pub fn outbound_preference(&self) -> OutboundPreference {
+        self.outbound_preference
     }
     pub fn control_socket(&self) -> PathBuf {
         self.runtime_dir

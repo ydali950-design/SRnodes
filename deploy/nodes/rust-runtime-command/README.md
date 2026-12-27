@@ -38,14 +38,16 @@ check --config FILE
 health --config FILE
 identity --config FILE
 dns-init --config FILE
-configure --config FILE [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol off|auto|required]
+configure --config FILE [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol off|auto|required] [--outbound-preference ipv4|ipv6]
 --version
 --help
 ```
 
 空参数返回 `Help`。命令和参数严格区分大小写；不接受别名、重复参数、`--config=FILE` 或额外参数。命令与 `--config FILE` 必须在前，三个 configure 专用选项可在后面任意排序。其他命令拒绝这些选项。FILE 不得为空或以 `-` 开头；这样的相对文件名须写成 `./-node.json`。路径保留 `OsString` 原始内容，不做 UTF-8 猜测或大小写转换。`Command` 不实现 `Debug`，避免误输出调用方路径。
 
-`ConfigureOptions` 的字段为 `bind_ipv4: Option<Ipv4Addr>`、`bind_ipv6: Option<Option<Ipv6Addr>>`、`proxy_protocol: Option<jz_node_runtime_host::ProxyProtocolMode>`，不携带站点或密钥。IPv4/IPv6 由标准库严格按地址族解析，不接受域名、CIDR、端口或别名；`--bind-ipv6 off` 表示显式禁用 IPv6。`--proxy-protocol required` 生成 `PROXY_PROTOCOL: true`，`off` 生成 `false`，`auto` 生成精确字符串 `"auto"`；不提供该选项则不增加字段，由运行时默认 Auto。选项值区分大小写，不接受别名、额外空格或重复选项。
+`ConfigureOptions` 的既有字段为 `bind_ipv4: Option<Ipv4Addr>`、`bind_ipv6: Option<Option<Ipv6Addr>>`、`proxy_protocol: Option<jz_node_runtime_host::ProxyProtocolMode>`，不携带站点或密钥。IPv4/IPv6 由标准库严格按地址族解析，不接受域名、CIDR、端口或别名；`--bind-ipv6 off` 表示显式禁用IPv6接入监听。`--proxy-protocol required` 生成 `PROXY_PROTOCOL: true`，`off` 生成 `false`，`auto` 生成精确字符串 `"auto"`；不提供该选项则不增加字段，由运行时默认 Auto。选项值区分大小写，不接受别名、额外空格或重复选项。
+
+新增 `outbound_preference: Option<jz_node_runtime_host::OutboundPreference>` 对应 `--outbound-preference ipv4|ipv6`，显式生成 `OUTBOUND_PREFERENCE: "ipv4"` 或 `"ipv6"`，省略时不增加字段。默认及旧配置均IPv4优先，另一族作为顺序备用；此选项与监听绑定独立，`--bind-ipv6 off` 只禁用IPv6接入监听。新选项同样只允许出现在 `configure --config FILE` 之后，重复、错误大小写、空格、别名及其他子命令使用均拒绝。
 
 ## 部署身份输出
 
@@ -81,6 +83,8 @@ configure --config FILE [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol 
 每行去掉 LF/CRLF 后最多 4096 字节；标准输入总量最多 16 KiB，包含所有换行和尾部空行。非 UTF-8、缺项、额外非空输入、非法整数均返回固定错误。`NODE_ID` 必须十进制数字、非零、无前导零，且通过宿主配置的正有符号 INT 范围限制。不会将 `+17`、`017`、`17.0` 等输入规范化成合法整数。
 
 不提供专用选项时仍仅序列化原有 `WEBAPI_URL`、`WEBAPI_TOKEN`、数值型 `NODE_ID` 三字段。显式选项分别增加 `BIND_IPV4`、`BIND_IPV6`（`off` 对应 JSON null）、`PROXY_PROTOCOL`（off/required 为旧 JSON bool，auto 为精确字符串 `"auto"`），不增加未提供的默认字段；相同输入和选项产生稳定的配置字节。随后调用 `jz_node_runtime_host::RuntimeConfig::from_json` 验证完整配置。旧 `configure_from_reader` 函数沿用三字段行为；新主程序通过 `configure_with_options` 传递已解析选项。输入和待写 JSON 使用预分配的有界 `Zeroizing<Vec<u8>>`，无含令牌的额外 String/JSON Value 中间副本。宿主校验函数内部对象仍按宿主现有生命周期释放。
+
+`OUTBOUND_PREFERENCE` 仅在显式传入时追加于上述字段之后；未传该选项时，既有三字段及既有网络选项输出保持原字节。已有配置仍拒绝覆盖，不能利用出站首选参数改写已保存配置。
 
 ## Linux 首次写入
 

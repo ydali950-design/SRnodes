@@ -30,8 +30,11 @@ DNS 读取、超限、内容错误分别返回固定脱敏码 `runtime_dns_confi
 | MAX_UDP_ASSOCIATIONS | usize | 4096，范围 1–65535 |
 | API_UPDATE_TIME | u64 秒 | 60，范围 1–3600 |
 | PROXY_PROTOCOL | bool 或精确字符串 `"auto"` | 省略时为 Auto，兼容有头和无头连接；`false` 为 Off，不解析头；`true` 为 Required，TCP 要求 v1/v2 头、原生 UDP 每包要求 v2 DGRAM 头；无上游白名单，来源 IP 可被伪造 |
+| OUTBOUND_PREFERENCE | 精确字符串 `"ipv4"` 或 `"ipv6"` | 省略时为 `"ipv4"`；表示出站首选族，另一族仍作为顺序备用 |
 
 `ProxyProtocolMode` 公开为 `Off`、`Auto`、`Required` 三种状态，`proxy_protocol_mode()` 返回当前状态。字段省略与显式 null 严格区分：null、数字、数组、对象以及 `"AUTO"`、`"off"`、`"required"` 等字符串均拒绝；重复字段仍拒绝。序列化仅模式枚举时保持 Off/Required 的旧 JSON 布尔值，Auto 序列化为 `"auto"`，不会给含密钥的 `RuntimeConfig` 增加序列化或 Debug。
+
+`OutboundPreference` 公开为 `Ipv4`、`Ipv6`，`outbound_preference()` 返回当前出站首选族。仅接受上述两个小写字符串；null、数字、bool、数组、对象、重复字段、额外空格与大小写别名均拒绝。新旧配置缺少此字段时统一采用IPv4优先，不根据宿主IPv6能力或 `BIND_IPV4` / `BIND_IPV6` 推断。监听配置仅控制接入绑定；出站首选项同时传给站点API和目标DNS/连接策略，表示先尝试指定族、失败后按各传输的安全规则顺序使用另一族，不表示禁用另一族，也不扩大自动重放权限。
 
 `control_socket()` 返回 `RUNTIME_DIR/NODE_ID/control.sock`，Unix 下配置读取时同时核验平台套接字路径长度。复制 `node-config.json.example` 到仓库外文件，填入实际值并设置正确属主及 0600；示例中的地址和口令均不是实际配置。模板内容的语义仍由上层已有模板构造器验证。
 
@@ -54,6 +57,7 @@ RuntimeConfig::max_tcp_connections(&self) -> usize
 RuntimeConfig::max_udp_associations(&self) -> usize
 RuntimeConfig::api_update_interval(&self) -> Duration
 RuntimeConfig::proxy_protocol_mode(&self) -> ProxyProtocolMode
+RuntimeConfig::outbound_preference(&self) -> OutboundPreference
 RuntimeConfig::control_socket(&self) -> PathBuf
 ```
 

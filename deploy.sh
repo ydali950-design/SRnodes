@@ -20,6 +20,7 @@ usage() {
         '       bash deploy.sh program|docker --batch-add（交互批量添加，最多100个节点）' \
         '       [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off]' \
         '       [--proxy-protocol off|auto|required]（省略时默认 auto）' \
+        '       [--outbound-preference ipv4|ipv6]（省略时默认 ipv4，另一族顺序备用）' \
         '首次安装会依次询问站点地址、API 密钥（输入可见）和节点 ID，也支持三行私有标准输入。' \
         '需要 root、Linux amd64 和 curl 7.61+，无需登录 GitHub。'
 }
@@ -66,14 +67,15 @@ while (( $# )); do
         --replace-legacy)
             [[ $mode == docker && $replace_seen == 0 ]] || fail '部署参数无效。'
             replace_seen=1; install_args+=("$1"); shift ;;
-        --bind-ipv4|--bind-ipv6|--proxy-protocol)
+        --bind-ipv4|--bind-ipv6|--proxy-protocol|--outbound-preference)
             [[ $# -ge 2 && -n $2 && ! -v setting_seen[$1] ]] || fail '部署参数无效。'
+            [[ $1 != --outbound-preference || $2 == ipv4 || $2 == ipv6 ]] || fail '出站首选项仅接受 ipv4 或 ipv6。'
             setting_seen[$1]=1; settings_count=$((settings_count + 1)); install_args+=("$1" "$2"); shift 2 ;;
         *) fail '部署参数无效，请用 --help 查看中文说明。' ;;
     esac
 done
-[[ -z $requested_id || $settings_count == 0 ]] || fail '--node-id 仅复用已有配置，不能同时修改监听或 PROXY protocol 设置。'
-[[ $batch_add == 0 || ( -z $requested_id && $version_seen == 0 && $replace_seen == 0 && $settings_count == 0 ) ]] || fail '--batch-add 使用当前发布的默认设置，不能与版本、更新、替换或监听参数组合。'
+[[ -z $requested_id || $settings_count == 0 ]] || fail '--node-id 仅复用已有配置，不能同时修改监听、PROXY protocol 或出站首选设置。'
+[[ $batch_add == 0 || ( -z $requested_id && $version_seen == 0 && $replace_seen == 0 && $settings_count == 0 ) ]] || fail '--batch-add 使用当前发布的默认设置，不能与版本、更新、替换、监听或出站首选参数组合。'
 [[ $EUID == 0 ]] || fail '请使用 root 运行。'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail '仅支持 Linux amd64。'
 [[ $batch_add == 0 || ( -t 0 && -t 1 ) ]] || fail '批量添加需要交互终端。'

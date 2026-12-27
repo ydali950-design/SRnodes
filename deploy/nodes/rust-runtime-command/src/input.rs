@@ -1,7 +1,9 @@
 use std::io::{BufRead, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use jz_node_runtime_host::{ProxyProtocolMode, RuntimeConfig, MAX_CONFIG_BYTES};
+use jz_node_runtime_host::{
+    OutboundPreference, ProxyProtocolMode, RuntimeConfig, MAX_CONFIG_BYTES,
+};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -24,6 +26,11 @@ struct InitialConfig<'a> {
     bind_ipv6: Option<Option<Ipv6Addr>>,
     #[serde(rename = "PROXY_PROTOCOL", skip_serializing_if = "Option::is_none")]
     proxy_protocol: Option<ProxyProtocolMode>,
+    #[serde(
+        rename = "OUTBOUND_PREFERENCE",
+        skip_serializing_if = "Option::is_none"
+    )]
+    outbound_preference: Option<OutboundPreference>,
 }
 
 #[cfg(test)]
@@ -83,6 +90,7 @@ pub(super) fn configuration_json_with_options(
         bind_ipv4: options.bind_ipv4,
         bind_ipv6: options.bind_ipv6,
         proxy_protocol: options.proxy_protocol,
+        outbound_preference: options.outbound_preference,
     };
     let mut json = Zeroizing::new(Vec::with_capacity(MAX_CONFIG_BYTES));
     serde_json::to_writer(&mut *json, &config).map_err(|_| CommandError::InvalidConfig)?;

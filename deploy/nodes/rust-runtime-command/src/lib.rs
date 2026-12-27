@@ -6,7 +6,7 @@ use std::io::BufRead;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use jz_node_runtime_host::{HostError, ProxyProtocolMode, RuntimeConfig};
+use jz_node_runtime_host::{HostError, OutboundPreference, ProxyProtocolMode, RuntimeConfig};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -34,6 +34,7 @@ pub struct ConfigureOptions {
     pub bind_ipv4: Option<Ipv4Addr>,
     pub bind_ipv6: Option<Option<Ipv6Addr>>,
     pub proxy_protocol: Option<ProxyProtocolMode>,
+    pub outbound_preference: Option<OutboundPreference>,
 }
 
 impl ConfigureOptions {
@@ -56,6 +57,12 @@ impl ConfigureOptions {
                     "off" => ProxyProtocolMode::Off,
                     "auto" => ProxyProtocolMode::Auto,
                     "required" => ProxyProtocolMode::Required,
+                    _ => return Err(CommandError::InvalidArguments),
+                });
+            } else if pair[0] == "--outbound-preference" && options.outbound_preference.is_none() {
+                options.outbound_preference = Some(match value {
+                    "ipv4" => OutboundPreference::Ipv4,
+                    "ipv6" => OutboundPreference::Ipv6,
                     _ => return Err(CommandError::InvalidArguments),
                 });
             } else {

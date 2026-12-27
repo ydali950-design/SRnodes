@@ -47,7 +47,7 @@ safe_file() {
 private_file() { safe_file "$1" && [[ $(stat -c '%a' -- "$1") == 600 ]]; }
 
 mode=${1-}
-[[ $mode == program || $mode == docker ]] || fail '用法错误：install.sh program|docker [--node-id ID] [--create-only] [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol off|auto|required]（省略时默认 auto）'
+[[ $mode == program || $mode == docker ]] || fail '用法错误：install.sh program|docker [--node-id ID] [--create-only] [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol off|auto|required]（省略时默认 auto）[--outbound-preference ipv4|ipv6]（省略时默认 ipv4）'
 shift
 requested_id= replace_legacy=0 create_only=0 creation_skipped=0
 declare -A setting_seen=()
@@ -65,14 +65,15 @@ while (( $# )); do
         --replace-legacy)
             [[ $replace_legacy == 0 && $mode == docker ]] || fail '参数无效。'
             replace_legacy=1; shift ;;
-        --bind-ipv4|--bind-ipv6|--proxy-protocol)
+        --bind-ipv4|--bind-ipv6|--proxy-protocol|--outbound-preference)
             [[ $# -ge 2 && -n $2 && ! -v setting_seen[$1] ]] || fail '参数无效。'
+            [[ $1 != --outbound-preference || $2 == ipv4 || $2 == ipv6 ]] || fail '出站首选项仅接受 ipv4 或 ipv6。'
             setting_seen[$1]=1
             configure_args+=("$1" "$2"); configure_count=$((configure_count + 2)); shift 2 ;;
         *) fail '参数无效。' ;;
     esac
 done
-[[ -z $requested_id || $configure_count == 0 ]] || fail '--node-id 仅复用已确认配置，不能同时修改监听或 PROXY protocol 设置。'
+[[ -z $requested_id || $configure_count == 0 ]] || fail '--node-id 仅复用已确认配置，不能同时修改监听、PROXY protocol 或出站首选设置。'
 [[ $create_only == 0 || ( -z $requested_id && $replace_legacy == 0 ) ]] || fail '--create-only 仅用于首次配置，不能更新或替换已有节点。'
 [[ $EUID == 0 ]] || fail '必须以 root 运行。'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail '仅支持 Linux amd64。'

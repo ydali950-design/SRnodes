@@ -8,7 +8,7 @@ mod object;
 #[cfg(unix)]
 mod unix;
 
-pub use config::{ProxyProtocolMode, RuntimeConfig, MAX_CONFIG_BYTES};
+pub use config::{OutboundPreference, ProxyProtocolMode, RuntimeConfig, MAX_CONFIG_BYTES};
 pub use dns::{DnsConfig, DNS_FILE_NAME, MAX_DNS_CONFIG_BYTES};
 pub use health::{health_check, serve_health, HealthSnapshot, HealthState, MAX_HEALTH_BYTES};
 

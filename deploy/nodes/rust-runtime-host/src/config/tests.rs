@@ -114,6 +114,69 @@ fn proxy_protocol_defaults_to_auto_and_preserves_exact_legacy_booleans() {
 }
 
 #[test]
+fn outbound_preference_defaults_to_ipv4_and_is_independent_of_listener_binds() {
+    assert_eq!(
+        RuntimeConfig::from_json(CONFIG.as_bytes())
+            .unwrap()
+            .outbound_preference(),
+        OutboundPreference::Ipv4
+    );
+    for (value, expected) in [
+        ("ipv4", OutboundPreference::Ipv4),
+        ("ipv6", OutboundPreference::Ipv6),
+    ] {
+        for bind in ["null", "\"::1\""] {
+            let input = CONFIG.replace(
+                "\"NODE_ID\":17",
+                &format!(
+                    "\"NODE_ID\":17,\"OUTBOUND_PREFERENCE\":\"{value}\",\"BIND_IPV4\":\"127.0.0.2\",\"BIND_IPV6\":{bind}"
+                ),
+            );
+            let config = RuntimeConfig::from_json(input.as_bytes()).unwrap();
+            assert_eq!(config.outbound_preference(), expected);
+            assert_eq!(
+                serde_json::to_string(&expected).unwrap(),
+                format!("\"{value}\"")
+            );
+        }
+    }
+}
+
+#[test]
+fn outbound_preference_rejects_wrong_types_aliases_and_duplicates_without_echo() {
+    for field in [
+        "\"OUTBOUND_PREFERENCE\":\"IPV4\"",
+        "\"OUTBOUND_PREFERENCE\":\"IPv6\"",
+        "\"OUTBOUND_PREFERENCE\":\" ipv4\"",
+        "\"OUTBOUND_PREFERENCE\":\"ipv6 \"",
+        "\"OUTBOUND_PREFERENCE\":\"auto\"",
+        "\"OUTBOUND_PREFERENCE\":\"\"",
+        "\"OUTBOUND_PREFERENCE\":\"synthetic-secret-marker\"",
+        "\"OUTBOUND_PREFERENCE\":4",
+        "\"OUTBOUND_PREFERENCE\":6.0",
+        "\"OUTBOUND_PREFERENCE\":false",
+        "\"OUTBOUND_PREFERENCE\":null",
+        "\"OUTBOUND_PREFERENCE\":[]",
+        "\"OUTBOUND_PREFERENCE\":{}",
+        "\"OUTBOUND_PREFERENCE\":{\"ipv4\":null}",
+        "\"OUTBOUND_PREFERENCE\":[\"ipv6\"]",
+        "\"outbound_preference\":\"ipv4\"",
+        "\"OUTBOUND_PREFERENCE\":\"ipv4\",\"OUTBOUND_PREFERENCE\":\"ipv6\"",
+        "\"OUTBOUND_PREFERENCE\":\"ipv6\",\"OUTBOUND_PREFERENCE\":\"ipv6\"",
+        "\"OUTBOUND_PREFERENCE\":null,\"OUTBOUND_PREFERENCE\":\"ipv4\"",
+        "\"OUTBOUND_PREFERENCE\":\"ipv4\",\"OUTBOUND_PREFERENCE\":null",
+    ] {
+        let input = CONFIG.replace("\"NODE_ID\":17", &format!("\"NODE_ID\":17,{field}"));
+        let error = RuntimeConfig::from_json(input.as_bytes()).err().unwrap();
+        assert_eq!(error, HostError::ConfigJson);
+        for output in [error.to_string(), format!("{error:?}")] {
+            assert!(!output.contains("synthetic-secret-marker"));
+            assert!(!output.contains("panel.example.test"));
+        }
+    }
+}
+
+#[test]
 fn proxy_protocol_rejects_wrong_types_spelling_and_duplicates_without_echo() {
     for field in [
         "\"PROXY_PROTOCOL\":\"true\"",
