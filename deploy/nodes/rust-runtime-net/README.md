@@ -72,11 +72,15 @@ Text 使用 CPython `PyBytes_Repr(smartquotes=1)`：包含 `b` 前缀、智能�
 
 `proxy_protocol::read_tcp(&mut TcpStream, transport_peer, cancel)` 消费一个 TCP v1/v2 头，返回声明的来源地址；完整头以外的业务字节保留在流中。`proxy_protocol::parse_udp(packet, transport_peer)` 要求每个 UDP 包带 v2 DGRAM 头，返回来源地址和原包中业务载荷的借用切片。UDP 回包仍须由调用方发给实际传输对端。
 
-本模块仅在调用方明确启用后使用，不自动退回无头直连，也不验证上游身份。来源地址可能伪造，不能视为认证凭据。TCP 总解析期限为 5 秒，分片进展不会重新计时；取消优先。v1 使用 108 字节缓冲，线长最多 107 字节（含 CRLF）；v2 整头上限为 `MAX_PROXY_HEADER_BYTES = 4096`，包含 16 字节固定头。支持 IPv4/IPv6 与对应 STREAM/DGRAM；不支持 PROXY 命令的 UNSPEC/UNIX 地址族。LOCAL 跳过声明的整个头并保留传输对端，v1 UNKNOWN 也保留传输对端。
+兼容入口 `proxy_protocol::read_tcp_optional(&mut TcpStream, transport_peer, cancel)` 返回 `(来源地址, 已读业务前缀)`。逐字节匹配精确的 v1 `PROXY ` 或完整12字节 v2 签名；第一次不匹配即返回传输对端及全部已读字节，不额外读取业务数据。调用方必须先将前缀交给原业务解析器，再继续读取流。签名尚未完整时遇到 EOF，返回已有前缀；空 EOF 返回空前缀。完整签名后只执行严格解析，损坏、截断、超长或不支持的头不会降级成直连。
+
+`proxy_protocol::parse_udp_optional(packet, transport_peer)` 在完整 v2 签名后复用严格 UDP 解析；以完整 v1 `PROXY ` 开头的包拒绝，因为 v1 不支持 UDP。其余包（包括不完整或不匹配的 v2 签名）连同传输对端原样返回，不复制、不修改载荷。完整 v2 签名后即使固定头不足16字节也拒绝，不能退回普通包。
+
+严格接口仍要求 PROXY 头，兼容接口由调用方选择；两者都不验证上游身份。来源地址可能伪造，不能视为认证凭据。TCP 探测与解析共用 5 秒总期限，签名识别和分片进展均不会重新计时；取消优先。v1 使用 108 字节缓冲，线长最多 107 字节（含 CRLF）；v2 整头上限为 `MAX_PROXY_HEADER_BYTES = 4096`，包含 16 字节固定头。支持 IPv4/IPv6 与对应 STREAM/DGRAM；不支持 PROXY 命令的 UNSPEC/UNIX 地址族。LOCAL 跳过声明的整个头并保留传输对端，v1 UNKNOWN 也保留传输对端。
 
 v2 扩展逐项核对 TLV 长度，忽略不使用的内容。CRC32C TLV 明确返回 `runtime_proxy_header_unsupported`，本版本不提供 CRC32C 校验；任何 TLV 均不赋予来源认证能力。失败只返回固定类别，不记录协议头或地址。实现依据 [HAProxy PROXY protocol v1/v2 规范](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt)。
 
-解析器测试覆盖双地址族、UNKNOWN/LOCAL、TCP 分片和业务同包、逐包 UDP、长度/TLV 边界、超时及取消。测试存在不等于执行通过；运行记录由交付验收另行提供。
+解析器测试覆盖双地址族、UNKNOWN/LOCAL、TCP 各处分片和业务同包、全部256种普通首字节、签名各处失配及 EOF、逐包 UDP、长度/TLV 边界、完整签名后错误不降级、共享总期限及取消。模块不执行认证、业务转发或计费。测试存在不等于执行通过；运行记录由交付验收另行提供。
 
 ## 隐私与验证
 

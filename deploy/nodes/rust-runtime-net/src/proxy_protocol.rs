@@ -1,6 +1,6 @@
-//! Strict, bounded PROXY protocol framing. Addresses are sender assertions,
-//! not authenticated identities. Callers explicitly opt in; there is no sniffing
-//! fallback to an unframed application stream and no upstream allowlist here.
+//! Bounded strict and optional PROXY protocol framing. Addresses are sender
+//! assertions, not authenticated identities. Optional detection preserves direct
+//! application bytes; recognized headers never fall back after a parse error.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -16,6 +16,7 @@ pub const MAX_PROXY_HEADER_BYTES: usize = 4096;
 // only 107 bytes, including CRLF, can occur on the wire.
 const V1_BUFFER_BYTES: usize = 108;
 const V1_MAX_WIRE_BYTES: usize = V1_BUFFER_BYTES - 1;
+const V1_SIGNATURE: &[u8; 6] = b"PROXY ";
 const V2_FIXED_BYTES: usize = 16;
 const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,6 +48,58 @@ pub async fn read_tcp(
     }
 }
 
+/// Detects a v1/v2 header or returns the transport peer and consumed direct bytes.
+/// A complete signature commits to strict parsing; malformed headers never fall
+/// back to direct traffic. Detection and parsing share one five-second deadline.
+/// Callers must replay the returned prefix before reading more application bytes.
+pub async fn read_tcp_optional(
+    stream: &mut TcpStream,
+    transport_peer: SocketAddr,
+    cancel: &CancellationToken,
+) -> Result<(SocketAddr, Vec<u8>), RuntimeNetError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(RuntimeNetError::Cancelled),
+        result = tokio::time::timeout(HEADER_TIMEOUT, read_tcp_optional_inner(stream, transport_peer)) => {
+            if cancel.is_cancelled() {
+                Err(RuntimeNetError::Cancelled)
+            } else {
+                result.map_err(|_| RuntimeNetError::Timeout)?
+            }
+        },
+    }
+}
+
+async fn read_tcp_optional_inner(
+    stream: &mut TcpStream,
+    transport_peer: SocketAddr,
+) -> Result<(SocketAddr, Vec<u8>), RuntimeNetError> {
+    let mut prefix = Vec::with_capacity(V2_SIGNATURE.len());
+    loop {
+        let mut byte = [0u8; 1];
+        if stream
+            .read(&mut byte)
+            .await
+            .map_err(|_| RuntimeNetError::ProxyIo)?
+            == 0
+        {
+            return Ok((transport_peer, prefix));
+        }
+        prefix.push(byte[0]);
+        if prefix.as_slice() == V1_SIGNATURE {
+            let source = read_v1_remaining(stream, transport_peer, &prefix).await?;
+            return Ok((source, Vec::new()));
+        }
+        if prefix.as_slice() == V2_SIGNATURE {
+            let source = read_v2_remaining(stream, transport_peer, &prefix).await?;
+            return Ok((source, Vec::new()));
+        }
+        if !V1_SIGNATURE.starts_with(&prefix) && !V2_SIGNATURE.starts_with(&prefix) {
+            return Ok((transport_peer, prefix));
+        }
+    }
+}
+
 async fn read_exact(stream: &mut TcpStream, bytes: &mut [u8]) -> Result<(), RuntimeNetError> {
     stream
         .read_exact(bytes)
@@ -62,29 +115,41 @@ async fn read_tcp_inner(
     let mut first = [0u8; 1];
     read_exact(stream, &mut first).await?;
     match first[0] {
-        b'P' => {
-            let mut line = [0u8; V1_BUFFER_BYTES];
-            line[0] = first[0];
-            for end in 1..V1_MAX_WIRE_BYTES {
-                read_exact(stream, &mut line[end..=end]).await?;
-                if line[end] == b'\n' {
-                    return parse_v1(&line[..=end], transport_peer);
-                }
-            }
-            Err(RuntimeNetError::ProxyTooLarge)
-        }
-        b'\r' => {
-            let mut fixed = [0u8; V2_FIXED_BYTES];
-            fixed[0] = first[0];
-            read_exact(stream, &mut fixed[1..]).await?;
-            let total = v2_length(&fixed)?;
-            let mut header = [0u8; MAX_PROXY_HEADER_BYTES];
-            header[..V2_FIXED_BYTES].copy_from_slice(&fixed);
-            read_exact(stream, &mut header[V2_FIXED_BYTES..total]).await?;
-            parse_v2(&header[..total], transport_peer, Transport::Stream)
-        }
+        b'P' => read_v1_remaining(stream, transport_peer, &first).await,
+        b'\r' => read_v2_remaining(stream, transport_peer, &first).await,
         _ => Err(RuntimeNetError::ProxyInvalid),
     }
+}
+
+async fn read_v1_remaining(
+    stream: &mut TcpStream,
+    transport_peer: SocketAddr,
+    prefix: &[u8],
+) -> Result<SocketAddr, RuntimeNetError> {
+    let mut line = [0u8; V1_BUFFER_BYTES];
+    line[..prefix.len()].copy_from_slice(prefix);
+    for end in prefix.len()..V1_MAX_WIRE_BYTES {
+        read_exact(stream, &mut line[end..=end]).await?;
+        if line[end] == b'\n' {
+            return parse_v1(&line[..=end], transport_peer);
+        }
+    }
+    Err(RuntimeNetError::ProxyTooLarge)
+}
+
+async fn read_v2_remaining(
+    stream: &mut TcpStream,
+    transport_peer: SocketAddr,
+    prefix: &[u8],
+) -> Result<SocketAddr, RuntimeNetError> {
+    let mut fixed = [0u8; V2_FIXED_BYTES];
+    fixed[..prefix.len()].copy_from_slice(prefix);
+    read_exact(stream, &mut fixed[prefix.len()..]).await?;
+    let total = v2_length(&fixed)?;
+    let mut header = [0u8; MAX_PROXY_HEADER_BYTES];
+    header[..V2_FIXED_BYTES].copy_from_slice(&fixed);
+    read_exact(stream, &mut header[V2_FIXED_BYTES..total]).await?;
+    parse_v2(&header[..total], transport_peer, Transport::Stream)
 }
 
 /// Every datagram must contain its own v2 DGRAM header. Returns the asserted
@@ -98,6 +163,21 @@ pub fn parse_udp(
     let header = packet.get(..total).ok_or(RuntimeNetError::ProxyInvalid)?;
     let source = parse_v2(header, transport_peer, Transport::Datagram)?;
     Ok((source, &packet[total..]))
+}
+
+/// Accepts an unframed datagram unchanged or strictly parses a complete v2
+/// signature. A v1 signature is rejected because v1 cannot frame datagrams.
+pub fn parse_udp_optional(
+    packet: &[u8],
+    transport_peer: SocketAddr,
+) -> Result<(SocketAddr, &[u8]), RuntimeNetError> {
+    if packet.starts_with(V2_SIGNATURE) {
+        parse_udp(packet, transport_peer)
+    } else if packet.starts_with(V1_SIGNATURE) {
+        Err(RuntimeNetError::ProxyInvalid)
+    } else {
+        Ok((transport_peer, packet))
+    }
 }
 
 fn parse_v1(line: &[u8], transport_peer: SocketAddr) -> Result<SocketAddr, RuntimeNetError> {
