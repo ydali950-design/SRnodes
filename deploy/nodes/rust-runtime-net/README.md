@@ -7,6 +7,12 @@
 ```rust,ignore
 DnsResolver::new(servers: [IpAddr; 2]) -> Result<DnsResolver, RuntimeNetError>
 DnsResolver::with_server_addresses(servers: [SocketAddr; 2]) -> Result<DnsResolver, RuntimeNetError>
+DnsResolver::with_server_addresses_and_ipv6(servers: [SocketAddr; 2], ipv6: bool)
+    -> Result<DnsResolver, RuntimeNetError>
+DnsResolver::ordered_lookup(&self, target: &TargetAddress, port: u16, cancel: &CancellationToken)
+    -> Result<TcpLookup, RuntimeNetError>
+TcpLookup::has_pending_family(&self) -> bool
+TcpLookup::next(&mut self) -> async Option<Result<Vec<SocketAddr>, RuntimeNetError>>
 DnsResolver::resolve(&self, target: &TargetAddress, port: u16, cancel: &CancellationToken)
     -> async Result<Vec<SocketAddr>, RuntimeNetError>
 AuditMatcher::new(rules: &AuditRules) -> Result<AuditMatcher, RuntimeNetError>
@@ -21,15 +27,15 @@ TcpRateLimiter::wait_for(&self, bytes: usize, cancel: &CancellationToken)
 
 ## DNS
 
-TCP使用`DnsResolver::tcp_lookup`获得由调用者轮询的`TcpLookup`，通过`next()`逐批取得A/AAAA结果。两族复用同一解析器缓存和64个查询许可，共享5秒总期限（含排队）；首批返回无需等待另一族。每族最多16地址，丢弃lookup会取消未完成工作，不启动脱管任务。数字IP不查询DNS；hosts任一家族命中时，两族hosts结果具有权威性，不从网络补充。
+`DnsResolver::ordered_lookup`获得由调用者轮询的`TcpLookup`，`tcp_lookup`保留为相同语义的兼容入口。`next()`按优先族逐批取得A/AAAA结果，每批仅含一族；备用族直到调用下一次`next()`才查询。两族复用同一解析器缓存和64个查询许可，每族从首次轮询开始有5秒DNS上限（含排队），完整目标的总期限由调用方统一控制，TCP固定为10秒。每族最多16个去重地址；丢弃正在等待的`next()`会取消并消耗当前族，后续调用进入下一族，不恢复已放弃的查询，不启动脱管任务。`has_pending_family()`只报告是否还有未请求的族，不触发DNS。
 
-下面的旧优先家族策略描述`resolve`，UDP继续使用此入口及原有首地址语义。TCP两族查询及后续地址选择与UDP分开，不能把TCP回退解释为UDP载荷重发。
+数字IP仅返回原地址及端口，不查询DNS、不构造另一族地址。hosts任一家族命中时，两族hosts结果按偏好分批返回，不从网络补充。`resolve`仍保留单次返回首个成功族的接口；需要在建连或未发送首包失败后继续备用族的调用方使用`ordered_lookup`并持有同一次查询。地址查询本身不发送或重放业务载荷。
 
-- 固定 hickory-resolver 0.26.4；沿用旧启动探测：IPv6 UDP 可连接 `::1` 时先 AAAA、后 A，否则先 A、后 AAAA。首个地址族有结果便不查询另一个地址族。不会使用默认的双族并发策略。
+- 固定 hickory-resolver 0.26.4；`new`和`with_server_addresses`默认先A、后AAAA，不探测`::1`。`with_server_addresses_and_ipv6(..., true)`显式选择先AAAA、后A。偏好不代表该族实际可达，也不禁用另一族。`resolve`在首个地址族有结果时便返回；有序查询由调用方决定是否请求备用族。两种入口均不并发查询A和AAAA。
 - 数字 IP 直接返回。其余名称按绝对 DNS 名称处理，不读取系统搜索后缀；ASCII 标签校验允许字母、数字、`-`、`_`。不隐式做 IDNA 转换。
-- 读取一次系统 hosts，静态查询与 Hickory 共享同一份快照。网络查询之前先按既定地址族顺序检查 hosts；首选族没有 hosts 记录时先检查另一族，任一族命中便直接返回，不发上游请求。两族都有 hosts 记录时只返回首选族。使用显式传入的两个 DNS，重复服务器去重。UDP 查询支持 TCP 回退。没有外部备用 DNS。
+- 读取一次系统 hosts，静态查询与 Hickory 共享同一份快照。网络查询之前先按既定地址族顺序检查 hosts；首选族没有 hosts 记录时先检查另一族，任一族命中便直接使用hosts，不发上游请求。两族都有hosts记录时，`resolve`只返回首选族，有序查询分别返回两批。使用显式传入的两个 DNS，重复服务器去重。UDP DNS查询支持TCP传输回退。没有外部备用DNS。
 - 克隆共享最多 1024 条缓存；正向 TTL 上限 300 秒，负向 TTL 上限 30 秒。单次请求最多返回 16 个去重地址。
-- 最多 64 个活动查询。排队和解析共同受 5 秒总期限约束；内部单轮 2 秒、attempts=1。取消立即返回固定类别；等待期间不占普通线程。
+- 最多64个活动查询。`resolve`的排队和解析合计最多5秒；有序查询每族分别最多5秒，调用方必须另外限制整个目标的期限。内部单轮2秒、attempts=1。取消立即返回固定类别，缓存和hosts也不能绕过取消；等待期间不占普通线程。
 - 与旧实现的差异：旧成功缓存统一保留 300 秒，新实现同时尊重服务器更短的 TTL；新实现明确设置有限负缓存。两个给定服务器可并发处理同一查询，但 A/AAAA 顺序不变。
 
 ## 审计兼容范围与预算

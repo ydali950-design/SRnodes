@@ -26,7 +26,7 @@ fn preferred(context: &SessionContext) -> Option<SocketAddr> {
         .preferred()
 }
 
-async fn remembered_race<'a>(
+async fn remembered_sequence<'a>(
     context: &'a SessionContext,
     lookup: impl AddressLookup,
     dial: impl FnMut(SocketAddr) -> Dial<'a>,
@@ -40,12 +40,12 @@ async fn successful_second_address_avoids_repeated_first_blackhole() {
     let (_registry, context) = setup();
     let targets = addresses(2);
     let healthy = targets[1];
-    for expected in [STAGGER, Duration::ZERO] {
+    for expected in [ROTATE_AFTER, Duration::ZERO] {
         let (connected, _peer) = sockets().await;
         let mut connected = Some(connected);
         let probe = Arc::new(Probe::default());
         let start = Instant::now();
-        let _stream = remembered_race(
+        let _stream = remembered_sequence(
             &context,
             TcpLookup::from_addresses(targets.clone()),
             |address| {
@@ -76,14 +76,14 @@ async fn successful_second_address_avoids_repeated_first_blackhole() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn preferred_failure_clears_it_and_falls_back_without_stagger() {
+async fn preferred_failure_clears_it_and_tries_the_next_address_immediately() {
     let (_registry, context) = setup();
     let targets = addresses(2);
     remember(&context, targets[1]);
     let (connected, _peer) = sockets().await;
     let mut connected = Some(connected);
     let probe = Arc::new(Probe::default());
-    let _stream = remembered_race(
+    let _stream = remembered_sequence(
         &context,
         TcpLookup::from_addresses(targets.clone()),
         |address| {
@@ -117,7 +117,7 @@ async fn fixed_window_expiry_gives_recovered_original_address_a_turn() {
     let (connected, _peer) = sockets().await;
     let mut connected = Some(connected);
     let mut starts = Vec::new();
-    let _stream = remembered_race(
+    let _stream = remembered_sequence(
         &context,
         TcpLookup::from_addresses(targets.clone()),
         |address| {
@@ -139,7 +139,7 @@ async fn changed_dns_never_injects_the_previous_success() {
     let (connected, _peer) = sockets().await;
     let mut connected = Some(connected);
     let mut starts = Vec::new();
-    let _stream = remembered_race(
+    let _stream = remembered_sequence(
         &context,
         TcpLookup::from_addresses(targets[1..].to_vec()),
         |address| {
@@ -154,7 +154,7 @@ async fn changed_dns_never_injects_the_previous_success() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn late_preferred_family_does_not_block_or_reorder_later_fair_queue() {
+async fn fallback_history_is_used_only_after_the_preferred_family_budget() {
     let (_registry, context) = setup();
     let first = addresses(2);
     let other: Vec<SocketAddr> = vec![
@@ -170,7 +170,7 @@ async fn late_preferred_family_does_not_block_or_reorder_later_fair_queue() {
     ]));
     let mut connected = Some(connected);
     let probe = Arc::new(Probe::default());
-    let _stream = remembered_race(&context, lookup, |address| {
+    let _stream = remembered_sequence(&context, lookup, |address| {
         if address == other[0] {
             probe.dial(address, Duration::ZERO, Ok(connected.take().unwrap()))
         } else {
@@ -180,13 +180,16 @@ async fn late_preferred_family_does_not_block_or_reorder_later_fair_queue() {
     .await
     .unwrap();
     let starts = probe.starts.lock().unwrap();
-    assert_eq!(starts.len(), 2);
+    assert_eq!(starts.len(), 4);
     assert_eq!(starts[0], (first[0], start));
-    assert_eq!(starts[1], (other[0], start + STAGGER));
+    assert_eq!(starts[1], (first[1], start + ROTATE_AFTER));
+    assert_eq!(starts[2], (other[1], start + FAMILY_BUDGET));
+    assert_eq!(starts[3], (other[0], start + FAMILY_BUDGET + ROTATE_AFTER));
+    assert_eq!(probe.maximum.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]
-async fn first_preference_does_not_disable_family_fairness() {
+async fn successful_address_history_does_not_skip_the_preferred_family() {
     let (_registry, context) = setup();
     let v4 = addresses(2);
     let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
@@ -195,7 +198,7 @@ async fn first_preference_does_not_disable_family_fairness() {
     let mut connected = Some(connected);
     let probe = Arc::new(Probe::default());
     let start = Instant::now();
-    let _stream = remembered_race(
+    let _stream = remembered_sequence(
         &context,
         TcpLookup::from_addresses(vec![v4[0], v4[1], v6]),
         |address| {
@@ -209,9 +212,10 @@ async fn first_preference_does_not_disable_family_fairness() {
     .await
     .unwrap();
     let starts = probe.starts.lock().unwrap();
-    assert_eq!(starts.len(), 2);
+    assert_eq!(starts.len(), 3);
     assert_eq!(starts[0], (v4[1], start));
-    assert_eq!(starts[1], (v6, start + STAGGER));
+    assert_eq!(starts[1], (v4[0], start + ROTATE_AFTER));
+    assert_eq!(starts[2], (v6, start + FAMILY_BUDGET));
 }
 
 #[tokio::test(start_paused = true)]
@@ -221,7 +225,7 @@ async fn confirmed_acl_denial_clears_history_without_a_socket() {
     remember(&context, blocked);
     Arc::make_mut(&mut context.user.config).policy =
         jz_node_config::AccessPolicy::parse("192.0.2.0/24", "", "").unwrap();
-    let result = remembered_race(&context, TcpLookup::from_addresses(vec![blocked]), |_| {
+    let result = remembered_sequence(&context, TcpLookup::from_addresses(vec![blocked]), |_| {
         panic!("ACL denied address was dialed")
     })
     .await;
@@ -237,7 +241,7 @@ async fn cancelling_pending_preference_keeps_history_and_releases_permits() {
     let probe = Arc::new(Probe::default());
     let result = tokio::time::timeout(
         Duration::from_millis(500),
-        remembered_race(
+        remembered_sequence(
             &context,
             TcpLookup::from_addresses(vec![target]),
             |address| probe.dial(address, Duration::from_secs(30), blackhole()),
@@ -261,7 +265,7 @@ async fn global_admission_timeout_does_not_mark_preferred_address_failed() {
         .acquire_many(4)
         .await
         .unwrap();
-    let result = remembered_race(&context, TcpLookup::from_addresses(vec![target]), |_| {
+    let result = remembered_sequence(&context, TcpLookup::from_addresses(vec![target]), |_| {
         Box::pin(async { panic!("dial without admission") })
     })
     .await;
@@ -275,7 +279,7 @@ async fn actual_preferred_socket_timeout_clears_history() {
     let (_registry, context) = setup();
     let target = addresses(1)[0];
     remember(&context, target);
-    let result = remembered_race(&context, TcpLookup::from_addresses(vec![target]), |_| {
+    let result = remembered_sequence(&context, TcpLookup::from_addresses(vec![target]), |_| {
         Box::pin(std::future::pending())
     })
     .await;
@@ -293,7 +297,7 @@ async fn preferred_rotation_clears_only_that_history_and_keeps_limits() {
     remember(&context, targets[1]);
     let start = Instant::now();
     let probe = Arc::new(Probe::default());
-    let result = remembered_race(
+    let result = remembered_sequence(
         &context,
         TcpLookup::from_addresses(targets.clone()),
         |address| {
@@ -325,7 +329,7 @@ async fn late_old_connection_success_does_not_overwrite_newer_success() {
     let (new_stream, _new_peer) = sockets().await;
     let mut old_stream = Some(old_stream);
     let mut new_stream = Some(new_stream);
-    let old = remembered_race(
+    let old = remembered_sequence(
         &context,
         TcpLookup::from_addresses(vec![targets[0]]),
         |_| {
@@ -338,7 +342,7 @@ async fn late_old_connection_success_does_not_overwrite_newer_success() {
     );
     let newer = async {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        remembered_race(
+        remembered_sequence(
             &context,
             TcpLookup::from_addresses(vec![targets[1]]),
             |_| Box::pin(std::future::ready(Ok(new_stream.take().unwrap()))),

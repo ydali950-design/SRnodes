@@ -260,10 +260,10 @@ async fn actual_dns_failure_is_located_at_target_dns_after_a_query_was_received(
         connect_type: ConnectType::Tcp,
     };
     let started = Instant::now();
-    // Match the production streaming TCP resolver + guard + control writes. The
-    // resolver retains its own two-second attempts and five-second total bound.
+    // Match production ordered DNS + guard + control writes. Both families,
+    // admission and connect share the ten-second target deadline.
     let outcome = timeout(
-        Duration::from_secs(7),
+        Duration::from_secs(12),
         located(
             ConnectionStage::TargetConnect,
             context.guard(while_writing(
@@ -279,7 +279,7 @@ async fn actual_dns_failure_is_located_at_target_dns_after_a_query_was_received(
     stop.cancel();
     fixture.await.unwrap();
     let error = outcome
-        .expect("resolver exceeded its existing total bound")
+        .expect("resolver exceeded the fixed target deadline")
         .unwrap_err();
     assert!(
         queries.load(Ordering::SeqCst) > 0,
@@ -294,6 +294,9 @@ async fn actual_dns_failure_is_located_at_target_dns_after_a_query_was_received(
         }
         TransportError::Network(jz_runtime_net::RuntimeNetError::Timeout) => {
             assert!(elapsed_ms >= 5_000);
+        }
+        TransportError::Timeout => {
+            assert!(elapsed_ms >= 10_000);
         }
         other => panic!("unexpected DNS failure: {other:?}"),
     }

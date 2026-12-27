@@ -1,10 +1,9 @@
-//! TCP-only streaming resolution and bounded staggered connection attempts.
+//! Ordered target resolution and one bounded TCP socket attempt at a time.
 use std::collections::VecDeque;
-use std::future::{pending, poll_fn, Future};
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use jz_node_config::header::TargetHeader;
@@ -14,37 +13,34 @@ use jz_runtime_transport::{
     TransportError, CONNECT_TIMEOUT,
 };
 use tokio::net::TcpStream;
-use tokio::sync::SemaphorePermit;
 use tokio::time::Instant;
 
-const STAGGER: Duration = Duration::from_millis(250);
+const FAMILY_BUDGET: Duration = Duration::from_secs(5);
 const ROTATE_AFTER: Duration = Duration::from_secs(3);
-const MAX_IN_FLIGHT: usize = 4;
 const MAX_ADDRESSES: usize = 32;
 
 type Dial<'a> = Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + 'a>>;
-type Admission<'a> = Pin<Box<dyn Future<Output = io::Result<SemaphorePermit<'a>>> + Send + 'a>>;
 
-// Test seams exercise scheduling/cancellation without relying on WAN failures.
+// Test seams exercise ordering and cancellation without depending on WAN faults.
 trait AddressLookup {
+    fn has_pending_family(&self) -> bool;
     fn next(
         &mut self,
     ) -> impl Future<Output = Option<Result<Vec<SocketAddr>, RuntimeNetError>>> + Send;
 }
 impl AddressLookup for TcpLookup {
+    fn has_pending_family(&self) -> bool {
+        TcpLookup::has_pending_family(self)
+    }
+
     async fn next(&mut self) -> Option<Result<Vec<SocketAddr>, RuntimeNetError>> {
         TcpLookup::next(self).await
     }
 }
 
 struct Attempt<'a> {
-    future: Dial<'a>,
-    admission: Admission<'a>,
-    permit: Option<SemaphorePermit<'a>>,
     started: Instant,
-    dial_started: Option<Instant>,
     ipv6: bool,
-    address: SocketAddr,
     diagnostics: Option<&'a ConnectDiagnostics>,
 }
 impl Attempt<'_> {
@@ -56,42 +52,8 @@ impl Attempt<'_> {
 }
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        // Includes losing races and parent cancellation. No task/socket is detached.
+        // Parent cancellation drops the socket future and permit in place.
         self.finish(ConnectAttemptOutcome::Abandoned);
-    }
-}
-
-enum AttemptEvent {
-    Admitted,
-    Completed(usize, io::Result<TcpStream>),
-}
-
-fn poll_attempts(attempts: &mut [Attempt<'_>], cx: &mut Context<'_>) -> Poll<AttemptEvent> {
-    let mut admitted = false;
-    for (index, attempt) in attempts.iter_mut().enumerate() {
-        if attempt.dial_started.is_none() {
-            match attempt.admission.as_mut().poll(cx) {
-                Poll::Ready(Ok(permit)) => {
-                    attempt.permit = Some(permit);
-                    attempt.dial_started = Some(Instant::now());
-                    admitted = true;
-                }
-                Poll::Ready(Err(error)) => {
-                    return Poll::Ready(AttemptEvent::Completed(index, Err(error)));
-                }
-                Poll::Pending => continue,
-            }
-        }
-        if let Poll::Ready(result) = attempt.future.as_mut().poll(cx) {
-            return Poll::Ready(AttemptEvent::Completed(index, result));
-        }
-    }
-    if admitted {
-        // Recompute rotation timers after admission, even when every socket is
-        // still pending and no DNS result or stagger timer will wake the loop.
-        Poll::Ready(AttemptEvent::Admitted)
-    } else {
-        Poll::Pending
     }
 }
 
@@ -99,17 +61,17 @@ pub(super) async fn target(
     context: &SessionContext,
     header: &TargetHeader,
 ) -> Result<TcpStream, TransportError> {
-    let dns_started = Instant::now();
+    let started = Instant::now();
     context.ensure_active()?;
     let lookup = context
         .services
         .resolver
         .tcp_lookup(&header.address, header.port, &context.view.cancel)
         .map_err(|error| {
-            TransportError::from(error).at(ConnectionStage::TargetDns, dns_started.elapsed())
+            TransportError::from(error).at(ConnectionStage::TargetDns, started.elapsed())
         })?;
     let history = context.tcp_address_history(header)?;
-    run(context, lookup, dns_started, history).await
+    run(context, lookup, started, history).await
 }
 
 #[cfg(test)]
@@ -150,13 +112,15 @@ async fn run(
 }
 
 #[cfg(test)]
-async fn race<'a>(
+async fn sequence<'a>(
     context: &'a SessionContext,
     lookup: impl AddressLookup,
     started: Instant,
     dial: impl FnMut(SocketAddr) -> Dial<'a>,
 ) -> Result<TcpStream, TransportError> {
-    schedule(context, lookup, started, &mut None, None, dial).await
+    context
+        .guard(schedule(context, lookup, started, &mut None, None, dial))
+        .await
 }
 
 async fn schedule<'a>(
@@ -167,116 +131,82 @@ async fn schedule<'a>(
     history: Option<TcpAddressHistory<'_>>,
     mut dial: impl FnMut(SocketAddr) -> Dial<'a>,
 ) -> Result<TcpStream, TransportError> {
-    let mut deadline = None;
-    let mut next_start = started;
-    let mut queued = VecDeque::new();
+    // DNS, global admission and every socket share this absolute deadline.
+    let deadline = started + CONNECT_TIMEOUT;
+    let preferred_deadline = started + FAMILY_BUDGET;
+    let mut first_family = true;
     let mut seen = Vec::new();
-    let mut attempts: Vec<Attempt<'a>> = Vec::new();
-    let mut dns_done = false;
-    let mut last_dns = None;
     let mut attempted = false;
-    let mut first_selection = true;
-    let mut last_family = None;
     let mut denied = false;
+    let mut last_dns = None;
     let mut last = TransportError::Policy;
-    let mut event = None;
-    loop {
+
+    while lookup.has_pending_family() {
         context.ensure_active()?;
-        let now = Instant::now();
-        if deadline.is_some_and(|deadline| now >= deadline) {
-            for attempt in &mut attempts {
-                if attempt.dial_started.is_some() {
-                    if let Some(history) = &history {
-                        history.failed(attempt.address);
-                    }
-                }
-                attempt.finish(ConnectAttemptOutcome::TimedOut);
-            }
+        if Instant::now() >= deadline {
             return Err(TransportError::Timeout);
         }
-        if let Some(AttemptEvent::Completed(index, result)) = event.take() {
-            let mut attempt: Attempt<'a> = attempts.remove(index);
-            match result {
-                Ok(stream) => {
-                    context.ensure_active()?;
-                    stream.set_nodelay(true)?;
-                    if let Some(history) = &history {
-                        history.succeeded(attempt.address)?;
-                    }
-                    attempt.finish(ConnectAttemptOutcome::Connected);
-                    return Ok(stream);
-                }
-                Err(error) => {
-                    if attempt.dial_started.is_some() {
-                        if let Some(history) = &history {
-                            history.failed(attempt.address);
-                        }
-                    }
-                    attempt.finish(ConnectAttemptOutcome::Io(error.kind()));
-                    last = error.into();
-                    next_start = now;
-                }
-            }
+        let query_deadline = if first_family {
+            preferred_deadline
+        } else {
+            deadline
+        };
+        let batch = tokio::time::timeout_at(query_deadline, lookup.next()).await;
+        context.ensure_active()?;
+        if Instant::now() >= deadline {
+            return Err(TransportError::Timeout);
         }
-        // Approved addresses waiting for global admission are alternatives too.
-        // They must be able to displace a slow permit holder when the address
-        // queue is empty. Admission wait itself never consumes a socket's slice.
-        // A single address, or the final live group, keeps the full ten-second budget.
-        if !queued.is_empty()
-            || attempts
-                .iter()
-                .any(|attempt| attempt.dial_started.is_none())
-        {
-            // A wakeup at the rotation boundary may also have made a socket
-            // successful. Poll it before discarding any slow attempt.
-            event = poll_fn(|cx| {
-                Poll::Ready(match poll_attempts(&mut attempts, cx) {
-                    Poll::Ready(result) => Some(result),
-                    Poll::Pending => None,
-                })
-            })
-            .await;
-            if event.is_some() {
+        let has_fallback = lookup.has_pending_family();
+        let family_deadline = if first_family && has_fallback {
+            preferred_deadline
+        } else {
+            deadline
+        };
+        first_family = false;
+        let addresses = match batch {
+            Ok(Some(Ok(addresses))) => addresses,
+            Ok(Some(Err(RuntimeNetError::Cancelled))) => return Err(TransportError::Cancelled),
+            Ok(Some(Err(error))) => {
+                last_dns = Some(TransportError::from(error));
                 continue;
             }
-            // Fill one released slot before considering another rotation. Several
-            // admissions can complete together; one remaining address must not
-            // displace every socket that reaches its slice at the same instant.
-            if let Some((index, _)) = attempts
-                .iter()
-                .enumerate()
-                .filter_map(|(index, attempt)| attempt.dial_started.map(|started| (index, started)))
-                .filter(|(_, started)| now >= *started + ROTATE_AFTER)
-                .min_by_key(|(_, started)| *started)
-            {
-                let mut attempt = attempts.remove(index);
+            Err(_) => {
+                last_dns = Some(TransportError::Network(RuntimeNetError::Timeout));
+                continue;
+            }
+            Ok(None) => break,
+        };
+        let mut queued = VecDeque::new();
+        for address in addresses {
+            if seen.contains(&address) || seen.len() >= MAX_ADDRESSES {
+                continue;
+            }
+            seen.push(address);
+            if context.allow_tcp_target(address)? {
+                queued.push_back(address);
+            } else {
                 if let Some(history) = &history {
-                    history.failed(attempt.address);
+                    history.failed(address);
                 }
-                attempt.finish(ConnectAttemptOutcome::TimedOut);
-                last = TransportError::Timeout;
+                denied = true;
             }
         }
-        if !queued.is_empty()
-            && attempts.len() < MAX_IN_FLIGHT
-            && (attempts.is_empty() || now >= next_start)
+        // A history hint may reorder this family only. It cannot skip the
+        // preferred family, inject an old address, or start the other query.
+        if let Some(index) = history
+            .as_ref()
+            .and_then(TcpAddressHistory::preferred)
+            .and_then(|preferred| queued.iter().position(|address| *address == preferred))
         {
-            let preferred = if first_selection {
-                first_selection = false;
-                history.as_ref().and_then(TcpAddressHistory::preferred)
-            } else {
-                None
-            };
-            let index = preferred
-                .and_then(|preferred| queued.iter().position(|address| *address == preferred))
-                .or_else(|| {
-                    queued
-                        .iter()
-                        .position(|address: &SocketAddr| Some(address.is_ipv6()) != last_family)
-                })
-                .unwrap_or(0);
             let address = queued.remove(index).ok_or(TransportError::State)?;
-            // Recheck both ACL and account immediately before each socket operation.
+            queued.push_front(address);
+        }
+        while let Some(address) = queued.pop_front() {
+            context.ensure_active()?;
+            if Instant::now() >= family_deadline {
+                last = TransportError::Timeout;
+                break;
+            }
             if !context.allow_tcp_target(address)? {
                 if let Some(history) = &history {
                     history.failed(address);
@@ -284,85 +214,99 @@ async fn schedule<'a>(
                 denied = true;
                 continue;
             }
-            let admission = Box::pin(async move {
-                let permit = context
-                    .services
-                    .tcp_dial_slots
-                    .acquire()
-                    .await
-                    .map_err(|_| io::Error::from(io::ErrorKind::Other))?;
-                context.account.ensure_active()?;
-                Ok(permit)
-            });
-            attempts.push(Attempt {
-                future: dial(address),
-                admission,
-                permit: None,
-                started: now,
-                dial_started: None,
-                ipv6: address.is_ipv6(),
-                address,
-                diagnostics: Some(&context.services.connect_diagnostics),
-            });
-            // DNS owns its separate five-second bound. A late first DNS answer
-            // never consumes the single-address ten-second connection budget.
-            deadline.get_or_insert(now + CONNECT_TIMEOUT);
-            dial_started.get_or_insert(now);
+            let attempt_started = Instant::now();
+            dial_started.get_or_insert(attempt_started);
             attempted = true;
-            last_family = Some(address.is_ipv6());
-            next_start = now + STAGGER;
-        }
-        if dns_done && queued.is_empty() && attempts.is_empty() {
-            return Err(if attempted {
-                last
-            } else if denied {
-                TransportError::Policy
+            let mut attempt = Attempt {
+                started: attempt_started,
+                ipv6: address.is_ipv6(),
+                diagnostics: Some(&context.services.connect_diagnostics),
+            };
+            let permit = match tokio::time::timeout_at(
+                family_deadline,
+                context.services.tcp_dial_slots.acquire(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    attempt.finish(ConnectAttemptOutcome::Io(io::ErrorKind::Other));
+                    return Err(TransportError::Io(io::ErrorKind::Other));
+                }
+                Err(_) => {
+                    // No socket ran: admission pressure is not target failure.
+                    attempt.finish(ConnectAttemptOutcome::TimedOut);
+                    last = TransportError::Timeout;
+                    break;
+                }
+            };
+            context.ensure_active()?;
+            if Instant::now() >= family_deadline {
+                attempt.finish(ConnectAttemptOutcome::TimedOut);
+                last = TransportError::Timeout;
+                break;
+            }
+            if !context.allow_tcp_target(address)? {
+                if let Some(history) = &history {
+                    history.failed(address);
+                }
+                denied = true;
+                continue;
+            }
+            let socket_deadline = if !queued.is_empty() || has_fallback {
+                family_deadline.min(Instant::now() + ROTATE_AFTER)
             } else {
-                last_dns
-                    .unwrap_or(TransportError::Policy)
-                    .at(ConnectionStage::TargetDns, started.elapsed())
-            });
-        }
-        let mut wake = deadline;
-        if !queued.is_empty() && attempts.len() < MAX_IN_FLIGHT {
-            wake = Some(wake.map_or(next_start, |wake| wake.min(next_start)));
-        }
-        if !queued.is_empty()
-            || attempts
-                .iter()
-                .any(|attempt| attempt.dial_started.is_none())
-        {
-            for attempt in &attempts {
-                if let Some(started) = attempt.dial_started {
-                    let rotate = started + ROTATE_AFTER;
-                    wake = Some(wake.map_or(rotate, |wake| wake.min(rotate)));
-                }
-            }
-        }
-        tokio::select! {
-            biased;
-            result = poll_fn(|cx| poll_attempts(&mut attempts, cx)), if !attempts.is_empty() => {
-                event = Some(result);
-            }
-            batch = lookup.next(), if !dns_done => {
-                match batch {
-                    None => dns_done = true,
-                    Some(Err(error)) => last_dns = Some(error.into()),
-                    Some(Ok(addresses)) => {
-                        for address in addresses {
-                            if seen.contains(&address) || seen.len() >= MAX_ADDRESSES { continue; }
-                            seen.push(address);
-                            if context.allow_tcp_target(address)? { queued.push_back(address); }
-                            else {
-                                if let Some(history) = &history { history.failed(address); }
-                                denied = true;
-                            }
+                family_deadline
+            };
+            // timeout owns the only socket future. It is fully dropped before
+            // the next address can acquire a permit or construct a new future.
+            let result = tokio::time::timeout_at(socket_deadline, dial(address)).await;
+            drop(permit);
+            context.ensure_active()?;
+            match result {
+                Ok(Ok(stream)) if Instant::now() < family_deadline => {
+                    if let Err(error) = stream.set_nodelay(true) {
+                        if let Some(history) = &history {
+                            history.failed(address);
                         }
+                        attempt.finish(ConnectAttemptOutcome::Io(error.kind()));
+                        last = error.into();
+                        continue;
                     }
+                    if let Some(history) = &history {
+                        history.succeeded(address)?;
+                    }
+                    attempt.finish(ConnectAttemptOutcome::Connected);
+                    return Ok(stream);
+                }
+                Ok(Err(error)) => {
+                    if let Some(history) = &history {
+                        history.failed(address);
+                    }
+                    attempt.finish(ConnectAttemptOutcome::Io(error.kind()));
+                    last = error.into();
+                }
+                Err(_) | Ok(Ok(_)) => {
+                    if let Some(history) = &history {
+                        history.failed(address);
+                    }
+                    attempt.finish(ConnectAttemptOutcome::TimedOut);
+                    last = TransportError::Timeout;
                 }
             }
-            _ = async { if let Some(wake) = wake { tokio::time::sleep_until(wake).await } else { pending::<()>().await } } => {}
         }
+    }
+    context.ensure_active()?;
+    if Instant::now() >= deadline {
+        Err(TransportError::Timeout)
+    } else if attempted {
+        Err(last)
+    } else if denied {
+        Err(TransportError::Policy)
+    } else {
+        Err(last_dns
+            .unwrap_or(TransportError::Policy)
+            .at(ConnectionStage::TargetDns, started.elapsed()))
     }
 }
 

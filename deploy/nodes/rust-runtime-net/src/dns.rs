@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -25,46 +26,56 @@ const MAX_CONCURRENT: usize = 64;
 
 type FamilyLookup = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, RuntimeNetError>> + Send>>;
 
-/// A caller-polled TCP lookup: neither family waits for the other, and dropping
-/// the lookup cancels its outstanding work. UDP keeps its existing resolve path.
+/// Caller-polled, ordered address families. Only the requested family performs
+/// work; dropping `next()` abandons that family without starting the next one.
 pub struct TcpLookup {
-    ready: Option<Vec<SocketAddr>>,
-    first: Option<FamilyLookup>,
-    second: Option<FamilyLookup>,
+    families: VecDeque<FamilyLookup>,
+    cancel: CancellationToken,
 }
 
 impl TcpLookup {
     /// Already-resolved addresses still pass transport ACLs before dialing.
     pub fn from_addresses(addresses: Vec<SocketAddr>) -> Self {
+        Self::ready(addresses, &CancellationToken::new())
+    }
+
+    fn ready(addresses: Vec<SocketAddr>, cancel: &CancellationToken) -> Self {
+        let mut families = VecDeque::new();
+        if let Some(first) = addresses.first() {
+            for ipv6 in [first.is_ipv6(), !first.is_ipv6()] {
+                let mut batch = Vec::new();
+                for address in addresses.iter().filter(|address| address.is_ipv6() == ipv6) {
+                    if !batch.contains(address) {
+                        batch.push(*address);
+                    }
+                    if batch.len() == MAX_RESULTS {
+                        break;
+                    }
+                }
+                if !batch.is_empty() {
+                    families.push_back(Box::pin(async move { Ok(batch) }) as FamilyLookup);
+                }
+            }
+        }
         Self {
-            ready: Some(addresses.into_iter().take(MAX_RESULTS).collect()),
-            first: None,
-            second: None,
+            families,
+            cancel: cancel.clone(),
         }
     }
 
+    /// True when another family can be requested. This never polls DNS.
+    pub fn has_pending_family(&self) -> bool {
+        !self.families.is_empty()
+    }
+
     pub async fn next(&mut self) -> Option<Result<Vec<SocketAddr>, RuntimeNetError>> {
-        if let Some(ready) = self.ready.take() {
-            return Some(Ok(ready));
+        // Take ownership before awaiting: an outer family deadline must drop
+        // this work, rather than resume the expired family on the next call.
+        let family = self.families.pop_front()?;
+        if self.cancel.is_cancelled() {
+            return Some(Err(RuntimeNetError::Cancelled));
         }
-        match (&mut self.first, &mut self.second) {
-            (Some(first), Some(second)) => tokio::select! {
-                biased;
-                result = first => { self.first = None; Some(result) }
-                result = second => { self.second = None; Some(result) }
-            },
-            (Some(first), None) => {
-                let result = first.await;
-                self.first = None;
-                Some(result)
-            }
-            (None, Some(second)) => {
-                let result = second.await;
-                self.second = None;
-                Some(result)
-            }
-            (None, None) => None,
-        }
+        Some(family.await)
     }
 }
 
@@ -78,9 +89,20 @@ pub struct DnsResolver {
 }
 
 impl DnsResolver {
-    /// TCP consumes both address families as they complete. Hosts remains
-    /// authoritative across families; no network query supplements a hosts hit.
+    /// Compatibility entry point for the ordered target lookup.
     pub fn tcp_lookup(
+        &self,
+        target: &TargetAddress,
+        port: u16,
+        cancel: &CancellationToken,
+    ) -> Result<TcpLookup, RuntimeNetError> {
+        self.ordered_lookup(target, port, cancel)
+    }
+
+    /// Each `next()` starts one family in preference order. The caller owns
+    /// the complete target deadline across DNS and socket attempts. Hosts is
+    /// authoritative across families; network DNS never supplements a hosts hit.
+    pub fn ordered_lookup(
         &self,
         target: &TargetAddress,
         port: u16,
@@ -94,12 +116,12 @@ impl DnsResolver {
         }
         let host = match target {
             TargetAddress::Ip(ip) => {
-                return Ok(TcpLookup::from_addresses(vec![SocketAddr::new(*ip, port)]));
+                return Ok(TcpLookup::ready(vec![SocketAddr::new(*ip, port)], cancel));
             }
             TargetAddress::Domain(host) => host,
         };
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(TcpLookup::from_addresses(vec![SocketAddr::new(ip, port)]));
+            return Ok(TcpLookup::ready(vec![SocketAddr::new(ip, port)], cancel));
         }
         let name = exact_name(host)?;
         let types = if self.resolver.options().ip_strategy == LookupIpStrategy::Ipv6thenIpv4 {
@@ -123,15 +145,8 @@ impl DnsResolver {
             }
         }
         if !hosts.is_empty() {
-            // Unlike the UDP path, TCP may try both hosts families. Each keeps
-            // its original 16-address bound; the dialer fairly schedules both.
-            return Ok(TcpLookup {
-                ready: Some(hosts),
-                first: None,
-                second: None,
-            });
+            return Ok(TcpLookup::ready(hosts, cancel));
         }
-        let deadline = tokio::time::Instant::now() + TOTAL_TIMEOUT;
         let family = |record_type| {
             let resolver = self.resolver.clone();
             let permits = self.permits.clone();
@@ -139,14 +154,23 @@ impl DnsResolver {
             let name = name.clone();
             let cancel = cancel.clone();
             Box::pin(async move {
+                // A previous family's socket attempts do not consume this
+                // family's DNS allowance. The caller still bounds the target.
+                let deadline = tokio::time::Instant::now() + TOTAL_TIMEOUT;
                 let lookup = async {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(RuntimeNetError::Timeout);
                     }
                     let query = Query::query(name.clone(), record_type);
-                    if let Some(addresses) = hot_cache.get(&query, port, std::time::Instant::now())
+                    if let Some(mut addresses) =
+                        hot_cache.get(&query, port, std::time::Instant::now())
                     {
-                        return Ok(addresses);
+                        addresses.retain(|address| {
+                            address.is_ipv6() == (record_type == RecordType::AAAA)
+                        });
+                        if !addresses.is_empty() {
+                            return Ok(addresses);
+                        }
                     }
                     let _permit = permits
                         .acquire()
@@ -157,9 +181,15 @@ impl DnsResolver {
                     }
                     // Another admitted lookup may have populated the cache
                     // while this family was waiting for its permit.
-                    if let Some(addresses) = hot_cache.get(&query, port, std::time::Instant::now())
+                    if let Some(mut addresses) =
+                        hot_cache.get(&query, port, std::time::Instant::now())
                     {
-                        return Ok(addresses);
+                        addresses.retain(|address| {
+                            address.is_ipv6() == (record_type == RecordType::AAAA)
+                        });
+                        if !addresses.is_empty() {
+                            return Ok(addresses);
+                        }
                     }
                     let lookup_started = std::time::Instant::now();
                     let response = resolver
@@ -170,7 +200,8 @@ impl DnsResolver {
                         response
                             .answers()
                             .iter()
-                            .filter_map(|record| record.data.ip_addr()),
+                            .filter_map(|record| record.data.ip_addr())
+                            .filter(|ip| ip.is_ipv6() == (record_type == RecordType::AAAA)),
                         port,
                     );
                     if addresses.is_empty() {
@@ -192,9 +223,8 @@ impl DnsResolver {
             }) as FamilyLookup
         };
         Ok(TcpLookup {
-            ready: None,
-            first: Some(family(types[0])),
-            second: Some(family(types[1])),
+            families: VecDeque::from([family(types[0]), family(types[1])]),
+            cancel: cancel.clone(),
         })
     }
 
@@ -204,15 +234,10 @@ impl DnsResolver {
 
     /// Explicit ports allow loopback fixtures without changing host DNS settings.
     pub fn with_server_addresses(servers: [SocketAddr; 2]) -> Result<Self, RuntimeNetError> {
-        // The pinned legacy resolver chooses AAAA first only when an IPv6 UDP
-        // socket can connect to ::1. No DNS query or external traffic is sent.
-        let ipv6 = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
-            .and_then(|socket| socket.connect((std::net::Ipv6Addr::LOCALHOST, 0)))
-            .is_ok();
-        Self::with_server_addresses_and_ipv6(servers, ipv6)
+        Self::with_server_addresses_and_ipv6(servers, false)
     }
 
-    /// Inject the established startup capability for deterministic dual-stack tests.
+    /// Explicit preference only; this does not claim either family is reachable.
     pub fn with_server_addresses_and_ipv6(
         servers: [SocketAddr; 2],
         ipv6: bool,

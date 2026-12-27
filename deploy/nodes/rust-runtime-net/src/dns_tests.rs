@@ -155,30 +155,184 @@ fn set_hosts(resolver: &mut DnsResolver, hosts: Hosts) {
 }
 
 #[tokio::test]
-async fn tcp_first_family_progresses_while_other_dns_family_is_silent() {
-    for (answer, expected_ipv6) in [(Answer::V4SilentV6, false), (Answer::V6SilentV4, true)] {
+async fn default_resolver_preference_is_ipv4_without_a_loopback_capability_probe() {
+    let resolver =
+        DnsResolver::with_server_addresses(["127.0.0.1:5353".parse().unwrap(); 2]).unwrap();
+    assert_eq!(
+        resolver.resolver.options().ip_strategy,
+        LookupIpStrategy::Ipv4thenIpv6
+    );
+}
+
+#[tokio::test]
+async fn literal_lookup_has_one_exact_family_and_never_queries_dns() {
+    let fixture = Fixture::start(Answer::Silent).await;
+    let resolver = fixture.resolver_with_ipv6(true);
+    for ip in ["192.0.2.18", "2001:db8::18"] {
+        for target in [
+            TargetAddress::Ip(ip.parse().unwrap()),
+            TargetAddress::Domain(ip.into()),
+        ] {
+            let mut lookup = resolver
+                .ordered_lookup(&target, 8443, &CancellationToken::new())
+                .unwrap();
+            assert_eq!(
+                lookup.next().await.unwrap().unwrap(),
+                vec![SocketAddr::new(ip.parse().unwrap(), 8443)]
+            );
+            assert!(!lookup.has_pending_family());
+            assert!(lookup.next().await.is_none());
+        }
+    }
+    assert!(fixture.seen.lock().unwrap().is_empty());
+    let expected: Vec<SocketAddr> = vec![
+        "127.0.0.1:1".parse().unwrap(),
+        "127.0.0.1:2".parse().unwrap(),
+    ];
+    let mut lookup = TcpLookup::from_addresses(expected.clone());
+    assert_eq!(lookup.next().await.unwrap().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn hosts_yield_separate_ordered_families_without_network_supplement() {
+    let fixture = Fixture::start(Answer::Both).await;
+    for ipv6 in [false, true] {
+        let mut resolver = fixture.resolver_with_ipv6(ipv6);
+        let mut hosts = Hosts::default();
+        hosts
+            .read_hosts_conf(
+                b"192.0.2.18 ordered-hosts.example\n2001:db8::18 ordered-hosts.example\n"
+                    .as_slice(),
+            )
+            .unwrap();
+        set_hosts(&mut resolver, hosts);
+        let cancel = CancellationToken::new();
+        let target = TargetAddress::Domain("ordered-hosts.example".into());
+        let mut lookup = resolver.ordered_lookup(&target, 443, &cancel).unwrap();
+        for family in [ipv6, !ipv6] {
+            let addresses = lookup.next().await.unwrap().unwrap();
+            assert_eq!(addresses.len(), 1);
+            assert_eq!(addresses[0].is_ipv6(), family);
+        }
+        assert!(!lookup.has_pending_family());
+        let mut cancelled = resolver.ordered_lookup(&target, 443, &cancel).unwrap();
+        cancel.cancel();
+        assert_eq!(
+            cancelled.next().await.unwrap(),
+            Err(RuntimeNetError::Cancelled)
+        );
+    }
+    assert!(fixture.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_family_bounds_queue_time_from_its_first_poll_and_drop_advances() {
+    let resolver =
+        DnsResolver::with_server_addresses(["127.0.0.1:5353".parse().unwrap(); 2]).unwrap();
+    let _held = resolver
+        .permits
+        .acquire_many(MAX_CONCURRENT as u32)
+        .await
+        .unwrap();
+    let target = TargetAddress::Domain("ordered-queue.example".into());
+    let mut lookup = resolver
+        .ordered_lookup(&target, 443, &CancellationToken::new())
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let started = tokio::time::Instant::now();
+    assert_eq!(lookup.next().await.unwrap(), Err(RuntimeNetError::Timeout));
+    assert_eq!(started.elapsed(), TOTAL_TIMEOUT);
+    assert!(lookup.has_pending_family());
+    let started = tokio::time::Instant::now();
+    assert_eq!(lookup.next().await.unwrap(), Err(RuntimeNetError::Timeout));
+    assert_eq!(started.elapsed(), TOTAL_TIMEOUT);
+    assert!(!lookup.has_pending_family());
+
+    let cancel = CancellationToken::new();
+    let mut lookup = resolver.ordered_lookup(&target, 443, &cancel).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), lookup.next())
+            .await
+            .is_err()
+    );
+    assert!(lookup.has_pending_family());
+    cancel.cancel();
+    assert_eq!(
+        lookup.next().await.unwrap(),
+        Err(RuntimeNetError::Cancelled)
+    );
+    assert!(!lookup.has_pending_family());
+}
+
+#[tokio::test]
+async fn preferred_dns_failure_does_not_start_fallback_until_requested() {
+    for (answer, ipv6) in [(Answer::V6SilentV4, false), (Answer::V4SilentV6, true)] {
         let fixture = Fixture::start(answer).await;
-        // Prefer the silent family to prove preference cannot block the healthy one.
-        let resolver = fixture.resolver_with_ipv6(!expected_ipv6);
+        let resolver = fixture.resolver_with_ipv6(ipv6);
+        let mut lookup = resolver
+            .ordered_lookup(
+                &TargetAddress::Domain("ordered-silent.example".into()),
+                443,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(6), lookup.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        let preferred = if ipv6 {
+            RecordType::AAAA
+        } else {
+            RecordType::A
+        };
+        assert!(fixture
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, kind)| *kind == preferred));
+        let addresses = lookup.next().await.unwrap().unwrap();
+        assert!(addresses.iter().all(|address| address.is_ipv6() != ipv6));
+    }
+}
+
+#[tokio::test]
+async fn ordered_lookup_queries_only_the_requested_family_in_preference_order() {
+    for ipv6 in [false, true] {
+        let fixture = Fixture::start(Answer::Both).await;
+        let resolver = fixture.resolver_with_ipv6(ipv6);
         let cancel = CancellationToken::new();
         let mut lookup = resolver
-            .tcp_lookup(
+            .ordered_lookup(
                 &TargetAddress::Domain("tcp-fast-family.example".into()),
                 443,
                 &cancel,
             )
             .unwrap();
+        assert!(lookup.has_pending_family());
+        assert!(fixture.seen.lock().unwrap().is_empty());
         let addresses = tokio::time::timeout(Duration::from_secs(1), lookup.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(addresses.len(), 1);
-        assert_eq!(addresses[0].is_ipv6(), expected_ipv6);
-        let seen = fixture.seen.lock().unwrap();
-        assert!(seen.iter().any(|(_, kind)| *kind == RecordType::A));
-        assert!(seen.iter().any(|(_, kind)| *kind == RecordType::AAAA));
-        drop(seen);
+        assert_eq!(addresses[0].is_ipv6(), ipv6);
+        let preferred = if ipv6 {
+            RecordType::AAAA
+        } else {
+            RecordType::A
+        };
+        assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+        assert_eq!(fixture.seen.lock().unwrap()[0].1, preferred);
+        assert!(lookup.has_pending_family());
+        let addresses = lookup.next().await.unwrap().unwrap();
+        assert_eq!(addresses.len(), 1);
+        assert_eq!(addresses[0].is_ipv6(), !ipv6);
+        assert_eq!(fixture.seen.lock().unwrap().len(), 2);
+        assert!(!lookup.has_pending_family());
+        assert!(lookup.next().await.is_none());
         drop(lookup);
         assert_eq!(resolver.permits.available_permits(), MAX_CONCURRENT);
     }
@@ -291,7 +445,7 @@ async fn tcp_cancelled_queued_family_lookups_release_shared_admission() {
 }
 
 #[tokio::test]
-async fn ipv6_capability_preserves_legacy_aaaa_first_and_a_fallback() {
+async fn explicit_ipv6_preference_queries_aaaa_first_and_falls_back_to_a() {
     for answer in [Answer::V6, Answer::V4] {
         let fixture = Fixture::start(answer).await;
         let resolver = fixture.resolver_with_ipv6(true);
@@ -479,6 +633,19 @@ async fn dual_family_hosts_follow_preference_and_bound_unique_results() {
             })
             .collect();
         assert_eq!(addresses, expected);
+        let mut ordered = resolver
+            .ordered_lookup(
+                &TargetAddress::Domain("hosts-fixture.example".into()),
+                443,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(ordered.next().await.unwrap().unwrap(), expected);
+        assert!(ordered.has_pending_family());
+        let fallback = ordered.next().await.unwrap().unwrap();
+        assert_eq!(fallback.len(), MAX_RESULTS);
+        assert!(fallback.iter().all(|address| address.is_ipv6() != ipv6));
+        assert!(!ordered.has_pending_family());
         assert!(fixture.seen.lock().unwrap().is_empty());
     }
 }
@@ -744,7 +911,7 @@ async fn hosts_in_the_other_family_override_a_hot_network_answer() {
 }
 
 #[tokio::test]
-async fn hot_cache_does_not_override_cancellation_or_a_tcp_lookup_deadline() {
+async fn hot_cache_preserves_cancellation_and_unused_families_start_their_budget_on_poll() {
     let fixture = Fixture::start(Answer::Both).await;
     let resolver = fixture.resolver();
     let target = TargetAddress::Domain("hot-cancel.example".into());
@@ -767,15 +934,16 @@ async fn hot_cache_does_not_override_cancellation_or_a_tcp_lookup_deadline() {
     for _ in 0..2 {
         assert_eq!(tcp.next().await.unwrap(), Err(RuntimeNetError::Cancelled));
     }
-    let mut expired = resolver
+    let mut delayed = resolver
         .tcp_lookup(&target, 443, &CancellationToken::new())
         .unwrap();
-    // Hickory uses std::time::Instant. Advancing Tokio time leaves the positive
-    // cache live, so only the per-lookup deadline can reject these addresses.
+    // A caller may spend time dialing the previous family. An unpolled family
+    // has not spent any DNS budget; the caller separately bounds the target.
     tokio::time::pause();
     tokio::time::advance(TOTAL_TIMEOUT + Duration::from_millis(1)).await;
-    for _ in 0..2 {
-        assert_eq!(expired.next().await.unwrap(), Err(RuntimeNetError::Timeout));
+    for ipv6 in [false, true] {
+        let addresses = delayed.next().await.unwrap().unwrap();
+        assert!(addresses.iter().all(|address| address.is_ipv6() == ipv6));
     }
     assert_eq!(fixture.seen.lock().unwrap().len(), 2);
 }
