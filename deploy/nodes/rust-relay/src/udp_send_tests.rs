@@ -234,7 +234,10 @@ async fn legacy_and_classified_sends_share_success_history_on_real_socket() {
             assert!(!error.can_retry_target());
             assert_eq!(meter.snapshot().unwrap().u, 0);
             book.retire(&meter).unwrap();
-            let error = upload.send_to_classified(b"late", target).await.unwrap_err();
+            let error = upload
+                .send_to_classified(b"late", target)
+                .await
+                .unwrap_err();
             assert_eq!(error.origin(), UdpSendErrorOrigin::AccountOrState);
             assert!(!error.can_retry_target());
         }
