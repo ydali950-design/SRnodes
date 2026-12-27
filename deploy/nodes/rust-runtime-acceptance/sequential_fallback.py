@@ -1,0 +1,943 @@
+#!/usr/bin/env python3
+"""Actual runtime/Mihomo target-family checks in a loopback-only namespace."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import struct
+import threading
+import time
+
+from dns_check import (SafeParser, cleanup_fixture, dns_text, executable,
+                       launch_runtime, prepare_output, query_question, rewrite_private)
+from dns_compare import BacklogBlocker, SynCapture
+from run import Failure, Fixture, json_bytes, private_write, recv_exact, require, socks_open, socks_reply
+
+
+DNS_ADDRESS = "127.0.0.3"
+LOOPBACK = {4: "127.0.0.1", 6: "::1"}
+NO_ROUTE = "2001:db8::19"
+
+
+def digest(payload):
+    return hashlib.sha256(payload).hexdigest()
+
+
+def failure_code(error):
+    code = str(error) if isinstance(error, Failure) else "fixture_operation_failed"
+    return code if (len(code) <= 128 and code.isascii()
+                    and all(char.isalnum() or char == "_" for char in code)) else "fixture_operation_failed"
+
+
+class DualDnsServer:
+    """Declared A/AAAA answers, NODATA, silence, or explicitly released replies."""
+    def __init__(self, fixture):
+        self.fixture, self.answers = fixture, {}
+        self.lock = threading.RLock()
+        self.cancel = threading.Event()
+        self.errors, self.pending = [], []
+        self.stream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.thread = None
+        try:
+            self.stream.bind((DNS_ADDRESS, 53))
+            self.stream.settimeout(0.2)
+            self.thread = threading.Thread(target=self.loop, daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.stream.close()
+            raise
+
+    def set(self, name, label, a=("127.0.0.1",), aaaa=("::1",), gate=False):
+        # None means no reply; () is a successful empty answer. TTL is zero so
+        # an observed lack of queries after mutation must come from association reuse.
+        with self.lock:
+            self.answers[name] = {"label": label, "a": a, "aaaa": aaaa, "gate": gate}
+
+    def send(self, packet, peer, label, kind, delayed):
+        require(self.stream.sendto(packet, peer) == len(packet), "dns_reply_short_write")
+        self.fixture.record("dns_reply", test=label, qtype=kind, delayed=delayed)
+
+    def release(self):
+        with self.lock:
+            pending, self.pending = self.pending, []
+            for answer in self.answers.values():
+                answer["gate"] = False
+        for packet, peer, label, kind in pending:
+            self.send(packet, peer, label, kind, True)
+        return len(pending)
+
+    def loop(self):
+        while not self.cancel.is_set():
+            try:
+                data, peer = self.stream.recvfrom(4097)
+            except socket.timeout:
+                continue
+            except OSError:
+                if not self.cancel.is_set():
+                    self.errors.append("dns_receive_failed")
+                return
+            try:
+                ident, flags, name, kind, qclass, question = query_question(data)
+                with self.lock:
+                    answer = self.answers.get(name)
+                    recognized = answer is not None and qclass == 1 and kind in (1, 28)
+                    label = answer["label"] if answer else "unknown"
+                    values = answer["a" if kind == 1 else "aaaa"] if recognized else ()
+                    gated = bool(recognized and answer["gate"])
+                    self.fixture.record("dns_query", resolver="dual", test=label, qtype=kind,
+                                        recognized=recognized, response_sent=values is not None and not gated,
+                                        answer_count=len(values) if values is not None else 0,
+                                        gated=gated)
+                    if values is None:
+                        continue
+                    family = socket.AF_INET if kind == 1 else socket.AF_INET6
+                    encoded = [socket.inet_pton(family, value) for value in values]
+                    body = b"".join(b"\xc0\x0c" + struct.pack("!HHIH", kind, 1, 0, len(value))
+                                    + value for value in encoded)
+                    packet = struct.pack("!6H", ident, 0x8400 | (flags & 0x0100)
+                                         | (0 if recognized else 3), 1, len(encoded), 0, 0) + question + body
+                    if gated:
+                        require(len(self.pending) < 128, "dns_pending_limit")
+                        self.pending.append((packet, peer, label, kind))
+                    else:
+                        self.send(packet, peer, label, kind, False)
+            except Exception as error:
+                self.errors.append(failure_code(error))
+
+    def close(self):
+        self.cancel.set()
+        self.stream.close()
+        if self.thread:
+            self.thread.join(timeout=3)
+            if self.thread.is_alive():
+                self.errors.append("dns_thread_alive")
+        return not self.errors
+
+
+class DualTarget:
+    """TCP/UDP listeners sharing one port; records only lengths, hashes and IDs."""
+    def __init__(self, fixture, label, tcp_families=(4, 6), silent_udp=()):
+        self.fixture, self.label = fixture, label
+        self.cancel = threading.Event()
+        self.lock = threading.RLock()
+        self.sockets, self.threads, self.connections = [], [], set()
+        self.errors, self.sources = [], {}
+        self.silent_udp = set(silent_udp)
+        self.port = 0
+        try:
+            pending = []
+            for family in (4, 6):
+                listener = self.socket(family, socket.SOCK_STREAM)
+                listener.bind((LOOPBACK[family], self.port))
+                self.port = listener.getsockname()[1]
+                # Keep the disabled family's socket bound but not listening.
+                # This reserves the exact port while still producing refusal.
+                if family in tcp_families:
+                    listener.listen(32)
+                    pending.append((self.tcp_loop, listener, family))
+                udp = self.socket(family, socket.SOCK_DGRAM)
+                udp.bind((LOOPBACK[family], self.port))
+                pending.append((self.udp_loop, udp, family))
+            for target, stream, family in pending:
+                self.start(target, stream, family)
+        except BaseException:
+            self.close()
+            raise
+
+    def socket(self, family, kind):
+        stream = socket.socket(socket.AF_INET if family == 4 else socket.AF_INET6, kind)
+        self.sockets.append(stream)
+        if family == 6:
+            stream.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        stream.settimeout(0.2)
+        return stream
+
+    def start(self, target, *args):
+        thread = threading.Thread(target=target, args=args, daemon=True)
+        with self.lock:
+            self.threads.append(thread)
+        thread.start()
+
+    def source(self, family, peer):
+        with self.lock:
+            key = (family, peer)
+            if key not in self.sources:
+                self.sources[key] = len(self.sources) + 1
+            return self.sources[key]
+
+    def received(self, transport, family, peer, data):
+        self.fixture.target_received(1101, transport, len(data))
+        self.fixture.record("sequential_target", target=self.label, transport=transport,
+                            family=family, source_id=self.source(family, peer),
+                            bytes=len(data), sha256=digest(data))
+
+    def tcp_loop(self, listener, family):
+        while not self.cancel.is_set():
+            try:
+                stream, peer = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if not self.cancel.is_set():
+                    self.errors.append("target_accept_failed")
+                return
+            if self.cancel.is_set():
+                stream.close()
+                return
+            stream.settimeout(0.2)
+            with self.lock:
+                self.connections.add(stream)
+            self.fixture.record("sequential_accept", target=self.label, family=family,
+                                source_id=self.source(family, peer))
+            self.start(self.tcp_connection, stream, peer, family)
+
+    def tcp_connection(self, stream, peer, family):
+        try:
+            while not self.cancel.is_set():
+                try:
+                    data = stream.recv(32768)
+                except socket.timeout:
+                    continue
+                if not data:
+                    return
+                self.received("tcp", family, peer, data)
+                stream.sendall(data)
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        except OSError:
+            if not self.cancel.is_set():
+                self.errors.append("target_tcp_failed")
+        finally:
+            stream.close()
+            with self.lock:
+                self.connections.discard(stream)
+
+    def udp_loop(self, stream, family):
+        while not self.cancel.is_set():
+            try:
+                data, peer = stream.recvfrom(65535)
+                self.received("udp", family, peer, data)
+                if family not in self.silent_udp:
+                    require(stream.sendto(data, peer) == len(data), "target_udp_short_write")
+            except socket.timeout:
+                continue
+            except OSError:
+                if not self.cancel.is_set():
+                    self.errors.append("target_udp_failed")
+                return
+            except Exception as error:
+                self.errors.append(failure_code(error))
+                return
+
+    def close(self):
+        self.cancel.set()
+        with self.lock:
+            streams = list(self.connections)
+        for stream in self.sockets + streams:
+            stream.close()
+        # Join accept loops first, then take a second snapshot for a connection
+        # thread whose creation overlapped the initial cancellation snapshot.
+        for _ in range(2):
+            with self.lock:
+                threads = list(self.threads)
+            for thread in threads:
+                thread.join(timeout=3)
+        if any(thread.is_alive() for thread in threads):
+            self.errors.append("target_thread_alive")
+        return not self.errors
+
+
+class HeaderCapture:
+    """Bounded Linux loopback header evidence; never retains packet payload."""
+    def __init__(self, protocol, port, addresses):
+        self.protocol, self.port = protocol, port
+        self.addresses = {(4 if ":" not in address else 6,
+                           socket.inet_pton(socket.AF_INET if ":" not in address else socket.AF_INET6,
+                                            address)) for address in addresses}
+        self.cancel = threading.Event()
+        self.lock = threading.RLock()
+        self.flows, self.observed, self.errors = {}, [], []
+        self.kernel_drops = None
+        self.stream = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0003))
+        self.thread = None
+        try:
+            self.stream.bind(("lo", 0x0003))
+            self.stream.settimeout(0.1)
+            self.thread = threading.Thread(target=self.loop, daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.stream.close()
+            raise
+
+    def loop(self):
+        packets = 0
+        try:
+            while True:
+                try:
+                    data, address = self.stream.recvfrom(160)
+                except socket.timeout:
+                    if self.cancel.is_set():
+                        return
+                    continue
+                packets += 1
+                require(packets <= 100000, "header_capture_packet_limit")
+                if len(address) != 5 or address[0] != "lo" or address[3] != 0x0304 or not data:
+                    continue
+                family = data[0] >> 4
+                if family == 4 and address[1] == 0x0800 and len(data) >= 20:
+                    offset, protocol = (data[0] & 15) * 4, data[9]
+                    source, destination = data[12:16], data[16:20]
+                    if (family, destination) not in self.addresses or protocol != self.protocol:
+                        continue
+                    total, fragments = struct.unpack_from("!H2xH", data, 2)
+                    require(20 <= offset <= 60 and fragments & 0x3fff == 0 and total >= offset + 8,
+                            "header_capture_ipv4_invalid")
+                elif family == 6 and address[1] == 0x86dd and len(data) >= 40:
+                    offset, protocol = 40, data[6]
+                    source, destination = data[8:24], data[24:40]
+                    if (family, destination) not in self.addresses or protocol != self.protocol:
+                        continue
+                    total = 40 + struct.unpack_from("!H", data, 4)[0]
+                    require(total >= 48, "header_capture_ipv6_invalid")
+                else:
+                    continue
+                require(offset + 8 <= min(len(data), total), "header_capture_transport_boundary")
+                source_port, destination_port = struct.unpack_from("!HH", data, offset)
+                if destination_port != self.port:
+                    continue
+                if protocol == socket.IPPROTO_TCP:
+                    require(offset + 20 <= min(len(data), total), "header_capture_tcp_boundary")
+                    if data[offset + 13] & 0x12 != 0x02:
+                        continue
+                    identity = (family, source, source_port, struct.unpack_from("!I", data, offset + 4)[0])
+                else:
+                    identity = (family, source, source_port)
+                with self.lock:
+                    if identity not in self.flows:
+                        require(len(self.flows) < 128, "header_capture_flow_limit")
+                        self.flows[identity] = len(self.flows) + 1
+                    self.observed.append({"at": time.monotonic(), "family": family,
+                                          "flow_id": self.flows[identity]})
+                    require(len(self.observed) <= 10000, "header_capture_observation_limit")
+        except Exception as error:
+            self.errors.append(failure_code(error))
+        finally:
+            try:
+                _, self.kernel_drops = struct.unpack("=II", self.stream.getsockopt(0x0107, 6, 8))
+                if self.kernel_drops:
+                    self.errors.append("header_capture_kernel_drop")
+            except Exception:
+                self.errors.append("header_capture_statistics_failed")
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.observed)
+
+    def close(self):
+        self.cancel.set()
+        if self.thread:
+            self.thread.join(timeout=3)
+            if self.thread.is_alive():
+                self.stream.close()
+                self.thread.join(timeout=1)
+                self.errors.append("header_capture_thread_alive")
+        self.stream.close()
+        return not self.errors
+
+
+class DomainUdp:
+    """One SOCKS control connection and one local UDP source for every send."""
+    def __init__(self, fixture):
+        self.control, self.stream = None, None
+        try:
+            self.control, peer = socks_open(fixture.client_info["sequential"]["port"], 3)
+            require(peer[0] in ("0.0.0.0", "127.0.0.1"), "udp_relay_not_loopback")
+            self.peer = ("127.0.0.1", peer[1])
+            self.stream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.stream.bind(("127.0.0.1", 0))
+        except BaseException:
+            self.close()
+            raise
+
+    def send(self, domain, port, payload):
+        host = domain.encode("ascii")
+        require(0 < len(host) <= 255, "socks_domain_length")
+        packet = b"\x00\x00\x00\x03" + bytes((len(host),)) + host + struct.pack("!H", port) + payload
+        require(self.stream.sendto(packet, self.peer) == len(packet), "socks_udp_short_write")
+
+    def receive(self, port, payload, timeout=8):
+        self.stream.settimeout(timeout)
+        packet, peer = self.stream.recvfrom(65535)
+        require(peer == self.peer, "socks_udp_response_peer")
+        family, response_port, body = udp_response(packet)
+        require(response_port == port and body == payload, "socks_udp_response_payload")
+        return family
+
+    def silent(self, seconds=0.6):
+        self.stream.settimeout(seconds)
+        try:
+            self.stream.recvfrom(65535)
+        except socket.timeout:
+            return True
+        return False
+
+    def close(self):
+        if self.stream is not None:
+            self.stream.close()
+        if self.control is not None:
+            self.control.close()
+
+
+def product_send_evidence(text, port, first_length, second_length):
+    """Only parse the exact strace 6.13 sendto forms observed in this fixture.
+
+    The caller supplies the product's private trace, not a socket probe. Unknown
+    target-related syntax or split syscall lines cannot establish this evidence.
+    """
+    if "<unfinished ...>" in text or "resumed>" in text:
+        return {"status": "not_covered", "reason": "split_syscall_trace_requires_verified_parser"}
+    prefix = r"\s*(\d+)\s+(\d+\.\d+) sendto\((\d+), \"\"\.\.\., (\d+), 0, "
+    v6 = re.compile(prefix + r'\{sa_family=AF_INET6, sin6_port=htons\(' + str(port)
+                    + r'\), sin6_flowinfo=htonl\(0\), inet_pton\(AF_INET6, "'
+                    + re.escape(NO_ROUTE) + r'", &sin6_addr\), sin6_scope_id=0\}, 28\)'
+                    + r' = -1 ENETUNREACH \(Network is unreachable\)')
+    v4 = re.compile(prefix + r'\{sa_family=AF_INET, sin_port=htons\(' + str(port)
+                    + r'\), sin_addr=inet_addr\("127\.0\.0\.1"\)\}, 16\) = (\d+)')
+    events = []
+    for line in text.splitlines():
+        six, four = v6.fullmatch(line), v4.fullmatch(line)
+        if six:
+            events.append({"family": 6, "length": int(six[4]), "result": "ENETUNREACH",
+                           "at": float(six[2])})
+        elif four:
+            events.append({"family": 4, "length": int(four[4]), "result": int(four[5]),
+                           "at": float(four[2])})
+        elif NO_ROUTE in line or "htons(" + str(port) + ")" in line:
+            return {"status": "not_covered", "reason": "unknown_product_target_syscall_format"}
+    expected = [(6, first_length, "ENETUNREACH"), (4, first_length, first_length),
+                (4, second_length, second_length)]
+    actual = [(event["family"], event["length"], event["result"]) for event in events]
+    ordered = all(left["at"] <= right["at"] for left, right in zip(events, events[1:]))
+    return {"status": "passed" if actual == expected and ordered else "failed",
+            "reason": "exact_product_first_send_error_then_success" if actual == expected and ordered
+                      else "product_send_sequence_mismatch",
+            "events": [{key: value for key, value in event.items() if key != "at"} for event in events],
+            "chronological": ordered}
+
+
+class ProductTrace:
+    """Attach only to this Fixture's child; retain raw output as private evidence."""
+    def __init__(self, fixture):
+        self.fixture, self.process = fixture, None
+        self.path = fixture.output / "udp-product.strace"
+        tracer = shutil.which("strace")
+        require(tracer is not None, "strace_required")
+        # O_EXCL/NOFOLLOW reserves the file before strace opens it; output is a
+        # new root-private directory and no payload strings are requested.
+        private_write(self.path, b"")
+        try:
+            self.process = fixture.spawn("udp-product-trace", [tracer, "-f", "-ttt", "-s", "0",
+                "--trace=sendto,sendmsg", "--attach=" + str(fixture.runtime.pid),
+                "--output=" + str(self.path)])
+            fixture.wait(self.attached, "product_trace_attached_all_threads", seconds=8)
+            fixture.check("product_udp_trace_attached_to_owned_runtime", attached_threads=self.thread_count)
+        except BaseException:
+            self.close()
+            raise
+
+    def attached(self):
+        require(self.process.poll() is None, "product_trace_exited_before_attach")
+        tasks = list((Path("/proc") / str(self.fixture.runtime.pid) / "task").iterdir())
+        ready = []
+        for task in tasks:
+            try:
+                rows = dict(line.split(":", 1) for line in (task / "status").read_text().splitlines()
+                            if ":" in line)
+            except FileNotFoundError:
+                return False
+            ready.append(rows.get("TracerPid", "").strip() == str(self.process.pid))
+        self.thread_count = len(ready)
+        return bool(ready) and all(ready)
+
+    def close(self):
+        if self.process is not None:
+            self.fixture.stop(self.process, seconds=8)
+
+    def evidence(self, port, first_length, second_length):
+        self.close()
+        require(self.path.stat().st_size <= 8 * 1024 * 1024, "product_trace_size_limit")
+        return product_send_evidence(self.path.read_text(encoding="ascii"), port, first_length, second_length)
+
+
+def udp_response(packet):
+    require(len(packet) >= 4 and packet[:3] == b"\x00\x00\x00", "socks_udp_response_header")
+    sizes = {1: (4, 4), 4: (6, 16)}
+    require(packet[3] in sizes, "socks_udp_response_address_type")
+    family, size = sizes[packet[3]]
+    end = 4 + size
+    require(len(packet) >= end + 2, "socks_udp_response_boundary")
+    return family, struct.unpack("!H", packet[end:end + 2])[0], packet[end + 2:]
+
+
+def tcp_echo(fixture, domain, target, payload, keep=False):
+    host = domain.encode("ascii")
+    stream = socket.create_connection(("127.0.0.1", fixture.client_info["sequential"]["port"]), timeout=12)
+    retained = False
+    started = time.monotonic()
+    try:
+        stream.settimeout(12)
+        stream.sendall(b"\x05\x01\x00")
+        require(recv_exact(stream, 2) == b"\x05\x00", "socks_negotiation")
+        stream.sendall(b"\x05\x01\x00\x03" + bytes((len(host),)) + host + struct.pack("!H", target.port))
+        socks_reply(stream)
+        stream.sendall(payload)
+        require(recv_exact(stream, len(payload)) == payload, "sequential_tcp_payload")
+        if keep:
+            fixture.streams.append(stream)
+            retained = True
+        return (time.monotonic() - started) * 1000, stream if keep else None
+    finally:
+        if not retained:
+            stream.close()
+
+
+def target_events(fixture, target, transport, after=-1):
+    return [event for event in fixture.event_list("sequential_target", after)
+            if event["target"] == target.label and event["transport"] == transport]
+
+
+def questions(fixture, label, after=-1):
+    return [event for event in fixture.event_list("dns_query", after) if event["test"] == label]
+
+
+def accounting(fixture, label):
+    expected = fixture.target_total()
+    fixture.wait(lambda: fixture.traffic_total() == expected, label + "_upload_report", seconds=12)
+    fixture.check(label + "_successful_payload_bytes_exactly_once",
+                  fixture.traffic_total() == expected, upload=fixture.traffic_total(), target_bytes=expected)
+
+
+class Acceptance:
+    def __init__(self, fixture, preference, dns, targets, captures):
+        self.f, self.preference, self.dns = fixture, preference, dns
+        self.family = 4 if preference == "ipv4" else 6
+        self.other = 10 - self.family
+        self.targets, self.captures = targets, captures
+        self.qtype = 1 if self.family == 4 else 28
+        self.other_qtype = 28 if self.family == 4 else 1
+        self.expected_upload = 0
+
+    def target(self, label, **kwargs):
+        target = DualTarget(self.f, label, **kwargs)
+        self.targets.append(target)
+        return target
+
+    def domain(self, label, **kwargs):
+        name = label.replace("_", "-") + ".fixture.test"
+        self.dns.set(name, label, **kwargs)
+        return name
+
+    def capture(self, protocol, port, addresses):
+        capture = HeaderCapture(protocol, port, addresses)
+        self.captures.append(capture)
+        return capture
+
+    def finish_capture(self, capture):
+        valid = capture.close()
+        self.captures.remove(capture)
+        observations = capture.snapshot()
+        self.f.result.setdefault("header_captures", []).append({"valid": valid,
+            "kernel_drops": capture.kernel_drops, "errors": list(capture.errors),
+            "families": sorted({event["family"] for event in observations}),
+            "flows": len({event["flow_id"] for event in observations})})
+        self.f.save()
+        require(valid, "capture_evidence_invalid")
+        return observations
+
+    def prove_udp(self, target, label, domain, family, payload, association=None):
+        owned = association is None
+        association = association or DomainUdp(self.f)
+        marker = self.f.mark()
+        try:
+            association.send(domain, target.port, payload)
+            response_family = association.receive(target.port, payload)
+            events = target_events(self.f, target, "udp", marker)
+            self.f.check(label, response_family == family and len(events) == 1
+                         and events[0]["family"] == family and events[0]["sha256"] == digest(payload),
+                         family=family, received_packets=len(events), payload_bytes=len(payload))
+            self.expected_upload += len(payload)
+            return events[0]
+        finally:
+            if owned:
+                association.close()
+
+    def preference_cases(self):
+        for mode in ("both", "nodata", "silent"):
+            label = "tcp_" + mode
+            self.f.phase = label
+            target = self.target(label)
+            options = {}
+            if mode != "both":
+                options["a" if self.family == 4 else "aaaa"] = () if mode == "nodata" else None
+            domain = self.domain(label, **options)
+            marker = self.f.mark()
+            elapsed, _ = tcp_echo(self.f, domain, target, label.encode())
+            events = target_events(self.f, target, "tcp", marker)
+            query = questions(self.f, label, marker)
+            expected = self.family if mode == "both" else self.other
+            self.f.check(label + "_ordered_actual_target",
+                         bool(events) and all(event["family"] == expected for event in events)
+                         and sum(event["bytes"] for event in events) == len(label.encode())
+                         and bool(query) and query[0]["qtype"] == self.qtype
+                         and (all(event["qtype"] == self.qtype for event in query) if mode == "both"
+                              else any(event["qtype"] == self.other_qtype for event in query)),
+                         family=expected, query_types=[event["qtype"] for event in query], echo_ms=elapsed)
+            self.expected_upload += len(label.encode())
+            if mode == "silent":
+                self.f.check("silent_preferred_dns_fault_actually_hit",
+                             any(event["qtype"] == self.qtype and not event["response_sent"] for event in query))
+        for mode in ("both", "nodata"):
+            label = "udp_" + mode
+            target = self.target(label)
+            options = {"a" if self.family == 4 else "aaaa": ()} if mode == "nodata" else {}
+            domain = self.domain(label, **options)
+            self.prove_udp(target, label + "_ordered_actual_target", domain,
+                           self.family if mode == "both" else self.other, label.encode())
+            query = questions(self.f, label)
+            self.f.check(label + "_dns_preference_preserved", bool(query) and query[0]["qtype"] == self.qtype
+                         and (all(event["qtype"] == self.qtype for event in query) if mode == "both"
+                              else any(event["qtype"] == self.other_qtype for event in query)),
+                         query_types=[event["qtype"] for event in query])
+
+    def refused(self):
+        self.f.phase = "tcp_refused_first_family"
+        target = self.target("refused", tcp_families=(self.other,))
+        domain = self.domain("refused")
+        capture = self.capture(socket.IPPROTO_TCP, target.port, LOOPBACK.values())
+        elapsed, _ = tcp_echo(self.f, domain, target, b"refusal-fallback-once")
+        observations = self.finish_capture(capture)
+        first = [event for event in observations if event["family"] == self.family]
+        second = [event for event in observations if event["family"] == self.other]
+        events = target_events(self.f, target, "tcp")
+        self.f.check("tcp_refused_family_syn_precedes_fallback_success",
+                     bool(first) and bool(second) and first[0]["at"] < second[0]["at"]
+                     and bool(events) and all(event["family"] == self.other for event in events)
+                     and sum(event["bytes"] for event in events) == len(b"refusal-fallback-once"),
+                     preferred_syn_flows=len({event["flow_id"] for event in first}),
+                     fallback_syn_flows=len({event["flow_id"] for event in second}), echo_ms=elapsed,
+                     kernel_drops=capture.kernel_drops)
+        self.expected_upload += len(b"refusal-fallback-once")
+
+    def blackhole(self):
+        if self.family != 4:
+            return
+        self.f.phase = "tcp_ipv4_blackhole"
+        target = self.target("blackhole", tcp_families=(6,))
+        domain = self.domain("blackhole", a=("127.0.0.2",))
+        blocker = BacklogBlocker(target.port)
+        capture = None
+        try:
+            self.f.check("blackhole_fault_proven_before_product_request", probe_ms=blocker.probe_ms)
+            capture = SynCapture(target.port)
+            elapsed, _ = tcp_echo(self.f, domain, target, b"blackhole-fallback-once")
+            valid = capture.close()
+            flows, drops = len(capture.seen), capture.kernel_drops
+            capture = None
+            require(valid, "blackhole_capture_invalid")
+            events = target_events(self.f, target, "tcp")
+            self.f.check("blackhole_actual_product_syn_and_ipv6_success",
+                         flows == 1 and bool(events) and all(event["family"] == 6 for event in events)
+                         and sum(event["bytes"] for event in events) == len(b"blackhole-fallback-once"),
+                         blocked_syn_flows=flows, kernel_drops=drops, echo_ms=elapsed)
+            self.expected_upload += len(b"blackhole-fallback-once")
+            blocker.prove_blocked(target.port)
+            self.f.check("blackhole_fault_still_present_after_fallback", probe_ms=blocker.probe_ms)
+        finally:
+            try:
+                if capture is not None:
+                    require(capture.close(), "blackhole_capture_cleanup")
+            finally:
+                blocker.close()
+
+    def association(self):
+        self.f.phase = "udp_association_identity"
+        target = self.target("association")
+        same = self.domain("same_target")
+        other = self.domain("different_original_name")
+        capture = self.capture(socket.IPPROTO_UDP, self.f.rows[0]["port"], ("127.0.0.1",))
+        association = DomainUdp(self.f)
+        try:
+            first = self.prove_udp(target, "udp_first_target_selected", same, self.family, b"first", association)
+            marker = self.f.mark()
+            self.dns.set(same, "same_target", a=() if self.family == 4 else ("127.0.0.1",),
+                         aaaa=() if self.family == 6 else ("::1",))
+            second = self.prove_udp(target, "udp_changed_dns_keeps_selected_target", same, self.family,
+                                    b"same-domain-new-answer", association)
+            self.f.check("udp_same_original_target_keeps_socket_without_dns_query",
+                         first["source_id"] == second["source_id"] and not questions(self.f, "same_target", marker))
+            third = self.prove_udp(target, "udp_other_original_target_delivered", other, self.family,
+                                   b"other-domain-same-address", association)
+            self.f.check("udp_different_original_names_have_distinct_target_sockets",
+                         first["source_id"] != third["source_id"]
+                         and bool(questions(self.f, "different_original_name", marker)))
+            observations = self.finish_capture(capture)
+            self.f.check("udp_target_identity_checked_with_one_authenticated_transport",
+                         len({event["flow_id"] for event in observations}) == 1,
+                         transport_flows=len({event["flow_id"] for event in observations}),
+                         kernel_drops=capture.kernel_drops)
+        finally:
+            association.close()
+
+    def no_reply(self):
+        self.f.phase = "udp_success_without_reply"
+        target = self.target("no_reply", silent_udp=(self.family,))
+        domain = self.domain("no_reply")
+        association = DomainUdp(self.f)
+        try:
+            for payload in (b"accepted-no-reply-first", b"accepted-no-reply-second"):
+                association.send(domain, target.port, payload)
+                self.f.wait(lambda: any(event["sha256"] == digest(payload)
+                                        for event in target_events(self.f, target, "udp")), "silent_target_received")
+                require(association.silent(), "silent_target_unexpected_response")
+                self.expected_upload += len(payload)
+            events = target_events(self.f, target, "udp")
+            query = questions(self.f, "no_reply")
+            self.f.check("udp_success_without_reply_never_changes_target_or_socket",
+                         len(events) == 2 and all(event["family"] == self.family for event in events)
+                         and len({event["source_id"] for event in events}) == 1
+                         and bool(query) and all(event["qtype"] == self.qtype for event in query), received_packets=len(events))
+        finally:
+            association.close()
+
+    def empty(self):
+        self.f.phase = "udp_empty_first_payload"
+        target = self.target("empty")
+        domain = self.domain("empty")
+        association = DomainUdp(self.f)
+        try:
+            association.send(domain, target.port, b"")
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and not target_events(self.f, target, "udp"):
+                time.sleep(0.025)
+            events = target_events(self.f, target, "udp")
+            if not events:
+                self.f.result["not_covered"].append({"case": "empty_udp_first_success",
+                    "reason": "no_zero_length_datagram_observed_at_target_through_mihomo",
+                    "required_followup": "runtime_udp_real_socket_zero_length_test"})
+                self.f.save()
+                return
+            family = association.receive(target.port, b"")
+            require(len(events) == 1 and events[0]["bytes"] == 0 and family == self.family,
+                    "empty_udp_target_evidence")
+            marker = self.f.mark()
+            self.dns.set(domain, "empty", a=() if self.family == 4 else ("127.0.0.1",),
+                         aaaa=() if self.family == 6 else ("::1",))
+            second = self.prove_udp(target, "udp_after_empty_success_stays_selected", domain, self.family,
+                                    b"after-empty-success", association)
+            self.f.check("udp_zero_byte_success_locks_target_and_socket",
+                         events[0]["source_id"] == second["source_id"] and not questions(self.f, "empty", marker),
+                         zero_length_datagrams=1)
+        finally:
+            association.close()
+
+    def no_route(self):
+        if self.family != 6:
+            return
+        self.f.phase = "udp_ipv6_unroutable_first_address"
+        target = self.target("no_route")
+        domain = self.domain("no_route", aaaa=(NO_ROUTE,))
+        association = DomainUdp(self.f)
+        trace = None
+        try:
+            trace = ProductTrace(self.f)
+            first = self.prove_udp(target, "udp_unroutable_preference_reaches_ipv4_once", domain, 4,
+                                   b"unroutable-first-write", association)
+            marker = self.f.mark()
+            second = self.prove_udp(target, "udp_after_fallback_keeps_ipv4", domain, 4,
+                                    b"after-fallback", association)
+            query = questions(self.f, "no_route")
+            self.f.check("udp_no_route_dns_order_and_selected_socket_preserved",
+                         bool(query) and query[0]["qtype"] == 28
+                         and any(event["qtype"] == 1 for event in query)
+                         and not questions(self.f, "no_route", marker)
+                         and first["source_id"] == second["source_id"],
+                         query_types=[event["qtype"] for event in query])
+            evidence = trace.evidence(target.port, len(b"unroutable-first-write"), len(b"after-fallback"))
+            self.f.result["udp_product_syscalls"] = evidence
+            self.f.save()
+            if evidence["status"] == "not_covered":
+                self.f.result["not_covered"].append({"case": "udp_product_enetunreach_evidence",
+                    "reason": evidence["reason"], "required_followup": "verify_actual_product_trace_format"})
+                self.f.save()
+            else:
+                self.f.check("udp_actual_product_enetunreach_precedes_single_ipv4_write",
+                             evidence["status"] == "passed", **evidence)
+        finally:
+            if trace is not None:
+                trace.close()
+            association.close()
+
+    def cancel_late_dns(self):
+        self.f.phase = "cancel_before_late_dns"
+        accounting(self.f, "before_cancel")
+        self.f.quiet()
+        before = (self.f.target_total(), self.f.traffic_total(), self.f.traffic_total("d"))
+        target = self.target("cancelled")
+        domain = self.domain("cancelled", gate=True)
+        association = DomainUdp(self.f)
+        marker = self.f.mark()
+        try:
+            association.send(domain, target.port, b"cancelled-before-dns-completes")
+            hits = self.f.wait(lambda: questions(self.f, "cancelled", marker), "cancel_dns_fault_hit")
+            require(all(event["gated"] and not event["response_sent"] for event in hits), "cancel_dns_gate_evidence")
+            revision = self.f.health()["config_revision"]
+            generation = self.f.update(users=[])
+            self.f.wait(lambda: self.f.seen(generation) and self.f.ready(users=0, listeners=0, after_revision=revision),
+                        "cancel_account_retirement_applied")
+            retired = self.f.mark()
+            released = self.dns.release()
+            require(released > 0, "cancel_late_dns_reply_not_sent")
+            require(association.silent(seconds=1.0), "cancel_late_udp_reply_received")
+            self.f.quiet()
+            after = (self.f.target_total(), self.f.traffic_total(), self.f.traffic_total("d"))
+            replies = [event for event in self.f.event_list("dns_reply", retired)
+                       if event["test"] == "cancelled" and event["delayed"]]
+            self.f.check("cancelled_account_late_dns_never_sends_or_bills_payload",
+                         bool(replies) and before == after and not target_events(self.f, target, "udp", marker),
+                         gated_questions=len(hits), delayed_replies=len(replies), counters_unchanged=before == after)
+        finally:
+            association.close()
+        self.f.restore()
+
+    def execute(self):
+        self.preference_cases()
+        self.refused()
+        self.blackhole()
+        accounting(self.f, "tcp_and_family_order")
+        self.association()
+        self.no_reply()
+        self.empty()
+        self.no_route()
+        accounting(self.f, "udp_associations")
+        self.cancel_late_dns()
+        self.f.check("runtime_healthy_after_all_faults", bool(self.f.ready()))
+        accounting(self.f, "final")
+        self.f.check("final_upload_matches_explicit_successful_test_payloads",
+                     self.f.target_total() == {1101: self.expected_upload, 1102: 0}
+                     and self.f.traffic_total() == {1101: self.expected_upload, 1102: 0},
+                     expected_payload_bytes=self.expected_upload, reported=self.f.traffic_total())
+
+
+def run_round(binary, client, output, preference):
+    output.mkdir(mode=0o700)
+    fixture = Fixture(binary, client, output)
+    fixture.result.update(preference=preference, not_covered=[])
+    servers, targets, captures = [], [], []
+    cleanup_errors = []
+    try:
+        fixture.setup()
+        config = json.loads(fixture.config.read_bytes())
+        config.update(OUTBOUND_PREFERENCE=preference, DNS1=DNS_ADDRESS, DNS2=DNS_ADDRESS)
+        rewrite_private(fixture.config, json_bytes(config))
+        private_write(fixture.config.with_name("DNS.toml"), dns_text(DNS_ADDRESS))
+        servers.append(DualDnsServer(fixture))
+        for reservation in fixture.reservations:
+            for stream in reservation:
+                stream.close()
+        launch_runtime(fixture, "runtime")
+        fixture.start_client("sequential", fixture.rows[0])
+        fixture.check("outbound_preference_configuration_exact",
+                      json.loads(fixture.config.read_bytes())["OUTBOUND_PREFERENCE"] == preference,
+                      preference=preference)
+        Acceptance(fixture, preference, servers[0], targets, captures).execute()
+        fixture.result["status"] = "passed"
+    except BaseException as error:
+        fixture.result.update(status="failed", failed_stage=fixture.phase,
+                              failure_type=type(error).__name__, failure_code=failure_code(error))
+    finally:
+        old_term = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        old_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            for capture in captures:
+                try:
+                    if not capture.close():
+                        cleanup_errors.append("capture_cleanup_failed")
+                except Exception:
+                    cleanup_errors.append("capture_cleanup_exception")
+            try:
+                cleanup_fixture(fixture, servers)
+            except Exception:
+                cleanup_errors.append("fixture_cleanup_exception")
+            for target in targets:
+                try:
+                    if not target.close():
+                        cleanup_errors.extend(target.errors)
+                except Exception:
+                    cleanup_errors.append("target_cleanup_exception")
+            try:
+                logs = b"\n".join(path.read_bytes() for path in output.glob("runtime*.stderr.log"))
+                fixture.check("runtime_logs_redact_ipv6_and_target_addresses",
+                              all(value.encode() not in logs for value in ("::1", NO_ROUTE)))
+            except Exception:
+                cleanup_errors.append("additional_redaction_failed")
+            fixture.result["sequential_cleanup_errors"] = cleanup_errors
+            if cleanup_errors:
+                fixture.result.update(status="failed", cleanup_completed=False)
+            elif fixture.result["status"] == "passed" and fixture.result["not_covered"]:
+                fixture.result["status"] = "passed_with_limitations"
+            fixture.save()
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGINT, old_int)
+    return fixture.result
+
+
+def main():
+    os.umask(0o077)
+    output, rounds = None, []
+    failed = False
+
+    def terminate(signum, frame):
+        raise InterruptedError("sequential_acceptance_termination")
+
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGINT, terminate)
+    try:
+        parser = SafeParser(allow_abbrev=False, add_help=False)
+        for name in ("binary", "client", "output"):
+            parser.add_argument("--" + name, type=Path, required=True)
+        args = parser.parse_args()
+        binary, client = executable(args.binary), executable(args.client)
+        output = prepare_output(args.output)
+        for preference in ("ipv4", "ipv6"):
+            result = run_round(binary, client, output / preference, preference)
+            rounds.append(result)
+            if result["status"] == "failed":
+                failed = True
+                break
+    except BaseException:
+        failed = True
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        incomplete = any(result.get("not_covered") for result in rounds)
+        failed = failed or len(rounds) != 2 or any(not result.get("cleanup_completed") for result in rounds)
+        status = "failed" if failed else "passed_with_limitations" if incomplete else "passed"
+        if output is not None:
+            try:
+                private_write(output / "sequential.json", json.dumps({"status": status, "rounds": rounds,
+                    "scope": "controlled_loopback_actual_runtime_and_mihomo",
+                    "limitations": ["not_public_network_validation", "not_a_performance_benchmark",
+                                    "product_errno_requires_product_trace_not_an_independent_probe"]}, indent=2))
+            except Exception:
+                failed, status = True, "failed"
+    print(status.upper() + " sequential_fallback_acceptance")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
