@@ -5,6 +5,7 @@ import hashlib
 import json
 import sys
 import threading
+import time
 
 import proxy_multi as shared
 
@@ -117,17 +118,50 @@ class AutoHarness(shared.Harness):
         self.forwarders.append(forwarder)
         info = self.client(fixture, label, row, ("127.0.0.1", forwarder.port))
         rejected = {"tcp": False, "udp": False}
+        attempts = {}
+        fixed_failure_codes = {
+            "socks_reply_rejected", "socks_negotiation", "socks_address_type",
+            "tcp_payload_mismatch", "udp_payload_mismatch", "udp_relay_not_loopback",
+        }
         for transport in rejected:
+            started = time.monotonic()
+            attempt = {"exception_type": None, "failure_code": None}
             try:
                 if transport == "tcp":
                     fixture.tcp(label, b"invalid-header-target-sentinel", wait_for_target=False)
                 else:
                     fixture.udp(label, b"invalid-header-target-sentinel", timeout=0.8)
-            except (fixture.proxy_module.Failure, OSError, EOFError):
+            except (fixture.proxy_module.Failure, OSError, EOFError) as error:
                 rejected[transport] = True
+                attempt["exception_type"] = type(error).__name__
+                if isinstance(error, fixture.proxy_module.Failure):
+                    code = str(error)
+                    attempt["failure_code"] = (code if code in fixed_failure_codes
+                                               else "unclassified_fixture_failure")
+            attempt["elapsed_seconds"] = time.monotonic() - started
+            attempts[transport] = attempt
         fixture.stop(info["process"], seconds=8)
         forwarder.close()
         self.forwarders.remove(forwarder)
+        # Persist fault-hit evidence before a diagnostic wait can fail. A SOCKS
+        # or local transport error alone does not prove runtime header rejection.
+        snapshot = {
+            "name": label, "rejected": dict(rejected), "attempts": attempts,
+            "forwarding_attempts": dict(forwarder.counts),
+            "forwarder_errors": list(forwarder.errors),
+            "before": {"target_bytes": before[0], "upload": before[1], "download": before[2]},
+            "after_close": {"target_bytes": fixture.target_total(),
+                            "upload": fixture.traffic_total("u"),
+                            "download": fixture.traffic_total("d")},
+            "proxy_failure_count_before": failures,
+            "proxy_failure_count_after_close": self.proxy_failures(fixture),
+            "online_rows_after_close": sum(len(event["rows"])
+                                           for event in fixture.event_list("proxy_alive", cursor)),
+        }
+        self.result.setdefault("malformed_probes", []).append(snapshot)
+        self.save()
+        shared.require(forwarder.counts["tcp_headers"] > 0 and forwarder.counts["udp_headers"] > 0,
+                       "auto_malformed_tcp_udp_injection_not_observed")
         fixture.wait(lambda: self.proxy_failures(fixture) > failures,
                      "auto_malformed_rejected_at_proxy_header_stage", seconds=8)
         fixture.quiet()
