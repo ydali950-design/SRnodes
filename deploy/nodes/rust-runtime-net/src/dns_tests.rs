@@ -1275,6 +1275,16 @@ async fn cname_fallback_hot_key_preserves_original_name_case_and_final_dot() {
         .await
         .unwrap();
     let mut tcp = resolver.tcp_lookup(&equivalent, 8443, &cancel).unwrap();
+    // Only AAAA is hot. Ordered lookup must first wait for A admission;
+    // abandoning that family is the caller's explicit fallback boundary.
+    assert!(tokio::time::timeout(Duration::from_millis(100), tcp.next())
+        .await
+        .is_err());
+    assert!(tcp.has_pending_family());
+    assert_eq!(resolver.permits.available_permits(), 0);
+    assert_eq!(fixture.seen.lock().unwrap().len(), queries);
+    // The original mixed-case name and its lowercase absolute form must still
+    // share the CNAME result, even while every DNS permit remains unavailable.
     let actual = tokio::time::timeout(Duration::from_millis(100), tcp.next())
         .await
         .unwrap()
@@ -1284,6 +1294,7 @@ async fn cname_fallback_hot_key_preserves_original_name_case_and_final_dot() {
         actual,
         vec!["[2001:db8::7]:8443".parse::<SocketAddr>().unwrap()]
     );
+    assert!(!tcp.has_pending_family());
     drop(tcp);
     // Only AAAA is hot; case normalization must not accidentally skip UDP's A.
     assert!(tokio::time::timeout(
