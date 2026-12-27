@@ -799,7 +799,7 @@ class Harness:
         for name, options in (
             ("duplicate_bind", ("--bind-ipv4", "127.0.0.1", "--bind-ipv4", "127.0.0.2")),
             ("invalid_bind", ("--bind-ipv4", "not-an-ip")),
-            ("invalid_proxy_mode", ("--proxy-protocol", "auto")),
+            ("invalid_proxy_mode", ("--proxy-protocol", "invalid")),
         ):
             self.install(name, expected=1, extra_options=options, omit_listener_options=True)
             self.same_instance(before, name + "_preserves_running_instance")

@@ -25,7 +25,9 @@ cargo build --manifest-path deploy/nodes/rust-runtime/Cargo.toml \
 
 ## PROXY protocol 与实例
 
-运行配置 `PROXY_PROTOCOL` 默认 false。显式设为 true 后，TCP 必须先接收完整 v1/v2 头，原生 UDP 每个请求必须含 v2 DGRAM 头；不会自动猜测或降级为无头连接。TCP 读头总截止 5 秒，v2 头最大4096字节；LOCAL/UNKNOWN 保留传输对端。当前不支持 CRC32C TLV，携带该项的 PROXY 请求被拒绝。UDP 回复不加 PROXY 头，仍发回实际转发服务器；关联键同时包含转发端点与声明来源，防止多客户端复用一个转发 socket 时串流。
+v0.1.6 运行配置 `PROXY_PROTOCOL` 省略或设为精确字符串 `"auto"` 时默认 Auto，同一监听兼容普通流量、TCP v1/v2 和原生 UDP v2 DGRAM。显式 JSON false 保持 Off，不解析头；true 保持 Required，TCP 必须先接收完整 v1/v2 头，原生 UDP 每个请求必须含 v2 DGRAM 头。CLI配置选项为 `--proxy-protocol off|auto|required`；不提供选项仍生成原三字段 JSON，升级不改写已有配置字节。
+
+Auto在签名尚未完整且字节失配时保留全部业务输入；完整 PROXY 签名识别后的格式错误、截断或不支持头部直接拒绝，不降级为普通流量。UDP不支持v1。TCP探测与读头共用5秒总期限，分片不重新计时，v2头最大4096字节；LOCAL/UNKNOWN保留传输对端。当前不支持CRC32C TLV，携带该项的PROXY请求被拒绝。UDP回复不加PROXY头，仍发回实际传输对端；关联键同时包含传输端点与声明来源，防止多客户端复用一个转发socket时串流。
 
 来源地址是未经认证的转发元数据，可被任意可连接该端口的上游伪造；只在 SSR 认证成功后用于已有在线 IP 上报及源地址策略，不替代 SSR 认证。PROXY 头不计用户流量；日志不输出该头内容。
 

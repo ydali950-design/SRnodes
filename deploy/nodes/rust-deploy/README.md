@@ -8,7 +8,7 @@
 
 ## GitHub 一键下载部署
 
-仓库根目录 `deploy.sh` 是公开 Release 的匿名 HTTPS 下载入口，默认固定发布 `v0.1.5`，仓库固定为 `ydali950-design/SRnodes`。它使用 curl，不需要 GitHub CLI、GitHub 登录或 Token；不接受 Token 参数，也不要把 Token 填入脚本。本次修复单列菜单顺序、Y/n默认确认和可编辑输入，并同步包内说明；Rust 程序和节点安装器保持不变，内部程序版本仍为0.1.1。准确源码和程序身份以 Release 的提交及SHA256为准。
+仓库根目录 `deploy.sh` 是公开 Release 的匿名 HTTPS 下载入口，默认固定发布 `v0.1.6`，仓库固定为 `ydali950-design/SRnodes`。它使用 curl，不需要 GitHub CLI、GitHub 登录或 Token；不接受 Token 参数，也不要把 Token 填入脚本。v0.1.6 更新 Rust 运行时的默认 Auto 识别并同步部署帮助；原中文菜单和 Y/n 交互保留。准确源码和程序身份以 Release 的提交及SHA256为准。旧版本验证记录保持其原有范围，不能作为本版 Auto 的验收结果。
 
 无参数默认独立程序/systemd 部署，在 root 会话执行：
 
@@ -47,8 +47,8 @@ SR 的注册凭据保存在 root 私有目录 `/usr/local/lib/srnodes-manager`�
 ```bash
 bash ./deploy.sh program --node-id 17
 bash ./deploy.sh docker --node-id 18
-# 命令行显式选择已存在的发布版本：
-bash ./deploy.sh program --version v0.1.5 --node-id 17
+# 命令行显式选择发布版本（对应 Release 必须已存在）：
+bash ./deploy.sh program --version v0.1.6 --node-id 17
 ```
 
 下载目录为 `/root/srnodes-releases/release-版本.随机后缀`，权限0700，每次创建新目录，不覆盖旧包。curl 首参数禁用 `.curlrc`，不使用 netrc 或 GitHub Token，不接受 URL 中的用户名，仅允许 HTTPS 和 HTTPS 重定向；最多5次重定向、15秒连接超时、每个文件180秒总超时，归档和摘要分别限制为128MiB和256字节，不自动重试。先校验下载的 `.sha256`，再核验归档固定成员名、唯一性、普通文件类型及大小，逐个固定文件流式解包；不应用归档路径、链接、属主或权限。下载、校验、解包任一步失败都不执行安装器。保留私有包供后续检查及回退。需要 curl 7.61+、系统 CA 证书、GNU tar/awk/coreutils，以及下述安装器依赖；拉取源码另需 Git，脚本不自动安装依赖。
@@ -65,7 +65,7 @@ bash ./deploy.sh program --version v0.1.5 --node-id 17
 | --- | --- |
 | `--bind-ipv4 IP` | `BIND_IPV4`，仅IPv4字面地址 |
 | `--bind-ipv6 IP` / `off` | `BIND_IPV6`，IPv6字面地址或JSON null |
-| `--proxy-protocol off` / `required` | `PROXY_PROTOCOL`，JSON false/true；省略时默认关闭 |
+| `--proxy-protocol off` / `auto` / `required` | `PROXY_PROTOCOL`，分别为JSON false / 精确字符串 `"auto"` / true；省略字段时默认Auto |
 
 以下回环地址是转发器与节点同机时的示例。两次交互输入两个不同节点 ID；各自收到相同端口也可通过不同绑定 IP隔离：
 
@@ -74,9 +74,9 @@ bash ./deploy.sh program --bind-ipv4 127.0.0.2 --bind-ipv6 off --proxy-protocol 
 bash ./deploy.sh docker --bind-ipv4 127.0.0.3 --bind-ipv6 off --proxy-protocol required
 ```
 
-离线安装包同样可用 `bash ./configured-install.sh program --bind-ipv4 127.0.0.2 --bind-ipv6 off --proxy-protocol required`。不提供参数仍生成原三字段配置；相同参数重装保持幂等，遗漏或改变已保存参数不会覆盖原配置。已安装配置受完整摘要保护，不能手改后用 `--node-id` 跳过检查。
+离线安装包同样可用 `bash ./configured-install.sh program --bind-ipv4 127.0.0.2 --bind-ipv6 off --proxy-protocol required`。不提供参数仍生成原三字段配置，由运行时按缺省 Auto 读取；相同参数重装保持幂等，遗漏或改变已保存参数不会覆盖原配置。升级不修改配置字节或配置摘要，已有显式false/true仍保持Off/Required。已安装配置受完整摘要保护，不能手改后用 `--node-id` 跳过检查。
 
-`required` 是严格模式：TCP 接收 PROXY protocol v1/v2，原生 UDP 接收 v2；不自动把缺少或错误头部当作普通 SSR 流量。UDP over TCP先经过 TCP的PROXY头部。当前按维护者确认不设上游来源白名单：任何能够连接监听端口的来源都可能声明伪造的真实 IP，PROXY头部不是认证。SSR账户认证仍独立执行，未认证流量不归属其他用户。若需限制声明来源，由部署方配置网络访问范围。
+Auto 兼容同一监听上的普通 SSR 流量、TCP PROXY protocol v1/v2和原生UDP v2 DGRAM流量；完整签名识别后的错误、截断或不支持头部直接拒绝，不降级为普通流量。UDP v1不支持。TCP探测和读头共用5秒总期限，分片不重新计时。`required` 是严格模式，要求TCP连接和每个UDP请求带对应头；`off` 不解析PROXY头。UDP over TCP按TCP连接模式处理头部。当前按维护者确认不设上游来源白名单：任何能够连接监听端口的来源都可能声明伪造的真实 IP，PROXY头部不是认证。SSR账户认证仍独立执行，未认证流量不归属其他用户。若需限制声明来源，由部署方配置网络访问范围。
 
 原生UDP响应发回实际传输对端，不带反向PROXY头。上游需要维护客户端与上游socket的返回映射，通常每个客户端使用独立上游UDP socket；不能依赖响应中的PROXY头区分共用一个上游socket的多个客户端。当前不支持v2 CRC32C TLV，收到该类型会拒绝。
 

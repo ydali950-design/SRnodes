@@ -47,7 +47,7 @@ safe_file() {
 private_file() { safe_file "$1" && [[ $(stat -c '%a' -- "$1") == 600 ]]; }
 
 mode=${1-}
-[[ $mode == program || $mode == docker ]] || fail '用法错误：install.sh program|docker [--node-id ID] [--create-only] [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol off|required]'
+[[ $mode == program || $mode == docker ]] || fail '用法错误：install.sh program|docker [--node-id ID] [--create-only] [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol off|auto|required]（省略时默认 auto）'
 shift
 requested_id= replace_legacy=0 create_only=0 creation_skipped=0
 declare -A setting_seen=()

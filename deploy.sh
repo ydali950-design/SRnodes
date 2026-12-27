@@ -16,10 +16,10 @@ usage() {
     builtin printf '%s\n' \
         '用法：bash deploy.sh（无参数默认独立程序/systemd 部署）' \
         '       bash deploy.sh --install-manager（只安装 SR 中文管理命令）' \
-        '       bash deploy.sh program|docker [--version v0.1.5] [--node-id ID]' \
+        '       bash deploy.sh program|docker [--version v0.1.6] [--node-id ID]' \
         '       bash deploy.sh program|docker --batch-add（交互批量添加，最多100个节点）' \
         '       [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off]' \
-        '       [--proxy-protocol off|required]' \
+        '       [--proxy-protocol off|auto|required]（省略时默认 auto）' \
         '首次安装会依次询问站点地址、API 密钥（输入可见）和节点 ID，也支持三行私有标准输入。' \
         '需要 root、Linux amd64 和 curl 7.61+，无需登录 GitHub。'
 }
@@ -47,7 +47,7 @@ if [[ $# == 1 && $1 == --install-manager ]]; then manager_only=1; shift; fi
 mode=${1-program}
 [[ $mode == program || $mode == docker ]] || fail '部署模式无效，请用 --help 查看中文说明。'
 if (( $# > 0 )); then shift; fi
-version=v0.1.5
+version=v0.1.6
 requested_id= version_seen=0 replace_seen=0 batch_add=0
 settings_count=0
 declare -A setting_seen=()

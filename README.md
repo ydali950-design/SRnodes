@@ -36,13 +36,15 @@ bash ./deploy.sh
 bash ./deploy.sh docker
 ```
 
-脚本默认匿名下载固定版本 `v0.1.5`，校验摘要和归档成员后安装。下载忽略 `.curlrc`，不使用 GitHub Token，仅允许 HTTPS 及 HTTPS 重定向，并限制超时和文件大小。终端会询问站点 HTTPS 根地址、API key（输入可见）和节点 ID；也兼容三行私有 stdin。密钥只在交互输入时回显，不额外输出到日志或命令参数、环境。下载包保存在 `/root/srnodes-releases/` 下0700私有目录。包内包含静态程序、CA、Dockerfile 和安装脚本，无需编译或拉取基础镜像。
+脚本默认匿名下载固定版本 `v0.1.6`，校验摘要和归档成员后安装。下载忽略 `.curlrc`，不使用 GitHub Token，仅允许 HTTPS 及 HTTPS 重定向，并限制超时和文件大小。终端会询问站点 HTTPS 根地址、API key（输入可见）和节点 ID；也兼容三行私有 stdin。密钥只在交互输入时回显，不额外输出到日志或命令参数、环境。下载包保存在 `/root/srnodes-releases/` 下0700私有目录。包内包含静态程序、CA、Dockerfile 和安装脚本，无需编译或拉取基础镜像。
 
 `v0.1.3` 增加批量添加菜单及安装器锁内只新增保护，使用 `v0.1.2` 已验收的 Rust 程序重新组包，安装包摘要会变化。程序内部 `--version` 仍显示 `0.1.1`，程序摘要保持 `f445f485ad7723e31254834b033675f1872ff52aafccb0b13efac303072b8146`；DNS 配置、TCP 竞争拨号和连接开销优化保持原有实现。在线一键入口以本仓库 `main` 的 `deploy.sh` 为准。
 
 `v0.1.4` 优化中文菜单、统一程序更新入口并将交互密钥改为可见。管理脚本版本、安装包版本和程序内部版本分别显示；本次未改 Rust 程序或节点安装器，包内说明同步更新。
 
 `v0.1.5` 将交互确认统一为 `[Y/n]`：回车或 y/yes 执行，n/no 取消，不区分大小写；其他输入重新提示。菜单按1–12单列顺序排列，0退出。输入支持退格、方向键和 Ctrl-U；EOF、Ctrl-C、TERM或超长输入直接取消，不进入默认执行。Rust 程序和节点安装器未修改。
+
+`v0.1.6` 更新 Rust 运行时的 PROXY protocol 配置与识别：缺省为 Auto，同一监听兼容普通流量和带头流量；显式 `false`/`true` 继续分别表示 Off/Required。首次不指定选项仍生成原三字段 JSON；升级不修改已有配置字节或配置摘要。已有明确关闭或严格模式的配置不会被切成 Auto。本版验收范围以新的验证记录为准，前述版本的结果不代表 Auto 已完成验收。
 
 ## SR 中文管理菜单
 
@@ -94,7 +96,9 @@ bash ./deploy.sh program --bind-ipv4 127.0.0.2 --bind-ipv6 off --proxy-protocol 
 bash ./deploy.sh docker --bind-ipv4 127.0.0.3 --bind-ipv6 off --proxy-protocol required
 ```
 
-PROXY protocol 默认关闭。`required` 模式要求 TCP带v1/v2头，原生UDP每包带v2 DGRAM头，缺失或错误直接拒绝。按维护者确认不设上游白名单，声明 IP可能伪造；SSR账户认证仍独立执行，未认证流量不归属其他用户，PROXY头不计入上传流量。
+PROXY protocol 默认 Auto：省略 `PROXY_PROTOCOL` 或设为精确字符串 `"auto"`，同一监听兼容普通 SSR 流量、TCP v1/v2 头和原生 UDP v2 DGRAM 头。可显式使用 `--proxy-protocol off|auto|required`；`off` 写入旧 JSON `false`，`required` 写入旧 JSON `true`。Required 要求每次连接/每个 UDP 请求带对应头；Off 不解析 PROXY 头。Auto 识别完整 PROXY 签名后，格式错误、截断或不支持的头直接拒绝，不降级为普通流量；UDP v1 头不支持。
+
+按维护者确认不设上游白名单，声明 IP可能伪造；SSR账户认证仍独立执行，未认证流量不归属其他用户，PROXY头不计入上传流量。当前不支持 v2 CRC32C TLV，收到该项会拒绝。
 
 UDP响应返回实际传输对端，不带反向PROXY头。上游必须维护返回流量映射，通常每客户端使用独立上游UDP socket；不能直接复用一个上游socket并依赖响应中的PROXY头分流。
 
