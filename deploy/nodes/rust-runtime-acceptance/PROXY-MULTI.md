@@ -24,7 +24,7 @@ python3 deploy/nodes/rust-runtime-acceptance/proxy_multi.py \
 - 缺失或畸形头：真实Mihomo提供合法SSR流量，转发器删除/损坏PROXY头；TCP/UDP失败，目标字节、上传/下载上报和在线IP均不得增加。已有健康连接继续echo。
 - 节点903尝试绑定901的同一地址/端口，必须实际记录 `transport_io_AddrInUse`，健康状态保持未就绪/零监听；901和902的原进程及连接保持工作。
 - 停止901后，902原TCP连接、新TCP连接、UDP、健康端点及PID保持正常。
-- 节点904省略 `PROXY_PROTOCOL`，验证默认直连TCP/UDP和实际socket来源IP上报。
+- 节点904显式设置 `PROXY_PROTOCOL: false`，验证关闭PROXY解析后的直连TCP/UDP和实际socket来源IP上报。901/902继续显式设置 `true`，验证必需头模式；省略字段及字符串 `"auto"` 的兼容模式由 `proxy_auto.py` 独立覆盖。
 - v1/v2 TCP各自独立会话前后，上传上报增量、目标实际接收增量与固定payload长度三者精确相等；成功运行的节点最终累计上传上报也精确等于目标收到的TCP/UDP字节，PROXY头不进入上传计费。
 - 全部请求继续验证真实节点ID查询、品牌UA、普通流量字段；检查日志不含本次随机密钥、站点URL、代理口令或响应哨兵。
 

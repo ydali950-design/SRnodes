@@ -101,8 +101,12 @@ def load_fixture(node_id):
                     for row in rows:
                         if type(row) is dict and set(row) == {"ip", "user_id"}:
                             # Store only the synthetic expected claim, never arbitrary input.
-                            safe.append({"user_id": row["user_id"],
-                                         "source_matches": row["ip"] == self.fixture.expected_source})
+                            item = {"user_id": row["user_id"],
+                                    "source_matches": row["ip"] == self.fixture.expected_source}
+                            labels = getattr(self.fixture, "expected_source_labels", None)
+                            if labels is not None:
+                                item["source_label"] = labels.get(row["ip"], "unexpected")
+                            safe.append(item)
                     self.fixture.record("proxy_alive", rows=safe)
 
     module.ApiHandler = Handler
@@ -325,9 +329,10 @@ class Harness:
         config = json.loads(fixture.config.read_bytes())
         config["BIND_IPV4"] = bind
         config["RUNTIME_DIR"] = str(self.shared_runtime)
-        if proxy:
-            config["PROXY_PROTOCOL"] = True
-        # The default-off test deliberately omits the new field.
+        if proxy is not None:
+            config["PROXY_PROTOCOL"] = proxy
+        else:
+            config.pop("PROXY_PROTOCOL", None)
         save_json(fixture.config, config)
         for reservation in fixture.reservations:
             for stream in reservation:
@@ -461,15 +466,16 @@ class Harness:
                    second.runtime.poll() is None and second.runtime.pid == pids[1]
                    and second.ready(users=2, listeners=2) is not None and not first.control.exists())
 
-        self.phase = "default_off"
+        self.phase = "explicit_off"
         direct = self.fixture(904, "127.0.0.4", "127.0.0.1", ports, proxy=False)
         self.start(direct)
         self.client(direct, "direct", direct.rows[0], (direct.proxy_bind, direct.rows[0]["port"]))
         cursor = direct.mark()
-        direct.tcp("direct", b"default-direct-tcp")
-        direct.udp("direct", b"default-direct-udp")
+        direct.tcp("direct", b"explicit-off-direct-tcp")
+        direct.udp("direct", b"explicit-off-direct-udp")
         direct.wait(lambda: self.alive(direct, direct.rows[0]["id"], cursor), "direct_socket_source_reported")
-        self.check("omitted_proxy_setting_preserves_direct_tcp_udp_and_source")
+        self.check("false_proxy_setting_preserves_direct_tcp_udp_and_source",
+                   json.loads(direct.config.read_bytes())["PROXY_PROTOCOL"] is False)
 
         self.phase = "accounting"
         for fixture in (second, direct):
@@ -542,7 +548,7 @@ class Parser(argparse.ArgumentParser):
         raise Failure("arguments")
 
 
-def main():
+def main(harness_type=Harness, result_name="proxy_multi_acceptance"):
     os.umask(0o077)
     harness = None
     output = None
@@ -572,7 +578,7 @@ def main():
                 and os.access(client, os.X_OK), "executables_required")
         output.mkdir(mode=0o700)
         created = True
-        harness = Harness(binary, client, output)
+        harness = harness_type(binary, client, output)
         harness.execute()
         harness.result["status"] = "passed"
     except BaseException as error:
@@ -601,7 +607,7 @@ def main():
             harness.result["finished"] = time.time()
             harness.save()
     passed = harness is not None and harness.result["status"] == "passed"
-    print("PASSED proxy_multi_acceptance" if passed else "FAILED proxy_multi_acceptance")
+    print(("PASSED " if passed else "FAILED ") + result_name)
     return 0 if passed else 1
 
 
