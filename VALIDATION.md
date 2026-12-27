@@ -2,6 +2,50 @@
 
 功能和故障测试在授权Linux测试机的隔离环境中执行，网络仅回环，使用合成API、用户和凭据，不向正式站点上报。线上观察使用正常业务流量，与隔离验收分开记录。原始私有诊断文件及测试环境地址不上传本仓库。
 
+## v0.1.6 默认兼容 PROXY protocol
+
+缺省配置和精确字符串 `"auto"` 使用兼容模式，同一端口接受普通 SSR 直连、TCP PROXY v1/v2，以及原生 UDP v2 DGRAM。已有显式布尔 `false`/`true` 保持关闭/强制模式，不改写受管配置。完整签名后的无效或不支持头部严格拒绝，不回退到普通流量。
+
+| 远端隔离验证 | 最终结果 |
+|---|---:|
+| net/host/command/transport/TCP/UDP/daemon/runtime 单元测试 | 284项通过 |
+| 以上8个crate的 clippy | 全部通过，警告作为错误 |
+| 真实Mihomo常规运行时 | 37项通过 |
+| 显式false/true、多实例及PROXY旧模式 | 14项通过 |
+| 缺省/显式Auto、同端口顺序及并发混合连接 | 50项通过 |
+| 真实systemd安装、配置保留及失败升级回滚 | 32项通过 |
+| 真实Docker安装、配置保留及失败升级回滚 | 44项通过 |
+
+单测分组为67/33/35/31/70/30/18/0。最终产品代码为 `49d90aec67165ffece87561f47feaaf7b54f46c1`；验收证据增强为 `51a28c8c000c812ab7ceabb87911f63c77c5ad74`，没有修改产品代码。Linux amd64 musl程序SHA256为 `751145e4e0538c89e72c35446e2a152423de36b1aaf3826d2dfc6f2f23510955`，安装包SHA256为 `82bd5ee2fab3347050fabb0aef4c0c1ecbfbe75124e67e83b24d90ad3fc94f4e`。内部程序版本仍为0.1.1，管理脚本仍为v0.1.5，须按发布版本及摘要区分程序。
+
+混合验收使用同一用户、同一地址和端口交替及并发运行普通连接、TCP v1/v2与UDP v2，核验逐字节回显、来源类别、上传精确计费、既有连接保持和配置原始字节。最终4组畸形头探测均记录TCP/UDP实际转发、零转发器错误，随后确认新增TCP拒绝汇总，目标接收、上传/下载计费和在线来源均无新增。PROXY头不参与用户认证或上传计费。
+
+首轮常规验收发现Auto静默连接在5秒被关闭，实际退化了原10秒握手预算。产品改为非消费首字节等待，探测与SSR握手共享原10秒绝对截止；首字节就绪后读头最多5秒，晚到头不能重新计时。最终常规37项和TCP70项重跑通过，包含静默超时、取消、低速首包和晚到前缀。另一次混合验收在显式Auto畸形v1探测等待日志时失败，旧证据不足以确定底层原因；新增失败前持久化取证后，最终50项完整重跑通过，未放宽拒绝与计费断言。所有失败记录保留。
+
+部署准备和前四轮分别遇到源码目录组写权限、独立程序环境仍暴露Docker CLI、隔离根权限导致非root系统服务CHDIR失败，以及无关dbus服务一直activating。只修正私有测试环境：规范输入权限，独立程序轮暂时移开CLI并按inode/摘要恢复，允许隔离根内系统用户遍历，在私有/run屏蔽核验过的无关单元。最终第五轮两个部署模式全部通过；测试没有修改产品就绪门槛，宿主sysctl前后相同，所有命名空间与测试进程清理完成。
+
+授权单节点通过现有安装器升级，流程耗时3.852秒；这不是精确业务中断时长。旧进程退出，磁盘和实际进程均为上述新版摘要，配置、managed、DNS.toml、服务文件的内容与元数据保持，旧版完整回滚包保留。
+
+升级后310.034秒自然流量观察，32次采样全部健康、同一新进程且自动重启为0；配置修订增长5，流量上报成功6次，其他已出现的API类别也均为成功。拨号摘要记录IPv4成功45次、IPv6成功193次、IPv4超时26次。连接日志另有空握手547次、混淆输入截断6次、握手超时3次、目标连接超时26次、空闲超时14次、BrokenPipe 1次，未解析摘要为0。未逐条定位这些自然流量错误，不能宣称零错误、实际用户上游转发链路已完整验证或长期稳定性通过。
+
+全部隔离原始证据（含失败轮次）已保存到私有备份并下载核对摘要；确认无测试进程和挂载后移除隔离目录及12个专用cgroup。清理前后新版节点进程、程序、配置、健康状态与宿主sysctl保持，回滚包保留。
+
+未覆盖：ARM64、真实上游面板的完整转发链路、IPv6端到端、所有UDP上游复用方式、主机/daemon重启、断电和长期压力。CRC32C TLV仍不支持，携带该项时拒绝，严格/Auto拒绝路径已有单测。来源声明可伪造、UDP响应不携带反向PROXY头等既定边界仍适用。本机只做编辑、Git、静态检查和产物核验，产品构建及所有执行测试均在授权Linux进行，合成API不向正式站点上报。
+
+实际复测入口（需先准备隔离Linux环境；输出目录必须全新）：
+
+```bash
+for crate in rust-runtime-net rust-runtime-host rust-runtime-command rust-runtime-transport rust-runtime-tcp rust-runtime-udp rust-runtime-daemon rust-runtime; do
+  cargo test --locked --offline --manifest-path deploy/nodes/$crate/Cargo.toml
+  cargo clippy --locked --offline --all-targets --manifest-path deploy/nodes/$crate/Cargo.toml -- -D warnings
+done
+python3 /source/deploy/nodes/rust-runtime-acceptance/run.py --binary /release-jz-node-r2 --client /mihomo --output /results-r2/run
+python3 /source/deploy/nodes/rust-runtime-acceptance/proxy_multi.py --binary /release-jz-node-r2 --client /mihomo --output /results-r2/proxy_multi
+python3 /source/deploy/nodes/rust-runtime-acceptance/proxy_auto.py --binary /release-jz-node-r2 --client /mihomo --output /results-auto-final
+```
+
+部署执行 `deploy/nodes/rust-deploy/tests/run.py`，分别使用 `--mode program` 和 `--mode docker`；具体隔离与参数要求见[部署验收说明](deploy/nodes/rust-deploy/tests/README.md)。
+
 ## v0.1.5 输入确认与菜单顺序
 
 交互确认统一为 `[Y/n]`：回车、y/yes执行，n/no取消，不区分大小写；其他输入重新提示。EOF、输入超限、读取失败、Ctrl-C及TERM均不能按默认同意处理。菜单改为单列1至12、最后0退出；9批量添加，10统一更新当前节点程序及SR管理脚本，11卸载当前节点，12卸载管理命令。原非交互卸载命令的“确认”参数保持兼容。
