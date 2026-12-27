@@ -10,6 +10,8 @@
 
 默认配置保持 `DNS1 = "1.1.1.1"`（Cloudflare）与 `DNS2 = "8.8.8.8"`（Google），字段顺序不代表主备。run/check 检查最终生效的 IP 是否为单播地址。`RuntimeConfig::load_base(path)` 仅安全读取原 JSON，专供 identity/health，确保编辑错误的 DNS.toml 不妨碍身份核对和查看正在运行进程的健康状态；不能用于启动或检查代理流量。
 
+`OUTBOUND_PREFERENCE` 控制目标地址族顺序，不改变 DNS 服务器地址。只有 IPv6 出站时，须将 `DNS1`、`DNS2` 配置为本机可达的 IPv6 DNS；默认的两个 IPv4 DNS 不能在无 IPv4 路由的网络中使用。切换到备用地址族同样要求相应路由可用，不包含地址族转换。
+
 DNS 读取、超限、内容错误分别返回固定脱敏码 `runtime_dns_config_io_failed`、`runtime_dns_config_too_large`、`runtime_dns_config_invalid`，文件/路径/权限错误沿用 host 原分类，不输出 DNS 内容、地址或底层解析错误。
 
 配置顶层必须是 JSON 对象，拒绝按字段位置排列的数组。字段区分大小写。未知、重复、缺失必填字段以及错误类型全部拒绝；数字字段不接受数字字符串。原有核心配置交由已验证的 `jz-node-control::NodeConfig` 校验，错误沿用其固定分类。
