@@ -174,13 +174,19 @@ python3 deploy/nodes/rust-runtime-acceptance/diagnose.py \
 
 ## 按目标串行地址族回退验收
 
-独立脚本 `sequential_fallback.py` 复用现有 `Fixture` 的私有TLS账户API、真实Mihomo、精确流量上报和清理流程，不修改旧夹具或生产模块。两轮分别明确配置 `OUTBOUND_PREFERENCE="ipv4"` 和 `"ipv6"`，每轮单独启动节点、客户端与测试服务，固定在只有lo、无外部路由的Linux隔离环境。脚本不下载文件、不访问真实站点、不更改宿主DNS、路由或sysctl。
+独立脚本 `sequential_fallback.py` 复用现有 `Fixture` 的私有TLS账户API、精确流量上报和清理流程。TCP使用真实Mihomo，域名UDP使用 [udp_domain_client.rs](../rust-runtime-udp/examples/udp_domain_client.rs) 的普通模式认证测试工具，不修改旧夹具或生产模块。两轮分别明确配置 `OUTBOUND_PREFERENCE="ipv4"` 和 `"ipv6"`，每轮单独启动节点、客户端与测试服务，固定在只有lo、无外部路由的Linux隔离环境。脚本不下载文件、不访问真实站点、不更改宿主DNS、路由或sysctl。
 
-运行依赖Python标准库、OpenSSL、strace 6.13及已准备好的节点与Mihomo二进制；网络命名空间需支持IPv6回环、AF_PACKET和向本夹具进程附加ptrace。缺失能力会失败，不静默跳过双栈或故障命中证据。
+Mihomo v1.19.34 的SSR UDP路径先在客户端解析域名，再向上游编码IP地址；初次实际验收已命中该客户端DNS失败，节点没有收到域名查询或目标包，不能算节点回退失败，也不能通过启用客户端DNS把IP测试当作原始域名测试。该失败记录保留。本脚本结果明确标注 `tcp=mihomo`、`udp=rust_authenticated_fixture`，不宣称Mihomo域名UDP互操作。既有IP型UDP互操作由 `run.py`、`proxy_multi.py` 和 `proxy_auto.py` 单独覆盖，不能被本脚本替代。
+
+运行依赖Python标准库、OpenSSL、strace 6.13及已准备好的节点、Mihomo和Rust UDP工具二进制；`--udp-client` 是必需参数。网络命名空间需支持IPv6回环、AF_PACKET和向本夹具进程附加ptrace。缺失能力会失败，不静默跳过双栈或故障命中证据。以下构建命令在已准备依赖缓存和musl target的Linux测试环境执行；不将测试工具放入生产安装包：
 
 ```sh
+cargo build --locked --offline --release --target x86_64-unknown-linux-musl \
+  --manifest-path deploy/nodes/rust-runtime-udp/Cargo.toml \
+  --example udp_domain_client --target-dir /root/build/udp-client
 python3 deploy/nodes/rust-runtime-acceptance/sequential_fallback.py \
   --binary /root/artifacts/jz-node --client /root/tools/mihomo \
+  --udp-client /root/build/udp-client/x86_64-unknown-linux-musl/release/examples/udp_domain_client \
   --output /root/results/sequential-fallback-001
 python3 -m unittest discover -s deploy/nodes/rust-runtime-acceptance -p test_sequential_fallback.py
 ```
@@ -189,14 +195,16 @@ python3 -m unittest discover -s deploy/nodes/rust-runtime-acceptance -p test_seq
 
 - 双族同端口TCP/UDP真实目标：两向首选族、首选DNS NODATA后备用族；TCP另覆盖首选DNS不回复。只回答预先声明的测试域名，TTL为0，不向外递归。DNS记录仅保存用例标签、A/AAAA类型和是否实际发送回答。
 - 首选族TCP拒绝：在同端口保持该族socket绑定而不listen，通过实际节点SYN头证明先拨首选族、再拨另一族并成功回显。IPv4黑洞复用 `BacklogBlocker`，在产品请求前后均验证黑洞仍成立；只在直接探针结束后启动 `SynCapture`，要求观察到一个产品SYN流及IPv6目标实际收到载荷。另附加实际节点的 `connect,close` 系统调用跟踪，按已取得的strace 6.13非阻塞 `EINPROGRESS` 格式，要求准确目标的IPv4 connect、该descriptor成功close、IPv6 connect依次发生；不使用延时阈值或SYN先后替代socket生命周期证据。允许descriptor复用和中间的无关API调用，首connect之前的close不能充当本次关闭证据。未知目标/close格式明确未覆盖，已识别重复或倒序失败；旧并拨的备用connect先于首socket关闭顺序会失败。
-- 持久ATYP3 UDP：同一个SOCKS控制连接和UDP发送socket；读取ATYP1/4回包，精确比较端口和载荷。首包成功后改变原域名DNS结果，要求后续仍到原目标、源socket不变且不再查询；两个不同原始域名解析到同一IP/端口时要求目标源socket不同。同时只抓Mihomo到节点的UDP头，要求匿名transport flow只有一个，避免把客户端多会话误判为节点关联隔离。
-- 已成功发送但目标不回包：两包均实际到达首选族同一socket，不迁移到备用族。零长度首包只有观察到目标收到 `bytes=0` 和实际空回复，随后非空包保持原socket时才记覆盖；如果Mihomo未转发空载荷，`not_covered`明确要求UDP crate的真实socket回归补充，不能按客户端超时算通过。
-- IPv6无路由首包：在IPv6优先轮用文档测试地址，实际Mihomo首包最终只到IPv4一次，第二包继续使用该socket。仅附加本夹具持有的节点进程，读取全部现有线程 `TracerPid` 确认实际附加后再发送；捕获参数为 `strace -f -ttt -s 0 --trace=sendto,sendmsg --attach=<owned-pid> --output=<private-file>`。依据已取得的strace 6.13两种sendto实际格式，严格要求产品自身的IPv6 `ENETUNREACH`、IPv4首包完整写入、IPv4第二包完整写入三条证据依次出现。不能用独立socket探针替代。先检查所有已识别事件仍是期望三事件的有序子序列：重复、错误长度/结果或倒序直接失败，不能被另一条未知格式降级。仅在已识别部分仍兼容且存在未读取过的目标sendmsg/分裂syscall格式时标为未覆盖。
+- 持久ATYP3 UDP：每个关联创建一个Rust工具进程，只绑定一个回环UDP socket；工具沿用已有 `client_wire` 正常认证格式和生产cipher库，直接保留原始域名头，不在客户端执行DNS。工具验证实际回复认证及ATYP1/4目标头，Python再逐字节比较端口和载荷。节点对本次唯一测试域名的实际DNS查询、目标收包和上报共同证明域名到达。首包成功后改变原域名DNS结果，要求后续仍到原目标、源socket不变且不再查询；两个不同原始域名解析到同一IP/端口时要求目标源socket不同。同时只抓工具到节点的UDP头，要求匿名transport flow只有一个，避免把客户端多会话误判为节点关联隔离。
+- 已成功发送但目标不回包：两包均实际到达首选族同一socket，不迁移到备用族。零长度首包必须观察到目标收到 `bytes=0` 和实际空回复，随后非空包保持原socket；超时、未收到空包或未返回空回复直接失败，不再保留Mihomo空包不转发的豁免。
+- IPv6无路由首包：在IPv6优先轮用文档测试地址，Rust工具的正常认证首包最终只到IPv4一次，第二包继续使用该socket。仅附加本夹具持有的节点进程，读取全部现有线程 `TracerPid` 确认实际附加后再发送；捕获参数为 `strace -f -ttt -s 0 --trace=sendto,sendmsg --attach=<owned-pid> --output=<private-file>`。依据已取得的strace 6.13 sendto实际格式，flags仅接受已观测的 `0` 或真实Rust发送链的 `MSG_NOSIGNAL`，严格要求产品自身的IPv6 `ENETUNREACH`、IPv4首包完整写入、IPv4第二包完整写入三条证据依次出现。单测链的实际样本只确认格式，不能代替本次release节点的跟踪证据。先检查所有已识别事件仍是期望三事件的有序子序列：重复、错误长度/结果或倒序直接失败，不能被另一条未知格式降级。仅在已识别部分仍兼容且存在未读取过的目标sendmsg/分裂syscall格式时标为未覆盖。
 - 取消迟到DNS：门控真实UDP目标解析，账户API明确撤销并确认健康接口已应用后才释放已捕获的DNS回答；要求没有迟到目标收包、客户端回包或上/下行计费。此项覆盖账户退休阶段，不宣称包含进程退出、全部连接代次或所有取消窗口。
 - 所有成功载荷上行之和同时对照目标实际接收总量、显式用例载荷总量和站点收到的流量累计，失败尝试、协议头及另一个测试用户不得混入。另检查真实API字段、品牌User-Agent、诊断日志脱敏、所有自建进程/线程/socket退出及临时运行目录清理。节点与Mihomo在受控清理开始前必须仍存活，结束退出码必须为实际验证过的0。strace证据结束前必须仍存活，发送SIGINT后必须返回实际验证过的-2、节点保持存活且全部线程TracerPid归0；中途退出、其他退出码、超时强kill或清理失败均不能通过。
 
 只抓有界IP/TCP/UDP头，不保存抓包或载荷。每个头部捕获最多100000包、128个匿名flow、10000条头部观察，结束读取内核丢包计数；丢包、格式异常或清理失败不能形成有效证据。目标记录只保存族、长度、合成载荷SHA256和匿名source ID，不输出地址、端口或原始载荷。`tcp-product.strace` / `udp-product.strace` 是私有原始诊断材料，含本次合成地址/端口和descriptor，不属于应用脱敏日志，也不能发布；汇总只保留族、顺序是否成立、载荷长度、返回值及进程退出状态。凭据和测试CA仍仅写入新建0700目录的0600私有输入，禁止入库。
 
+Rust UDP工具的首行只通过stdin管道传入 `server_port/method/password/protocol/user_id`；发送和接收命令也只走管道，不写凭据、原始载荷或工具stdout到日志。读写均有截止时间、每行上限16384字节、载荷上限4096字节，响应按精确字段/类型验证。每个工具必须在受控close前仍存活，close无额外输出且退出0；提前退出、响应EOF、未知错误文本、超时强kill或未关闭的关联均失败。输出保留独立 `udp_client_sha256` 和不含PID/地址/凭据的逐关联退出证据。
+
 总结果为输出目录的 `sequential.json`，每轮另有 `result.json` 和 `events.jsonl`。`passed`表示全部请求项都有证据；`passed_with_limitations`表示所有已覆盖断言通过，但存在明确的 `not_covered` 项，两者退出码均为0，后者不得写成完整验收通过。任意已识别断言失败、故障未命中或清理失败退出1。结果仅描述受控loopback故障，不是公网网络根因结论或性能基准。
 
-实施记录：已读取并沿用精确夹具接口，独立脚本及26项纯解析回归源码已完成。TCP connect/close格式、strace受控SIGINT返回值和节点/Mihomo正常清理返回值已由主任务的真实Linux进程取证；这些是新增断言的依据，不等同本脚本完整运行通过。开发机仅执行AST静态解析与 `git diff --check`；未导入脚本、启动程序、创建socket或运行测试。下一步由主任务在授权Linux隔离环境执行上述命令并核对实际产品trace，实际结果须另记，不能将本段当作通过证明。
+实施记录：已读取并沿用精确夹具接口，独立脚本及33项纯解析回归源码已完成。TCP connect/close格式、strace受控SIGINT返回值、节点/Mihomo正常清理返回值及Rust UDP的MSG_NOSIGNAL格式已由主任务真实Linux进程取证；这些是新增断言的依据，不等同本脚本完整运行通过。开发机仅执行AST静态解析与 `git diff --check`；未导入脚本、启动程序、创建socket或运行测试。下一步由主任务在授权Linux隔离环境执行上述命令并核对实际产品trace，实际结果须另记，不能将本段当作通过证明。

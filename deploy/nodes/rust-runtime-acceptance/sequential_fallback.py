@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Actual runtime/Mihomo target-family checks in a loopback-only namespace."""
+"""Actual runtime checks with Mihomo TCP and a normal-auth Rust UDP fixture."""
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import socket
@@ -22,6 +23,14 @@ from run import Failure, Fixture, json_bytes, private_write, recv_exact, require
 DNS_ADDRESS = "127.0.0.3"
 LOOPBACK = {4: "127.0.0.1", 6: "::1"}
 NO_ROUTE = "2001:db8::19"
+SCOPE = "controlled_loopback_mihomo_tcp_rust_fixture_udp"
+UDP_CLIENT_LINE_BYTES = 16384
+UDP_CLIENT_PAYLOAD_BYTES = 4096
+UDP_CLIENT_ERRORS = frozenset((
+    "input_read_failed", "input_too_large", "invalid_input", "unsupported_protocol",
+    "unsupported_method", "key_setup_failed", "invalid_payload", "invalid_target",
+    "invalid_operation", "authentication_setup_failed", "encode_failed", "invalid_reply",
+    "output_failed", "socket_setup_failed", "send_failed", "receive_failed", "configuration_missing"))
 
 
 def digest(payload):
@@ -350,47 +359,172 @@ class HeaderCapture:
         return not self.errors
 
 
+def udp_client_response(line):
+    """Validate the example's exact stdout schema without logging its contents."""
+    require(isinstance(line, bytes) and 0 < len(line) <= UDP_CLIENT_LINE_BYTES
+            and line.endswith(b"\n") and line.count(b"\n") == 1, "udp_client_response_line")
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "udp_client_response_duplicate_field")
+            result[key] = value
+        return result
+
+    try:
+        response = json.loads(line, object_pairs_hook=unique_object)
+    except (ValueError, UnicodeError):
+        raise Failure("udp_client_response_json") from None
+    require(isinstance(response, dict) and isinstance(response.get("status"), str),
+            "udp_client_response_schema")
+    status = response["status"]
+    if status in ("ready", "sent", "timeout"):
+        require(set(response) == {"status"}, "udp_client_response_schema")
+    elif status == "error":
+        require(set(response) == {"status", "reason"} and isinstance(response["reason"], str)
+                and response["reason"] in UDP_CLIENT_ERRORS, "udp_client_response_error_schema")
+    elif status == "received":
+        require(set(response) == {"status", "family", "port", "payload_hex"}
+                and type(response["family"]) is int and response["family"] in (4, 6)
+                and type(response["port"]) is int and 1 <= response["port"] <= 65535,
+                "udp_client_response_address")
+        encoded = response["payload_hex"]
+        require(isinstance(encoded, str) and len(encoded) <= UDP_CLIENT_PAYLOAD_BYTES * 2
+                and len(encoded) % 2 == 0 and re.fullmatch(r"[0-9a-f]*", encoded) is not None,
+                "udp_client_response_payload")
+    else:
+        raise Failure("udp_client_response_status")
+    return response
+
+
 class DomainUdp:
-    """One SOCKS control connection and one local UDP source for every send."""
-    def __init__(self, fixture):
-        self.control, self.stream = None, None
+    """One normal-auth Rust client process/socket; original domains stay intact."""
+    def __init__(self, fixture, binary):
+        self.fixture, self.process, self.closed = fixture, None, False
+        self.buffer = bytearray()
+        lives = fixture.result.setdefault("udp_client_lifecycle", [])
+        self.lifecycle = {"association": len(lives) + 1, "ready": False, "closed": False,
+                          "required_kill": False, "exit_code": None}
+        lives.append(self.lifecycle)
+        name = "udp-domain-client-" + str(self.lifecycle["association"])
+        stderr = (fixture.output / (name + ".stderr.log")).open("xb")
+        fixture.streams.append(stderr)
         try:
-            self.control, peer = socks_open(fixture.client_info["sequential"]["port"], 3)
-            require(peer[0] in ("0.0.0.0", "127.0.0.1"), "udp_relay_not_loopback")
-            self.peer = ("127.0.0.1", peer[1])
-            self.stream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self.stream.bind(("127.0.0.1", 0))
+            self.process = subprocess.Popen([str(binary)], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=stderr, close_fds=True, bufsize=0)
+            fixture.processes.append((name, self.process))
+            fixture.streams.extend((self.process.stdin, self.process.stdout))
+            os.set_blocking(self.process.stdin.fileno(), False)
+            os.set_blocking(self.process.stdout.fileno(), False)
+            row = fixture.rows[0]
+            require(row["is_multi_user"] == 0, "udp_client_requires_ordinary_user")
+            reply = self.request({"server_port": row["port"], "method": row["method"],
+                "password": row["passwd"], "protocol": row["protocol"], "user_id": row["id"]})
+            require(reply == {"status": "ready"}, "udp_client_not_ready")
+            self.lifecycle["ready"] = True
         except BaseException:
-            self.close()
+            try:
+                self.close()
+            except BaseException:
+                pass
             raise
 
+    def write(self, value, deadline):
+        data = json_bytes(value) + b"\n"
+        require(len(data) <= UDP_CLIENT_LINE_BYTES, "udp_client_request_size")
+        offset = 0
+        while offset < len(data):
+            require(self.process.poll() is None, "udp_client_exited_before_request")
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "udp_client_write_timeout")
+            _, writable, _ = select.select([], [self.process.stdin], [], remaining)
+            require(bool(writable), "udp_client_write_timeout")
+            try:
+                count = os.write(self.process.stdin.fileno(), data[offset:])
+            except BlockingIOError:
+                continue
+            except OSError:
+                raise Failure("udp_client_write_failed") from None
+            require(count > 0, "udp_client_write_failed")
+            offset += count
+
+    def request(self, value, seconds=4):
+        require(not self.closed, "udp_client_already_closed")
+        deadline = time.monotonic() + seconds
+        self.write(value, deadline)
+        while b"\n" not in self.buffer:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "udp_client_response_timeout")
+            readable, _, _ = select.select([self.process.stdout], [], [], remaining)
+            require(bool(readable), "udp_client_response_timeout")
+            try:
+                data = os.read(self.process.stdout.fileno(), UDP_CLIENT_LINE_BYTES + 1)
+            except BlockingIOError:
+                continue
+            except OSError:
+                raise Failure("udp_client_read_failed") from None
+            require(bool(data), "udp_client_response_eof")
+            self.buffer.extend(data)
+            require(len(self.buffer) <= UDP_CLIENT_LINE_BYTES, "udp_client_response_size")
+        line, rest = bytes(self.buffer).split(b"\n", 1)
+        self.buffer.clear()
+        require(not rest, "udp_client_unexpected_extra_output")
+        reply = udp_client_response(line + b"\n")
+        if reply["status"] == "error":
+            self.lifecycle["reported_error"] = reply["reason"]
+            raise Failure("udp_client_" + reply["reason"])
+        return reply
+
     def send(self, domain, port, payload):
-        host = domain.encode("ascii")
-        require(0 < len(host) <= 255, "socks_domain_length")
-        packet = b"\x00\x00\x00\x03" + bytes((len(host),)) + host + struct.pack("!H", port) + payload
-        require(self.stream.sendto(packet, self.peer) == len(packet), "socks_udp_short_write")
+        require(len(payload) <= UDP_CLIENT_PAYLOAD_BYTES, "udp_client_payload_size")
+        reply = self.request({"op": "send", "domain": domain, "port": port, "payload_hex": payload.hex()})
+        require(reply == {"status": "sent"}, "udp_client_send_response")
+
+    def next_packet(self, seconds):
+        timeout_ms = round(seconds * 1000)
+        require(1 <= timeout_ms <= 30000, "udp_client_receive_timeout_range")
+        reply = self.request({"op": "receive", "timeout_ms": timeout_ms}, seconds=seconds + 2)
+        require(reply["status"] in ("received", "timeout"), "udp_client_receive_response")
+        return reply
 
     def receive(self, port, payload, timeout=8):
-        self.stream.settimeout(timeout)
-        packet, peer = self.stream.recvfrom(65535)
-        require(peer == self.peer, "socks_udp_response_peer")
-        family, response_port, body = udp_response(packet)
-        require(response_port == port and body == payload, "socks_udp_response_payload")
-        return family
+        reply = self.next_packet(timeout)
+        require(reply["status"] == "received", "udp_client_target_response_timeout")
+        require(reply["port"] == port and bytes.fromhex(reply["payload_hex"]) == payload,
+                "udp_client_target_response_payload")
+        return reply["family"]
 
     def silent(self, seconds=0.6):
-        self.stream.settimeout(seconds)
-        try:
-            self.stream.recvfrom(65535)
-        except socket.timeout:
-            return True
-        return False
+        return self.next_packet(seconds)["status"] == "timeout"
 
     def close(self):
-        if self.stream is not None:
-            self.stream.close()
-        if self.control is not None:
-            self.control.close()
+        if self.closed:
+            return
+        self.closed = True
+        if self.process is None:
+            return
+        alive = self.process.poll() is None
+        self.lifecycle["alive_before_close"] = alive
+        try:
+            if alive:
+                try:
+                    self.write({"op": "close"}, time.monotonic() + 4)
+                finally:
+                    self.process.stdin.close()
+            self.process.wait(timeout=4)
+            require(alive, "udp_client_exited_before_close")
+            require(self.process.returncode == 0, "udp_client_exit_code")
+            require(not self.buffer and not os.read(self.process.stdout.fileno(), UDP_CLIENT_LINE_BYTES + 1),
+                    "udp_client_unexpected_close_output")
+            self.lifecycle["closed"] = True
+        finally:
+            if self.process.poll() is None:
+                self.lifecycle["required_kill"] = True
+                self.process.kill()
+                self.process.wait(timeout=5)
+            self.lifecycle["exit_code"] = self.process.poll()
+            self.process.stdin.close()
+            self.process.stdout.close()
 
 
 def product_send_evidence(text, port, first_length, second_length):
@@ -399,7 +533,7 @@ def product_send_evidence(text, port, first_length, second_length):
     The caller supplies the product's private trace, not a socket probe. Unknown
     target-related syntax or split syscall lines cannot establish this evidence.
     """
-    prefix = r"\s*(\d+)\s+(\d+\.\d+) sendto\((\d+), \"\"\.\.\., (\d+), 0, "
+    prefix = r"\s*(\d+)\s+(\d+\.\d+) sendto\((\d+), \"\"\.\.\., (\d+), (?:0|MSG_NOSIGNAL), "
     v6 = re.compile(prefix + r'\{sa_family=AF_INET6, sin6_port=htons\(' + str(port)
                     + r'\), sin6_flowinfo=htonl\(0\), inet_pton\(AF_INET6, "'
                     + re.escape(NO_ROUTE) + r'", &sin6_addr\), sin6_scope_id=0\}, 28\)'
@@ -609,16 +743,6 @@ class ProductTrace:
         return product_connect_evidence(self.read(), port)
 
 
-def udp_response(packet):
-    require(len(packet) >= 4 and packet[:3] == b"\x00\x00\x00", "socks_udp_response_header")
-    sizes = {1: (4, 4), 4: (6, 16)}
-    require(packet[3] in sizes, "socks_udp_response_address_type")
-    family, size = sizes[packet[3]]
-    end = 4 + size
-    require(len(packet) >= end + 2, "socks_udp_response_boundary")
-    return family, struct.unpack("!H", packet[end:end + 2])[0], packet[end + 2:]
-
-
 def tcp_echo(fixture, domain, target, payload, keep=False):
     host = domain.encode("ascii")
     stream = socket.create_connection(("127.0.0.1", fixture.client_info["sequential"]["port"]), timeout=12)
@@ -658,7 +782,7 @@ def accounting(fixture, label):
 
 
 class Acceptance:
-    def __init__(self, fixture, preference, dns, targets, captures):
+    def __init__(self, fixture, preference, dns, targets, captures, udp_client):
         self.f, self.preference, self.dns = fixture, preference, dns
         self.family = 4 if preference == "ipv4" else 6
         self.other = 10 - self.family
@@ -666,6 +790,7 @@ class Acceptance:
         self.qtype = 1 if self.family == 4 else 28
         self.other_qtype = 28 if self.family == 4 else 1
         self.expected_upload = 0
+        self.udp_client = udp_client
 
     def target(self, label, **kwargs):
         target = DualTarget(self.f, label, **kwargs)
@@ -696,7 +821,7 @@ class Acceptance:
 
     def prove_udp(self, target, label, domain, family, payload, association=None):
         owned = association is None
-        association = association or DomainUdp(self.f)
+        association = association or DomainUdp(self.f, self.udp_client)
         marker = self.f.mark()
         try:
             association.send(domain, target.port, payload)
@@ -820,7 +945,7 @@ class Acceptance:
         same = self.domain("same_target")
         other = self.domain("different_original_name")
         capture = self.capture(socket.IPPROTO_UDP, self.f.rows[0]["port"], ("127.0.0.1",))
-        association = DomainUdp(self.f)
+        association = DomainUdp(self.f, self.udp_client)
         try:
             first = self.prove_udp(target, "udp_first_target_selected", same, self.family, b"first", association)
             marker = self.f.mark()
@@ -829,7 +954,9 @@ class Acceptance:
             second = self.prove_udp(target, "udp_changed_dns_keeps_selected_target", same, self.family,
                                     b"same-domain-new-answer", association)
             self.f.check("udp_same_original_target_keeps_socket_without_dns_query",
-                         first["source_id"] == second["source_id"] and not questions(self.f, "same_target", marker))
+                         first["source_id"] == second["source_id"]
+                         and bool(questions(self.f, "same_target"))
+                         and not questions(self.f, "same_target", marker))
             third = self.prove_udp(target, "udp_other_original_target_delivered", other, self.family,
                                    b"other-domain-same-address", association)
             self.f.check("udp_different_original_names_have_distinct_target_sockets",
@@ -847,7 +974,7 @@ class Acceptance:
         self.f.phase = "udp_success_without_reply"
         target = self.target("no_reply", silent_udp=(self.family,))
         domain = self.domain("no_reply")
-        association = DomainUdp(self.f)
+        association = DomainUdp(self.f, self.udp_client)
         try:
             for payload in (b"accepted-no-reply-first", b"accepted-no-reply-second"):
                 association.send(domain, target.port, payload)
@@ -868,29 +995,19 @@ class Acceptance:
         self.f.phase = "udp_empty_first_payload"
         target = self.target("empty")
         domain = self.domain("empty")
-        association = DomainUdp(self.f)
+        association = DomainUdp(self.f, self.udp_client)
         try:
-            association.send(domain, target.port, b"")
-            deadline = time.monotonic() + 1.5
-            while time.monotonic() < deadline and not target_events(self.f, target, "udp"):
-                time.sleep(0.025)
-            events = target_events(self.f, target, "udp")
-            if not events:
-                self.f.result["not_covered"].append({"case": "empty_udp_first_success",
-                    "reason": "no_zero_length_datagram_observed_at_target_through_mihomo",
-                    "required_followup": "runtime_udp_real_socket_zero_length_test"})
-                self.f.save()
-                return
-            family = association.receive(target.port, b"")
-            require(len(events) == 1 and events[0]["bytes"] == 0 and family == self.family,
-                    "empty_udp_target_evidence")
+            first = self.prove_udp(target, "udp_zero_byte_payload_reaches_target_and_returns",
+                                   domain, self.family, b"", association)
+            require(first["bytes"] == 0, "empty_udp_target_evidence")
             marker = self.f.mark()
             self.dns.set(domain, "empty", a=() if self.family == 4 else ("127.0.0.1",),
                          aaaa=() if self.family == 6 else ("::1",))
             second = self.prove_udp(target, "udp_after_empty_success_stays_selected", domain, self.family,
                                     b"after-empty-success", association)
             self.f.check("udp_zero_byte_success_locks_target_and_socket",
-                         events[0]["source_id"] == second["source_id"] and not questions(self.f, "empty", marker),
+                         first["source_id"] == second["source_id"]
+                         and bool(questions(self.f, "empty")) and not questions(self.f, "empty", marker),
                          zero_length_datagrams=1)
         finally:
             association.close()
@@ -901,7 +1018,7 @@ class Acceptance:
         self.f.phase = "udp_ipv6_unroutable_first_address"
         target = self.target("no_route")
         domain = self.domain("no_route", aaaa=(NO_ROUTE,))
-        association = DomainUdp(self.f)
+        association = DomainUdp(self.f, self.udp_client)
         trace = None
         try:
             trace = ProductTrace(self.f)
@@ -939,7 +1056,7 @@ class Acceptance:
         before = (self.f.target_total(), self.f.traffic_total(), self.f.traffic_total("d"))
         target = self.target("cancelled")
         domain = self.domain("cancelled", gate=True)
-        association = DomainUdp(self.f)
+        association = DomainUdp(self.f, self.udp_client)
         marker = self.f.mark()
         try:
             association.send(domain, target.port, b"cancelled-before-dns-completes")
@@ -983,10 +1100,12 @@ class Acceptance:
                      expected_payload_bytes=self.expected_upload, reported=self.f.traffic_total())
 
 
-def run_round(binary, client, output, preference):
+def run_round(binary, client, output, preference, udp_client):
     output.mkdir(mode=0o700)
     fixture = Fixture(binary, client, output)
-    fixture.result.update(preference=preference, not_covered=[])
+    fixture.result.update(preference=preference, not_covered=[], scope=SCOPE,
+                          udp_client_sha256=hashlib.sha256(udp_client.read_bytes()).hexdigest(),
+                          clients={"tcp": "mihomo", "udp": "rust_authenticated_fixture"})
     servers, targets, captures = [], [], []
     cleanup_errors = []
     try:
@@ -1004,7 +1123,7 @@ def run_round(binary, client, output, preference):
         fixture.check("outbound_preference_configuration_exact",
                       json.loads(fixture.config.read_bytes())["OUTBOUND_PREFERENCE"] == preference,
                       preference=preference)
-        Acceptance(fixture, preference, servers[0], targets, captures).execute()
+        Acceptance(fixture, preference, servers[0], targets, captures, udp_client).execute()
         fixture.result["status"] = "passed"
     except BaseException as error:
         fixture.result.update(status="failed", failed_stage=fixture.phase,
@@ -1037,6 +1156,14 @@ def run_round(binary, client, output, preference):
                 if evidence["exit_code"] != 0:
                     cleanup_errors.append(evidence["role"] + "_unexpected_exit_code")
             fixture.result["owned_process_lifecycle"] = lifecycle
+            udp_lifecycle = fixture.result.get("udp_client_lifecycle", [])
+            if fixture.result["status"] == "passed" and not udp_lifecycle:
+                cleanup_errors.append("udp_client_lifecycle_missing")
+            for evidence in udp_lifecycle:
+                if (not evidence["ready"] or not evidence["closed"]
+                        or not evidence.get("alive_before_close") or evidence["required_kill"]
+                        or evidence["exit_code"] != 0):
+                    cleanup_errors.append("udp_client_lifecycle_failed")
             for target in targets:
                 try:
                     if not target.close():
@@ -1075,11 +1202,13 @@ def main():
         parser = SafeParser(allow_abbrev=False, add_help=False)
         for name in ("binary", "client", "output"):
             parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--udp-client", dest="udp_client", type=Path, required=True)
         args = parser.parse_args()
         binary, client = executable(args.binary), executable(args.client)
+        udp_client = executable(args.udp_client)
         output = prepare_output(args.output)
         for preference in ("ipv4", "ipv6"):
-            result = run_round(binary, client, output / preference, preference)
+            result = run_round(binary, client, output / preference, preference, udp_client)
             rounds.append(result)
             if result["status"] == "failed":
                 failed = True
@@ -1095,8 +1224,10 @@ def main():
         if output is not None:
             try:
                 private_write(output / "sequential.json", json.dumps({"status": status, "rounds": rounds,
-                    "scope": "controlled_loopback_actual_runtime_and_mihomo",
+                    "scope": SCOPE,
+                    "clients": {"tcp": "mihomo", "udp": "rust_authenticated_fixture"},
                     "limitations": ["not_public_network_validation", "not_a_performance_benchmark",
+                                    "mihomo_domain_udp_not_supported_by_tested_client_path",
                                     "product_errno_requires_product_trace_not_an_independent_probe"]}, indent=2))
             except Exception:
                 failed, status = True, "failed"

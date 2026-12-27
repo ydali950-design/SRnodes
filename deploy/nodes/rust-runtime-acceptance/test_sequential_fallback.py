@@ -1,10 +1,10 @@
 """Pure parsing checks; no application, process, or network is started here."""
-import socket
-import struct
+import json
 import unittest
+from unittest.mock import patch
 
 from run import Failure
-from sequential_fallback import product_connect_evidence, product_send_evidence, udp_response
+from sequential_fallback import product_connect_evidence, product_send_evidence, udp_client_response
 
 
 class ProductTraceParsing(unittest.TestCase):
@@ -34,6 +34,30 @@ class ProductTraceParsing(unittest.TestCase):
         self.assertNotIn("2001:db8", repr(result))
         self.assertNotIn("127.0.0.1", repr(result))
         self.assertNotIn("40715", repr(result))
+
+    def test_observed_rust_msg_nosignal_forms_are_recognized(self):
+        # Two actual Rust first-send trace layouts. The third send below is a
+        # synthetic parsing fixture, not a claim of release-runtime evidence.
+        first = ('282   1798415167.148331 sendto(10, ""..., 12, MSG_NOSIGNAL, '
+                 '{sa_family=AF_INET6, sin6_port=htons(45761), sin6_flowinfo=htonl(0), '
+                 'inet_pton(AF_INET6, "fe80::1", &sin6_addr), sin6_scope_id=0}, 28) '
+                 '= -1 ENETUNREACH (Network is unreachable)')
+        second = ('282   1798415167.148579 sendto(10, ""..., 12, MSG_NOSIGNAL, '
+                  '{sa_family=AF_INET, sin_port=htons(45761), '
+                  'sin_addr=inet_addr("127.0.0.1")}, 16) = 12')
+        third = second.replace("1798415167.148579", "1798415167.149579").replace('""..., 12,', '""..., 14,')
+        third = third[:-2] + "14"
+        with patch("sequential_fallback.NO_ROUTE", "fe80::1"):
+            partial = product_send_evidence("\n".join((first, second)), 45761, 12, 14)
+            self.assertEqual(partial["status"], "failed")
+            self.assertEqual(partial["events"], [{"family": 6, "length": 12, "result": "ENETUNREACH"},
+                                                 {"family": 4, "length": 12, "result": 12}])
+            self.assertEqual(product_send_evidence("\n".join((first, second, third)), 45761, 12, 14)
+                             ["status"], "passed")
+
+    def test_unobserved_send_flags_do_not_establish_product_evidence(self):
+        changed = self.first.replace(", 0, {", ", MSG_DONTWAIT, {")
+        self.assertEqual(self.parse([changed, self.second, self.third])["status"], "not_covered")
 
     def test_missing_preferred_error_is_failure(self):
         self.assertEqual(self.parse([self.second, self.third])["status"], "failed")
@@ -161,19 +185,56 @@ class ProductConnectTraceParsing(unittest.TestCase):
                                      self.second])["status"], "not_covered")
 
 
-class SocksUdpParsing(unittest.TestCase):
-    def test_ipv4_and_ipv6_with_exact_empty_payload(self):
-        for kind, family, address, expected in [(1, socket.AF_INET, "127.0.0.1", 4),
-                                                (4, socket.AF_INET6, "::1", 6)]:
-            packet = b"\x00\x00\x00" + bytes((kind,)) + socket.inet_pton(family, address) + struct.pack("!H", 40715)
-            self.assertEqual(udp_response(packet), (expected, 40715, b""))
-            self.assertEqual(udp_response(packet + b"exact"), (expected, 40715, b"exact"))
+class UdpClientResponseParsing(unittest.TestCase):
+    def encode(self, response):
+        return json.dumps(response, separators=(",", ":")).encode() + b"\n"
 
-    def test_fragment_or_truncated_address_fails(self):
-        for packet in (b"\x00\x00\x01\x01\x7f\x00\x00\x01\x12\x34",
-                       b"\x00\x00\x00\x04\x00", b"\x00\x00\x00\x03"):
+    def test_exact_ready_sent_and_timeout_statuses(self):
+        for status in ("ready", "sent", "timeout"):
+            response = {"status": status}
+            self.assertEqual(udp_client_response(self.encode(response)), response)
+
+    def test_ipv4_ipv6_empty_and_bounded_payload_are_preserved(self):
+        for family in (4, 6):
+            for payload in (b"", b"exact", b"x" * 4096):
+                response = {"status": "received", "family": family, "port": 40715, "payload_hex": payload.hex()}
+                self.assertEqual(udp_client_response(self.encode(response)), response)
+
+    def test_error_reason_is_a_fixed_allowlisted_category(self):
+        response = {"status": "error", "reason": "invalid_reply"}
+        self.assertEqual(udp_client_response(self.encode(response)), response)
+        for reason in ("raw credential value", "fixture-secret", "INVALID_REPLY", "", None, {}):
             with self.assertRaises(Failure):
-                udp_response(packet)
+                udp_client_response(self.encode({"status": "error", "reason": reason}))
+
+    def test_unknown_missing_and_duplicate_fields_are_rejected(self):
+        invalid = [b'{"status":"ready","status":"sent"}\n',
+                   b'{"status":"ready","\\u0073tatus":"ready"}\n']
+        invalid += [self.encode(response) for response in ([], {}, {"status": "Ready"},
+                    {"status": "sent", "extra": "value"}, {"status": "received", "family": 4},
+                    {"status": "error", "reason": "invalid_reply", "extra": "value"})]
+        for line in invalid:
+            with self.assertRaises(Failure):
+                udp_client_response(line)
+
+    def test_wrong_address_types_and_ranges_are_rejected(self):
+        response = {"status": "received", "family": 4, "port": 40715, "payload_hex": ""}
+        for key, value in (("family", True), ("family", 4.0), ("family", 5), ("family", "4"),
+                           ("port", 0), ("port", 65536), ("port", False), ("port", "40715")):
+            with self.assertRaises(Failure):
+                udp_client_response(self.encode({**response, key: value}))
+
+    def test_invalid_or_oversized_payload_hex_is_rejected(self):
+        response = {"status": "received", "family": 6, "port": 40715, "payload_hex": ""}
+        for value in ("0", "gg", "aA", "00 00", "é", "00" * 4097, None, 0):
+            with self.assertRaises(Failure):
+                udp_client_response(self.encode({**response, "payload_hex": value}))
+
+    def test_eof_partial_multiple_and_oversized_lines_are_rejected(self):
+        valid = b'{"status":"ready"}\n'
+        for line in (b"", valid[:-1], valid + valid, b"x" * 16384 + b"\n", b"\xff\n"):
+            with self.assertRaises(Failure):
+                udp_client_response(line)
 
 
 if __name__ == "__main__":
