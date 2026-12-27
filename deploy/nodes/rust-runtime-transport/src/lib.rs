@@ -392,8 +392,10 @@ impl SessionContext {
     /// first-packet fallback attempts. DNS selection never bypasses either ACL.
     pub fn allow_udp_target(&self, target: SocketAddr) -> Result<bool, TransportError> {
         self.ensure_active()?;
-        Ok(self.view.config.policy.allows_udp(target)
-            && self.user.config.policy.allows_udp(target))
+        Ok(
+            self.view.config.policy.allows_udp(target)
+                && self.user.config.policy.allows_udp(target),
+        )
     }
     /// The listener view and its applicable user rates are immutable for this
     /// session. Callers may cache this choice, but must still check account and
