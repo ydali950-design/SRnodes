@@ -4,11 +4,12 @@
 use std::time::Duration;
 
 use jz_node_control::{parse_traffic_response, NodeConfig, TrafficRequest};
-use reqwest::{Client, ClientBuilder, Method, StatusCode, Url};
+use reqwest::{ClientBuilder, Method, StatusCode, Url};
 use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+mod outbound;
 mod reports;
 mod strict_json;
 
@@ -58,7 +59,7 @@ impl AccountData {
 /// the caller must cancel the old session token and await its outstanding work.
 /// Constructing another instance does not cancel the previous instance.
 pub struct NodeApi {
-    client: Client,
+    transport: outbound::Transport,
     base: Url,
     token: String,
     node_id: u64,
@@ -67,15 +68,28 @@ pub struct NodeApi {
 
 impl NodeApi {
     pub fn new(config: &NodeConfig) -> Result<Self, ApiError> {
-        Self::build(
-            Url::parse(config.site_url()).map_err(|_| ApiError::Initialization)?,
-            config.webapi_token().to_owned(),
-            config.node_id(),
-            REQUEST_TIMEOUT,
-            Self::client_builder(REQUEST_TIMEOUT),
-        )
+        Self::new_with_ipv6_preference(config, false)
     }
 
+    /// Prefer one address family, then fall back sequentially before HTTP is sent.
+    /// The original HTTPS authority remains the TLS and Host identity.
+    pub fn new_with_ipv6_preference(
+        config: &NodeConfig,
+        prefer_ipv6: bool,
+    ) -> Result<Self, ApiError> {
+        Ok(Self {
+            transport: outbound::Transport::Sequential(outbound::Sequential::new(
+                REQUEST_TIMEOUT,
+                prefer_ipv6,
+            )),
+            base: Url::parse(config.site_url()).map_err(|_| ApiError::Initialization)?,
+            token: config.webapi_token().to_owned(),
+            node_id: config.node_id(),
+            deadline: REQUEST_TIMEOUT,
+        })
+    }
+
+    #[cfg(test)]
     fn build(
         base: Url,
         token: String,
@@ -85,7 +99,7 @@ impl NodeApi {
     ) -> Result<Self, ApiError> {
         let client = builder.build().map_err(|_| ApiError::Initialization)?;
         Ok(Self {
-            client,
+            transport: outbound::Transport::Fixed(client),
             base,
             token,
             node_id,
@@ -94,7 +108,7 @@ impl NodeApi {
     }
 
     fn client_builder(deadline: Duration) -> ClientBuilder {
-        Client::builder()
+        reqwest::Client::builder()
             .https_only(true)
             .tls_backend_rustls()
             .no_proxy()
@@ -212,8 +226,9 @@ impl NodeApi {
         Ok(())
     }
 
-    /// Sends once. A timeout, cancellation, or lost response may mean the server
-    /// already charged this request. Never retry this body automatically.
+    /// Sends HTTP once. Only a proven pre-HTTP connection failure permits trying
+    /// another address. A timeout, cancellation, or lost response after sending
+    /// may mean the server already charged this request; never replay its body.
     pub async fn traffic(
         &self,
         report: &TrafficRequest,
@@ -255,14 +270,17 @@ impl NodeApi {
             }
             query.append_pair("key", &self.token);
         }
+        let expires = tokio::time::Instant::now() + self.deadline;
         let operation = async {
-            let mut request = self.client.request(method, url);
+            let mut request = reqwest::Request::new(method, url);
             if let Some(bytes) = payload {
-                request = request
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(bytes);
+                request.headers_mut().insert(
+                    reqwest::header::CONTENT_TYPE,
+                    reqwest::header::HeaderValue::from_static("application/json"),
+                );
+                *request.body_mut() = Some(bytes.into());
             }
-            let mut response = request.send().await.map_err(transport_error)?;
+            let mut response = self.transport.send(request, expires, cancel).await?;
             let status = response.status();
             if !status.is_success() {
                 return Err(ApiError::HttpStatus(status.as_u16()));
@@ -285,7 +303,7 @@ impl NodeApi {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ApiError::Cancelled),
-            result = tokio::time::timeout(self.deadline, operation) => {
+            result = tokio::time::timeout_at(expires, operation) => {
                 if cancel.is_cancelled() {
                     Err(ApiError::Cancelled)
                 } else {
