@@ -54,7 +54,7 @@ fn main() -> ExitCode {
     };
     match &command {
         Command::Help => {
-            println!("JZ Speed Cloud Rust Node\nUsage: jz-node run|check|health|identity|configure|dns-init --config FILE\n       jz-node --version\n       jz-node --help\nconfigure: reads WEBAPI_URL, WEBAPI_TOKEN and NODE_ID from three stdin lines.\nOptional configure flags after --config FILE: --bind-ipv4 IP --bind-ipv6 IP|off --proxy-protocol off|required.\ndns-init: creates a private DNS.toml next to FILE if absent; validates existing files without replacement. Reads no stdin.\ncheck: validates the current API configuration without binding proxy ports.\nhealth: returns local aggregate state; exit 0 requires ready and not stopping.\nidentity: prints node ID and site SHA256 only.\nProduction runtime and private configuration creation require Linux.");
+            println!("JZ Speed Cloud Rust Node\nUsage: jz-node run|check|health|identity|configure|dns-init --config FILE\n       jz-node --version\n       jz-node --help\nconfigure: reads WEBAPI_URL, WEBAPI_TOKEN and NODE_ID from three stdin lines.\nOptional configure flags after --config FILE: --bind-ipv4 IP --bind-ipv6 IP|off --proxy-protocol off|auto|required (default: auto).\ndns-init: creates a private DNS.toml next to FILE if absent; validates existing files without replacement. Reads no stdin.\ncheck: validates the current API configuration without binding proxy ports.\nhealth: returns local aggregate state; exit 0 requires ready and not stopping.\nidentity: prints node ID and site SHA256 only.\nProduction runtime and private configuration creation require Linux.");
             return ExitCode::SUCCESS;
         }
         Command::Version => {

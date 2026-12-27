@@ -5,11 +5,63 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jz_node_control::NodeConfig;
-use serde::Deserialize;
+use serde::de::{Error, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{DnsConfig, HostError};
 
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
+
+/// Listener policy only; it contains no configuration secrets.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProxyProtocolMode {
+    Off,
+    #[default]
+    Auto,
+    Required,
+}
+
+impl<'de> Deserialize<'de> for ProxyProtocolMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ModeVisitor;
+
+        impl Visitor<'_> for ModeVisitor {
+            type Value = ProxyProtocolMode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a boolean or the string auto")
+            }
+
+            fn visit_bool<E: Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    ProxyProtocolMode::Required
+                } else {
+                    ProxyProtocolMode::Off
+                })
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value == "auto" {
+                    Ok(ProxyProtocolMode::Auto)
+                } else {
+                    Err(E::custom("invalid proxy protocol mode"))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(ModeVisitor)
+    }
+}
+
+impl Serialize for ProxyProtocolMode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_bool(false),
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Required => serializer.serialize_bool(true),
+        }
+    }
+}
 
 /// Secrets deliberately have no Debug/Serialize implementation.
 pub struct RuntimeConfig {
@@ -23,7 +75,7 @@ pub struct RuntimeConfig {
     max_tcp_connections: usize,
     max_udp_associations: usize,
     api_update_interval: Duration,
-    proxy_protocol: bool,
+    proxy_protocol: ProxyProtocolMode,
 }
 
 #[derive(Deserialize)]
@@ -56,7 +108,7 @@ struct RawConfig {
     #[serde(rename = "API_UPDATE_TIME", default = "default_update_time")]
     api_update_time: u64,
     #[serde(rename = "PROXY_PROTOCOL", default)]
-    proxy_protocol: bool,
+    proxy_protocol: ProxyProtocolMode,
 }
 
 fn default_mu_regex() -> String {
@@ -200,7 +252,7 @@ impl RuntimeConfig {
     pub fn api_update_interval(&self) -> Duration {
         self.api_update_interval
     }
-    pub fn proxy_protocol(&self) -> bool {
+    pub fn proxy_protocol_mode(&self) -> ProxyProtocolMode {
         self.proxy_protocol
     }
     pub fn control_socket(&self) -> PathBuf {

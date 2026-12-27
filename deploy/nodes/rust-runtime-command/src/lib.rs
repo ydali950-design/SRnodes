@@ -6,7 +6,7 @@ use std::io::BufRead;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use jz_node_runtime_host::{HostError, RuntimeConfig};
+use jz_node_runtime_host::{HostError, ProxyProtocolMode, RuntimeConfig};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -33,7 +33,7 @@ pub enum Command {
 pub struct ConfigureOptions {
     pub bind_ipv4: Option<Ipv4Addr>,
     pub bind_ipv6: Option<Option<Ipv6Addr>>,
-    pub proxy_protocol: Option<bool>,
+    pub proxy_protocol: Option<ProxyProtocolMode>,
 }
 
 impl ConfigureOptions {
@@ -53,8 +53,9 @@ impl ConfigureOptions {
                 });
             } else if pair[0] == "--proxy-protocol" && options.proxy_protocol.is_none() {
                 options.proxy_protocol = Some(match value {
-                    "off" => false,
-                    "required" => true,
+                    "off" => ProxyProtocolMode::Off,
+                    "auto" => ProxyProtocolMode::Auto,
+                    "required" => ProxyProtocolMode::Required,
                     _ => return Err(CommandError::InvalidArguments),
                 });
             } else {

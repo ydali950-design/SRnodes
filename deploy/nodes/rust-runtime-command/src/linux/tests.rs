@@ -164,7 +164,38 @@ fn creates_private_regular_configuration_accepted_by_runtime() {
     let config = RuntimeConfig::load(&path).unwrap();
     assert_eq!(config.core().node_id(), 17);
     assert_eq!(config.core().webapi_token(), "synthetic-secret-marker");
+    assert_eq!(
+        config.proxy_protocol_mode(),
+        jz_node_runtime_host::ProxyProtocolMode::Auto
+    );
     assert_eq!(stdfs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn explicit_auto_configuration_is_private_and_not_rewritten_by_default_configure() {
+    let directory = private_tempdir();
+    let path = directory.path().join("node.json");
+    let options = ConfigureOptions {
+        proxy_protocol: Some(jz_node_runtime_host::ProxyProtocolMode::Auto),
+        ..ConfigureOptions::default()
+    };
+    configure_with_options(&path, INPUT, &options).unwrap();
+    let before = stdfs::symlink_metadata(&path).unwrap();
+    let original = stdfs::read(&path).unwrap();
+    let fields: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(fields.as_object().unwrap().len(), 4);
+    assert_eq!(fields["PROXY_PROTOCOL"], "auto");
+    assert_eq!(before.mode() & 0o7777, 0o600);
+    assert_eq!(
+        RuntimeConfig::load(&path).unwrap().proxy_protocol_mode(),
+        jz_node_runtime_host::ProxyProtocolMode::Auto
+    );
+    assert_eq!(
+        configure_from_reader(&path, INPUT),
+        Err(CommandError::AlreadyExists)
+    );
+    assert_eq!(stdfs::read(&path).unwrap(), original);
+    assert_eq!(stdfs::symlink_metadata(&path).unwrap().ino(), before.ino());
 }
 
 #[test]
@@ -174,7 +205,7 @@ fn initial_network_settings_are_written_privately_without_overwriting_an_existin
     let options = ConfigureOptions {
         bind_ipv4: Some("127.0.0.2".parse().unwrap()),
         bind_ipv6: Some(None),
-        proxy_protocol: Some(true),
+        proxy_protocol: Some(jz_node_runtime_host::ProxyProtocolMode::Required),
     };
     configure_with_options(&path, INPUT, &options).unwrap();
     let before = stdfs::symlink_metadata(&path).unwrap();

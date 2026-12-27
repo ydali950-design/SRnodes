@@ -59,7 +59,7 @@ fn malformed_unknown_and_duplicate_fields_do_not_echo_inputs() {
 #[test]
 fn defaults_exact_fields_and_null_ipv6_are_preserved() {
     let config = RuntimeConfig::from_json(CONFIG.as_bytes()).unwrap();
-    assert!(!config.proxy_protocol());
+    assert_eq!(config.proxy_protocol_mode(), ProxyProtocolMode::Auto);
     assert_eq!(config.core().node_id(), 17);
     assert_eq!(config.core().webapi_token(), "synthetic-secret-marker");
     assert_eq!(config.mu_regex(), "%5m%id.%suffix");
@@ -87,31 +87,63 @@ fn defaults_exact_fields_and_null_ipv6_are_preserved() {
 }
 
 #[test]
-fn proxy_protocol_requires_an_exact_boolean_and_rejects_duplicates() {
-    for enabled in [false, true] {
+fn proxy_protocol_defaults_to_auto_and_preserves_exact_legacy_booleans() {
+    assert_eq!(
+        RuntimeConfig::from_json(CONFIG.as_bytes())
+            .unwrap()
+            .proxy_protocol_mode(),
+        ProxyProtocolMode::Auto
+    );
+    for (value, expected) in [
+        ("false", ProxyProtocolMode::Off),
+        ("true", ProxyProtocolMode::Required),
+        (r#""auto""#, ProxyProtocolMode::Auto),
+    ] {
         let input = CONFIG.replace(
             "\"NODE_ID\":17",
-            &format!("\"NODE_ID\":17,\"PROXY_PROTOCOL\":{enabled}"),
+            &format!("\"NODE_ID\":17,\"PROXY_PROTOCOL\":{value}"),
         );
         assert_eq!(
             RuntimeConfig::from_json(input.as_bytes())
                 .unwrap()
-                .proxy_protocol(),
-            enabled
+                .proxy_protocol_mode(),
+            expected
         );
+        assert_eq!(serde_json::to_string(&expected).unwrap(), value);
     }
+}
+
+#[test]
+fn proxy_protocol_rejects_wrong_types_spelling_and_duplicates_without_echo() {
     for field in [
         "\"PROXY_PROTOCOL\":\"true\"",
+        "\"PROXY_PROTOCOL\":\"false\"",
+        "\"PROXY_PROTOCOL\":\"off\"",
+        "\"PROXY_PROTOCOL\":\"required\"",
+        "\"PROXY_PROTOCOL\":\"AUTO\"",
+        "\"PROXY_PROTOCOL\":\"Auto\"",
+        "\"PROXY_PROTOCOL\":\" auto\"",
+        "\"PROXY_PROTOCOL\":\"auto \"",
+        "\"PROXY_PROTOCOL\":\"synthetic-secret-marker\"",
+        "\"PROXY_PROTOCOL\":0",
         "\"PROXY_PROTOCOL\":1",
+        "\"PROXY_PROTOCOL\":1.0",
         "\"PROXY_PROTOCOL\":null",
+        "\"PROXY_PROTOCOL\":[]",
+        "\"PROXY_PROTOCOL\":{}",
         "\"proxy_protocol\":true",
         "\"PROXY_PROTOCOL\":true,\"PROXY_PROTOCOL\":false",
+        "\"PROXY_PROTOCOL\":\"auto\",\"PROXY_PROTOCOL\":\"auto\"",
+        "\"PROXY_PROTOCOL\":null,\"PROXY_PROTOCOL\":\"auto\"",
+        "\"PROXY_PROTOCOL\":\"auto\",\"PROXY_PROTOCOL\":null",
     ] {
         let input = CONFIG.replace("\"NODE_ID\":17", &format!("\"NODE_ID\":17,{field}"));
-        assert_eq!(
-            RuntimeConfig::from_json(input.as_bytes()).err(),
-            Some(HostError::ConfigJson)
-        );
+        let error = RuntimeConfig::from_json(input.as_bytes()).err().unwrap();
+        assert_eq!(error, HostError::ConfigJson);
+        for output in [error.to_string(), format!("{error:?}")] {
+            assert!(!output.contains("synthetic-secret-marker"));
+            assert!(!output.contains("panel.example.test"));
+        }
     }
 }
 

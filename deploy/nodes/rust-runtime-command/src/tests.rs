@@ -80,7 +80,7 @@ fn configure_options_are_typed_and_only_accepted_after_config() {
     assert_eq!(path, PathBuf::from("private-config-path"));
     assert_eq!(options.bind_ipv4, Some("127.0.0.2".parse().unwrap()));
     assert_eq!(options.bind_ipv6, Some(None));
-    assert_eq!(options.proxy_protocol, Some(true));
+    assert_eq!(options.proxy_protocol, Some(ProxyProtocolMode::Required));
     let json = input::configuration_json_with_options(INPUT, &options).unwrap();
     let fields: serde_json::Value = serde_json::from_slice(&json).unwrap();
     assert_eq!(fields.as_object().unwrap().len(), 6);
@@ -114,6 +114,55 @@ fn configure_can_explicitly_disable_proxy_or_select_ipv6_without_extra_defaults(
 }
 
 #[test]
+fn configure_proxy_modes_preserve_exact_bytes_and_unspecified_config_shape() {
+    const BASE: &[u8] = br#"{"WEBAPI_URL":"https://panel.example.test","WEBAPI_TOKEN":"synthetic-secret-marker","NODE_ID":17}"#;
+    let default_json = input::configuration_json(INPUT).unwrap();
+    assert_eq!(default_json.as_slice(), BASE);
+    assert_eq!(
+        RuntimeConfig::from_json(&default_json)
+            .unwrap()
+            .proxy_protocol_mode(),
+        ProxyProtocolMode::Auto
+    );
+    for (option, mode, suffix) in [
+        ("off", ProxyProtocolMode::Off, r#","PROXY_PROTOCOL":false}"#),
+        (
+            "auto",
+            ProxyProtocolMode::Auto,
+            r#","PROXY_PROTOCOL":"auto"}"#,
+        ),
+        (
+            "required",
+            ProxyProtocolMode::Required,
+            r#","PROXY_PROTOCOL":true}"#,
+        ),
+    ] {
+        let parsed = parse_args(&args(&[
+            "configure",
+            "--config",
+            "private-config-path",
+            "--proxy-protocol",
+            option,
+        ]))
+        .unwrap();
+        let Command::Configure(_, options) = parsed else {
+            panic!("wrong command")
+        };
+        assert_eq!(options.proxy_protocol, Some(mode));
+        let json = input::configuration_json_with_options(INPUT, &options).unwrap();
+        let mut expected = BASE[..BASE.len() - 1].to_vec();
+        expected.extend_from_slice(suffix.as_bytes());
+        assert_eq!(json.as_slice(), expected.as_slice());
+        assert_eq!(
+            RuntimeConfig::from_json(&json)
+                .unwrap()
+                .proxy_protocol_mode(),
+            mode
+        );
+    }
+}
+
+#[test]
 fn configure_rejects_duplicate_malformed_and_wrong_command_options_without_echo() {
     for options in [
         vec!["--bind-ipv4"],
@@ -124,9 +173,14 @@ fn configure_rejects_duplicate_malformed_and_wrong_command_options_without_echo(
         vec!["--bind-ipv6", "127.0.0.1"],
         vec!["--bind-ipv6", "OFF"],
         vec!["--bind-ipv6", "off", "--bind-ipv6", "::1"],
-        vec!["--proxy-protocol", "auto"],
+        vec!["--proxy-protocol", "AUTO"],
+        vec!["--proxy-protocol", "Auto"],
+        vec!["--proxy-protocol", " auto"],
+        vec!["--proxy-protocol", "auto "],
         vec!["--proxy-protocol", "true"],
         vec!["--proxy-protocol", "off", "--proxy-protocol", "required"],
+        vec!["--proxy-protocol", "auto", "--proxy-protocol", "auto"],
+        vec!["--proxy-protocol", "auto", "--proxy-protocol", "off"],
         vec!["--proxy-protocol", "synthetic-secret-marker"],
         vec!["--BIND-IPV4", "127.0.0.1"],
         vec!["--bind-ipv4=127.0.0.1"],

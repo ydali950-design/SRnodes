@@ -29,7 +29,9 @@ DNS 读取、超限、内容错误分别返回固定脱敏码 `runtime_dns_confi
 | MAX_TCP_CONNECTIONS | usize | 4096，范围 1–65535 |
 | MAX_UDP_ASSOCIATIONS | usize | 4096，范围 1–65535 |
 | API_UPDATE_TIME | u64 秒 | 60，范围 1–3600 |
-| PROXY_PROTOCOL | bool | false；true 时 TCP 要求 v1/v2 头，原生 UDP 每包要求 v2 DGRAM 头；无上游白名单，来源 IP 可被伪造 |
+| PROXY_PROTOCOL | bool 或精确字符串 `"auto"` | 省略时为 Auto，兼容有头和无头连接；`false` 为 Off，不解析头；`true` 为 Required，TCP 要求 v1/v2 头、原生 UDP 每包要求 v2 DGRAM 头；无上游白名单，来源 IP 可被伪造 |
+
+`ProxyProtocolMode` 公开为 `Off`、`Auto`、`Required` 三种状态，`proxy_protocol_mode()` 返回当前状态。字段省略与显式 null 严格区分：null、数字、数组、对象以及 `"AUTO"`、`"off"`、`"required"` 等字符串均拒绝；重复字段仍拒绝。序列化仅模式枚举时保持 Off/Required 的旧 JSON 布尔值，Auto 序列化为 `"auto"`，不会给含密钥的 `RuntimeConfig` 增加序列化或 Debug。
 
 `control_socket()` 返回 `RUNTIME_DIR/NODE_ID/control.sock`，Unix 下配置读取时同时核验平台套接字路径长度。复制 `node-config.json.example` 到仓库外文件，填入实际值并设置正确属主及 0600；示例中的地址和口令均不是实际配置。模板内容的语义仍由上层已有模板构造器验证。
 
@@ -51,6 +53,7 @@ RuntimeConfig::runtime_dir(&self) -> &Path
 RuntimeConfig::max_tcp_connections(&self) -> usize
 RuntimeConfig::max_udp_associations(&self) -> usize
 RuntimeConfig::api_update_interval(&self) -> Duration
+RuntimeConfig::proxy_protocol_mode(&self) -> ProxyProtocolMode
 RuntimeConfig::control_socket(&self) -> PathBuf
 ```
 

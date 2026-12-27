@@ -1,7 +1,7 @@
 use std::io::{BufRead, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use jz_node_runtime_host::{RuntimeConfig, MAX_CONFIG_BYTES};
+use jz_node_runtime_host::{ProxyProtocolMode, RuntimeConfig, MAX_CONFIG_BYTES};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -23,7 +23,7 @@ struct InitialConfig<'a> {
     #[serde(rename = "BIND_IPV6", skip_serializing_if = "Option::is_none")]
     bind_ipv6: Option<Option<Ipv6Addr>>,
     #[serde(rename = "PROXY_PROTOCOL", skip_serializing_if = "Option::is_none")]
-    proxy_protocol: Option<bool>,
+    proxy_protocol: Option<ProxyProtocolMode>,
 }
 
 #[cfg(test)]
