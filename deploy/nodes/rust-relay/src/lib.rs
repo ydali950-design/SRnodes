@@ -9,7 +9,7 @@ mod upload;
 
 pub use account::{AccountMeter, AuthenticatedAccount, BookError, TrafficBook};
 pub use download::TcpDownload;
-pub use upload::{TcpUpload, UdpUpload};
+pub use upload::{TcpUpload, UdpSendError, UdpSendErrorOrigin, UdpUpload};
 
 #[cfg(test)]
 mod tests;

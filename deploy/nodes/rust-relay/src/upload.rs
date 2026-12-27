@@ -12,6 +12,11 @@ use tokio_util::sync::WaitForCancellationFutureOwned;
 use crate::account::{fixed_io, UploadFailure};
 use crate::{AccountMeter, AuthenticatedAccount};
 
+#[path = "udp_send.rs"]
+mod udp_send;
+use udp_send::UdpSendState;
+pub use udp_send::{UdpSendError, UdpSendErrorOrigin};
+
 struct Binding {
     meter: AccountMeter,
     cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
@@ -194,14 +199,14 @@ impl AsyncWrite for TcpUpload {
 /// Create a new association for another user even if its source address matches.
 pub struct UdpUpload {
     socket: UdpSocket,
-    state: Mutex<UploadState>,
+    state: Mutex<UdpSendState>,
 }
 
 impl UdpUpload {
     pub fn unauthenticated(socket: UdpSocket) -> Self {
         Self {
             socket,
-            state: Mutex::new(UploadState::default()),
+            state: Mutex::new(UdpSendState::default()),
         }
     }
 
@@ -209,6 +214,7 @@ impl UdpUpload {
         self.state
             .get_mut()
             .map_err(|_| fixed_io(io::ErrorKind::Other, "relay_upload_lock_poisoned"))?
+            .upload
             .bind(account)
     }
 
@@ -216,23 +222,43 @@ impl UdpUpload {
     /// Every call owns its cancellation waiter and readiness registration.
     /// Only a successful nonblocking send is counted before the call completes.
     pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
-        let meter = self.meter()?;
+        self.send_to_classified(payload, target)
+            .await
+            .map_err(UdpSendError::into_io)
+    }
+
+    /// Preserves the exact nonblocking send's outcome without exposing its data.
+    /// A caller selecting a target must exclusively own this new socket and
+    /// serialize first-packet attempts. Error evidence is a snapshot, not a
+    /// reservation against another concurrent sender. Any successful send,
+    /// including an empty datagram, disables fallback for all later calls.
+    pub async fn send_to_classified(
+        &self,
+        payload: &[u8],
+        target: SocketAddr,
+    ) -> Result<usize, UdpSendError> {
+        let meter = self.meter().map_err(UdpSendError::account)?;
         let cancelled = meter.revocation().cancelled_owned();
         tokio::pin!(cancelled);
         loop {
             tokio::select! {
                 biased;
-                _ = &mut cancelled => return Err(fixed_io(
-                    io::ErrorKind::PermissionDenied, "relay_account_revoked")),
+                _ = &mut cancelled => return Err(UdpSendError::account(fixed_io(
+                    io::ErrorKind::PermissionDenied, "relay_account_revoked"))),
                 ready = self.socket.writable() => {
-                    ready.map_err(|error| fixed_io(error.kind(), "relay_target_write_failed"))?;
+                    ready.map_err(UdpSendError::readiness)?;
                 }
             }
             let result = self
                 .state
                 .lock()
-                .map_err(|_| fixed_io(io::ErrorKind::Other, "relay_upload_lock_poisoned"))?
-                .try_datagram(payload, |allowed| self.socket.try_send_to(allowed, target));
+                .map_err(|_| {
+                    UdpSendError::account(fixed_io(
+                        io::ErrorKind::Other,
+                        "relay_upload_lock_poisoned",
+                    ))
+                })?
+                .try_send(payload, |allowed| self.socket.try_send_to(allowed, target));
             match result {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 result => return result,
@@ -272,6 +298,7 @@ impl UdpUpload {
             .state
             .lock()
             .map_err(|_| fixed_io(io::ErrorKind::Other, "relay_upload_lock_poisoned"))?
+            .upload
             .receive_meter()?
             .clone())
     }
