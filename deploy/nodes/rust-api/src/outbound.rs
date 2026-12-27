@@ -35,6 +35,7 @@ impl Transport {
 }
 
 /// Each cached client is pinned to exactly one address and one NodeApi identity.
+/// Only client/TLS configuration is cached; HTTP connections are never pooled.
 /// A DNS refresh cannot mutate the resolution of an already-running request.
 pub(super) struct Sequential {
     deadline: Duration,
@@ -101,7 +102,7 @@ impl Sequential {
         address: SocketAddr,
         connect_time: Duration,
     ) -> Result<Client, ApiError> {
-        // Normal attempts reuse a bounded pool. A shorter boundary attempt is
+        // Normal attempts reuse bounded client configuration. A boundary attempt is
         // not cached: its timeout must not replace a normal cached client's.
         let cacheable = connect_time == self.connect_time();
         let mut clients = self.clients.lock().map_err(|_| ApiError::Initialization)?;
@@ -113,9 +114,7 @@ impl Sequential {
                 return Ok(client);
             }
         }
-        let mut builder = NodeApi::client_builder(self.deadline)
-            .connect_timeout(connect_time)
-            .pool_max_idle_per_host(2);
+        let mut builder = NodeApi::client_builder(self.deadline).connect_timeout(connect_time);
         if let Some(host) = url.domain() {
             builder = builder.resolve(host, address);
         }

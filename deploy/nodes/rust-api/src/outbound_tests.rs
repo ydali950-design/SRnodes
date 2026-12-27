@@ -4,7 +4,7 @@ use jz_node_control::TrafficRequest;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_rustls::rustls::ServerConfig;
@@ -114,6 +114,22 @@ async fn assert_not_accepted(listener: &TcpListener) {
             .await
             .is_err()
     );
+}
+
+async fn assert_stream_closed(stream: &mut (impl AsyncRead + Unpin)) {
+    let mut byte = [0];
+    let result = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte))
+        .await
+        .expect("request left its socket open");
+    match result {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ) => {}
+        other => panic!("closed request socket received unexpected data: {other:?}"),
+    }
 }
 
 #[test]
@@ -438,7 +454,7 @@ async fn fallback_response_uses_the_original_total_deadline() {
 }
 
 #[tokio::test]
-async fn cached_address_reuses_a_real_tls_connection_and_cache_is_bounded() {
+async fn cached_client_configuration_never_shares_http_connections_and_is_bounded() {
     let (ipv4, unused, port) = listeners().await;
     let address = ipv4.local_addr().unwrap();
     let certificates = certificates(HOST, false);
@@ -449,12 +465,19 @@ async fn cached_address_reuses_a_real_tls_connection_and_cache_is_bounded() {
         Duration::from_secs(3),
         certificates.root.der(),
     );
+    let mut server = certificates.server.as_ref().clone();
+    server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let server = Arc::new(server);
     let mut worker = Task(tokio::spawn(async move {
-        let mut stream = accept_tls(&ipv4, certificates.server).await;
         for _ in 0..2 {
+            let mut stream = accept_tls(&ipv4, server.clone()).await;
+            assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
             let bytes = complete_request(&mut stream).await;
             assert_post(&bytes, port);
+            // The server explicitly permits reuse. The control client must
+            // still close this connection before the next request uses one.
             reply(&mut stream, true).await;
+            assert_stream_closed(&mut stream).await;
         }
     }));
     for _ in 0..2 {
@@ -478,6 +501,184 @@ async fn cached_address_reuses_a_real_tls_connection_and_cache_is_bounded() {
             .unwrap();
     }
     assert_eq!(clients.clients.lock().unwrap().len(), MAX_CACHED_CLIENTS);
+}
+
+#[derive(Clone, Copy)]
+enum ConcurrentEnd {
+    CancelHandshake,
+    FallbackSuccess,
+    FallbackBodyTimeout,
+}
+
+async fn concurrent_response_and_handshake(prefer_ipv6: bool, end: ConcurrentEnd) {
+    let (ipv4, ipv6, port) = listeners().await;
+    let addresses = vec![ipv4.local_addr().unwrap(), ipv6.local_addr().unwrap()];
+    let certificates = certificates(HOST, false);
+    let deadline = Duration::from_secs(8);
+    let api = Arc::new(api(
+        port,
+        addresses,
+        prefer_ipv6,
+        deadline,
+        certificates.root.der(),
+    ));
+    let (preferred, fallback) = if prefer_ipv6 {
+        (ipv6, ipv4)
+    } else {
+        (ipv4, ipv6)
+    };
+    let first_api = api.clone();
+    let mut first_call = Task(tokio::spawn(async move {
+        first_api
+            .traffic(&report(), &CancellationToken::new())
+            .await
+    }));
+    let mut first = tokio::time::timeout(
+        Duration::from_secs(1),
+        accept_tls(&preferred, certificates.server.clone()),
+    )
+    .await
+    .unwrap();
+    assert_post(&complete_request(&mut first).await, port);
+    let body = br#"{"ret":1,"data":"ok"}"#;
+    first
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    first.write_all(&body[..1]).await.unwrap();
+
+    // Keep one response body outstanding, then prove the other request has
+    // started a real TLS handshake through the same cached Client object.
+    let second_cancel = CancellationToken::new();
+    let second_stop = second_cancel.clone();
+    let second_api = api.clone();
+    let started = Instant::now();
+    let mut second_call = Task(tokio::spawn(async move {
+        second_api.traffic(&report(), &second_stop).await
+    }));
+    let (mut stalled, _) = tokio::time::timeout(Duration::from_secs(1), preferred.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut hello = [0; 2048];
+    let count = tokio::time::timeout(Duration::from_secs(1), stalled.read(&mut hello))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        count > 0 && hello[0] == 0x16,
+        "TLS ClientHello was not observed"
+    );
+    let Transport::Sequential(clients) = &api.transport else {
+        panic!("sequential transport required")
+    };
+    assert_eq!(clients.clients.lock().unwrap().len(), 1);
+
+    // This is the old checkout-versus-connect trigger: finish the first
+    // response while the second TLS connection is pending. A shared pool can
+    // send the second POST on the first socket and detach its original dial.
+    first.write_all(&body[1..]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), &mut first_call.0)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_stream_closed(&mut first).await;
+    assert!(!second_call.0.is_finished());
+
+    if matches!(end, ConcurrentEnd::CancelHandshake) {
+        second_cancel.cancel();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), &mut second_call.0)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(ApiError::Cancelled)
+        );
+    }
+    // Observe closure on the actual stalled socket before allowing any
+    // fallback acceptance. Prefer queued EOF over a simultaneously ready SYN.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            tokio::select! {
+                biased;
+                result = stalled.read(&mut hello) => match result {
+                    Ok(0) => break,
+                    Ok(_) => {},
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+                    Err(error) => panic!("unexpected TLS fixture failure: {error}"),
+                },
+                _ = fallback.accept() => panic!("other family connected before the first socket closed"),
+            }
+        }
+    })
+    .await
+    .expect("cancelled or timed-out handshake remained alive");
+
+    if !matches!(end, ConcurrentEnd::CancelHandshake) {
+        assert!(started.elapsed() >= Duration::from_millis(2500));
+        let mut accepted = tokio::time::timeout(
+            Duration::from_secs(1),
+            accept_tls(&fallback, certificates.server),
+        )
+        .await
+        .unwrap();
+        assert_post(&complete_request(&mut accepted).await, port);
+        match end {
+            ConcurrentEnd::FallbackSuccess => {
+                reply(&mut accepted, true).await;
+                tokio::time::timeout(Duration::from_secs(1), &mut second_call.0)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            }
+            ConcurrentEnd::FallbackBodyTimeout => {
+                accepted
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: keep-alive\r\n\r\n{")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    tokio::time::timeout(deadline, &mut second_call.0)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    Err(ApiError::Timeout)
+                );
+                assert!(started.elapsed() >= deadline - Duration::from_millis(300));
+                assert!(started.elapsed() < deadline + Duration::from_millis(500));
+            }
+            ConcurrentEnd::CancelHandshake => unreachable!(),
+        }
+        assert_stream_closed(&mut accepted).await;
+    }
+    assert_not_accepted(&preferred).await;
+    assert_not_accepted(&fallback).await;
+}
+
+#[tokio::test]
+async fn concurrent_completed_response_cannot_detach_a_cancelled_tls_dial() {
+    for prefer_ipv6 in [false, true] {
+        concurrent_response_and_handshake(prefer_ipv6, ConcurrentEnd::CancelHandshake).await;
+    }
+}
+
+#[tokio::test]
+async fn concurrent_completed_response_keeps_fallback_serial_and_post_single() {
+    for prefer_ipv6 in [false, true] {
+        concurrent_response_and_handshake(prefer_ipv6, ConcurrentEnd::FallbackSuccess).await;
+    }
+}
+
+#[tokio::test]
+async fn concurrent_completed_response_does_not_extend_total_deadline() {
+    concurrent_response_and_handshake(false, ConcurrentEnd::FallbackBodyTimeout).await;
 }
 
 #[tokio::test]

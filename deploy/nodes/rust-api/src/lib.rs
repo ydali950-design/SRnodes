@@ -114,6 +114,11 @@ impl NodeApi {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            // hyper-util 0.1.22 can detach an in-progress dial when a pooled
+            // connection becomes idle. Disable that race for this control
+            // channel, including sharing through negotiated HTTP/2.
+            .http1_only()
+            .pool_max_idle_per_host(0)
             .user_agent(USER_AGENT)
             .timeout(deadline)
             .connect_timeout(deadline)
