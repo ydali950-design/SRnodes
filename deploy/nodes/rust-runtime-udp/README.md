@@ -4,8 +4,11 @@
 `open(SessionContext)` returns a `DatagramChannel` with 32-entry request and
 response queues. Each open is a new session; the implementation never shares
 associations across opens, users, account generations, listener generations or
-client peers. Within that session, each exact resolved `SocketAddr` owns its own
-socket and 32-entry target queue. Kernel routing chooses the outbound source;
+client peers. Within that session, each original `TargetAddress` and port owns a
+32-entry target queue. IP and domain forms remain distinct; domain spelling,
+case and trailing dots are retained in the association key. After the first
+successful send, that association owns one fixed target and source socket.
+Kernel routing chooses the outbound source;
 listener bind addresses are not reinterpreted as outbound-binding settings.
 
 `run_listener(Arc<UdpSocket>, watch::Receiver<Arc<ListenerView>>, Arc<Services>,
@@ -17,14 +20,15 @@ Explicit cancellation or closure of the watch channel stops the loop.
 ## Ownership, admission and cancellation
 
 - The global `Services.udp_session_slots` budget bounds even empty channels.
-  `Services.udp_slots` separately bounds actual target associations. Both use the
+  `Services.udp_slots` separately bounds target associations, including pending
+  DNS and first-send work. Both use the
   configured UDP maximum and are shared by every factory instance. New admission
   fails immediately at capacity; it never blocks physical UDP receive.
 - Each native peer has one 32-entry dispatcher queue. Its active authenticated
   account is immutable until a serial ownership transition cancels and drains
   the old channel. Late replies from that old channel cannot reach the new user.
 - Packet dispatch checks only its matching peer/target entry. Finished workers
-  return the exact socket key and a weak queue-instance identity through their
+  return the original target key and a weak queue-instance identity through their
   `JoinSet`; cleanup compares that identity (and the native listener generation)
   before removing the closed entry. A late completion cannot remove a new worker
   using the same address. New target admission drains available completions, so
@@ -36,9 +40,25 @@ Explicit cancellation or closure of the watch channel stops the loop.
   including packets on existing associations. Native input accepts only ordinary
   address headers and nonzero target ports; TCP padding, UDP-over-TCP mode headers
   and legacy control envelopes are rejected.
-- The factory re-resolves and checks carrier and logical-user policies on every
-  request. It chooses the first permitted result exactly once. It never retries a
-  failed send or automatically sends the same packet to another resolved address.
+- DNS and first-send selection run inside each bounded target worker, so a slow
+  target cannot block other targets in the same session. The shared resolver's
+  `ordered_lookup` supplies one family at a time in its configured preference;
+  hosts remains authoritative and literal IPs have no invented alternate family.
+  Initialization has one absolute ten-second budget, including queue-to-worker
+  scheduling, DNS, bind and first send. If another family remains, the preferred
+  family uses at most the first five seconds. No socket sends run concurrently.
+- Before the first successful send only, a socket-send error whose typed
+  `UdpSendError::can_retry_target()` is true permits another address. The failed
+  socket is dropped before continuing. Bind failures are classified separately:
+  only verified Linux x86_64/aarch64 `EAFNOSUPPORT` (97), `EADDRNOTAVAIL` (99), and
+  `ENETUNREACH` (101) allow fallback. Other platforms, unclassified I/O,
+  permission/account/readiness failures and send/bind timeouts fail closed.
+- Every successful send, including an empty datagram, fixes the selected target
+  and source socket until the association ends. Later packets recheck both the
+  carrier and logical-user UDP policies plus account/cancellation gates without
+  re-resolving. Missing replies never trigger replay or address migration.
+  A later send failure ends the association and drops its queued packets; a new
+  caller packet can create a fresh association only after the old one closes.
   DNS, ACL, capacity and target I/O failures drop the affected datagram/association
   without emitting a fatal `responses` error or terminating other targets on the
   same UDP-over-TCP carrier. Only internal session-state damage emits that error.
@@ -51,8 +71,8 @@ Explicit cancellation or closure of the watch channel stops the loop.
   original monotonic timestamp; queued notifications do not extend it later.
 - Native ingress, per-target queues and response overflow drop the current
   datagram. TCP callers may await the bounded public request queue to apply
-  backpressure to their own stream. Slow DNS/audit or a stalled downstream peer
-  cannot block the shared physical receive loop.
+  backpressure to their own stream. Slow DNS cannot block another target within
+  the same channel; slow audit or a stalled peer cannot block shared native receive.
 - Every session, association and native peer worker is tracked in both global
   and listener-generation `TaskTracker`s. A registration followed by a final
   lifecycle check prevents stale-view spawn after cancellation/wait. Session
@@ -91,33 +111,36 @@ logged or exposed through Debug implementations in this crate.
 
 ## Validation
 
-Local static commands (no runtime/test execution):
+Static formatting command (no compilation or runtime/test execution):
 
 ```powershell
 cargo fmt --manifest-path deploy/nodes/rust-runtime-udp/Cargo.toml --check
-cargo check --manifest-path deploy/nodes/rust-runtime-udp/Cargo.toml --all-targets --locked --offline
-cargo clippy --manifest-path deploy/nodes/rust-runtime-udp/Cargo.toml --all-targets --locked --offline -- -D warnings
 ```
 
-Test source uses only synthetic credentials and loopback sockets. It covers real
+Test source uses synthetic credentials and local fixtures. It covers real
 native/raw echo, zero-length datagrams, complete downstream encoding, failed
 client send accounting, exact source filtering, same-peer multi-user/session
 isolation, revocation/late responses, cancellation, sixty-second idle expiration,
 session/socket/queue limits, both ACL levels, same-generation audit refresh,
 physical socket reuse after a view cancellation, malformed native input, repeated
 authenticated datagrams, and a deliberately unanswered DNS query while another
-peer continues. Execute only on the authorized test host:
+peer continues. Selection tests additionally cover ordered family budgets,
+sequential bind failures, real first-send failure with exact byte accounting,
+stable original-target keys, TTL-zero DNS changes without migration, empty-first
+success, same-session DNS isolation, cancelled late answers, and dropped queues.
+The real no-route test requires an isolated Linux x86_64/aarch64 network namespace
+with IPv4/IPv6 loopback enabled and no route to unscoped `fe80::1`; it explicitly
+asserts errno 101 rather than assuming public-network reachability. Execute only
+on the authorized test host:
 
 ```sh
 cargo test --manifest-path deploy/nodes/rust-runtime-udp/Cargo.toml --locked --offline
+cargo clippy --manifest-path deploy/nodes/rust-runtime-udp/Cargo.toml --all-targets --locked --offline -- -D warnings
 ```
 
 Compiling this test source does not establish runtime acceptance. The main task
 owns remote execution and full native/UDP-over-TCP deployment interoperability.
 
-The keyed-cleanup follow-up adds six test cases: delayed peer/association
-completion after replacement, concurrent completion reclamation with a live
-anchor, real UDP natural expiration followed by immediate target/peer reopen,
-and twenty concurrent native peers with exact accounting. The original 21 cases
-were executed successfully by the main task before this follow-up; the combined
-27 cases still require the new remote run.
+Existing delayed-completion, concurrent cleanup, natural-expiration/reopen and
+concurrent native-peer accounting coverage remains in place. The changed UDP
+suite requires a fresh remote run before this implementation is accepted.

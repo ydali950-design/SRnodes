@@ -1,19 +1,20 @@
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::IpAddr;
 
-use jz_node_config::header::{UdpDatagram, MAX_UDP_FRAME};
-use jz_node_relay::UdpUpload;
+use jz_node_config::header::{TargetAddress, TargetHeader, UdpDatagram, MAX_UDP_FRAME};
 use jz_runtime_transport::{
     DatagramChannel, DatagramFactory, DatagramResponse, SessionContext, TransportError,
     DATAGRAM_QUEUE, UDP_IDLE_TIMEOUT,
 };
-use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit};
 use tokio::task::JoinSet;
 use tokio::time::{timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::guarded;
+
+#[path = "factory_select.rs"]
+mod select;
 
 /// Every open creates an independent session. The limits live in Services so
 /// additional factories cannot multiply the global socket or session budgets.
@@ -61,13 +62,39 @@ struct Association {
     requests: mpsc::Sender<Vec<u8>>,
 }
 
+// Preserve the caller's original spelling and address kind. Re-resolving a
+// domain must not silently move a live UDP exchange to another socket/target.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum AssociationAddress {
+    Ip(IpAddr),
+    Domain(String),
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct AssociationKey {
+    address: AssociationAddress,
+    port: u16,
+}
+
+impl From<&TargetHeader> for AssociationKey {
+    fn from(header: &TargetHeader) -> Self {
+        Self {
+            address: match &header.address {
+                TargetAddress::Ip(ip) => AssociationAddress::Ip(*ip),
+                TargetAddress::Domain(name) => AssociationAddress::Domain(name.clone()),
+            },
+            port: header.port,
+        }
+    }
+}
+
 struct FinishedAssociation {
-    target: SocketAddr,
+    target: AssociationKey,
     requests: mpsc::WeakSender<Vec<u8>>,
 }
 
 fn remove_finished(
-    associations: &mut BTreeMap<SocketAddr, Association>,
+    associations: &mut BTreeMap<AssociationKey, Association>,
     finished: FinishedAssociation,
 ) {
     let Some(requests) = finished.requests.upgrade() else {
@@ -82,7 +109,7 @@ fn remove_finished(
 }
 
 fn drain_finished(
-    associations: &mut BTreeMap<SocketAddr, Association>,
+    associations: &mut BTreeMap<AssociationKey, Association>,
     tasks: &mut JoinSet<FinishedAssociation>,
 ) -> Result<(), TransportError> {
     while let Some(result) = tasks.try_join_next() {
@@ -100,7 +127,7 @@ async fn session_worker(
 ) {
     let children = cancel.child_token();
     let mut tasks = JoinSet::new();
-    let mut associations: BTreeMap<SocketAddr, Association> = BTreeMap::new();
+    let mut associations: BTreeMap<AssociationKey, Association> = BTreeMap::new();
     let (activity, mut activity_rx) = watch::channel(Instant::now());
     let mut deadline = Instant::now() + UDP_IDLE_TIMEOUT;
 
@@ -126,11 +153,10 @@ async fn session_worker(
             request = requests.recv() => {
                 let Some(request) = request else { break };
                 deadline = Instant::now() + UDP_IDLE_TIMEOUT;
-                let result = timeout_at(deadline, route_request(
+                let result = route_request(
                     &session, &cancel, &children, request, &responses,
                     &activity, &mut associations, &mut tasks,
-                )).await;
-                let Ok(result) = result else { break };
+                );
                 if let Err(error) = result {
                     if matches!(error, TransportError::Cancelled) {
                         break;
@@ -158,29 +184,24 @@ async fn session_worker(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn route_request(
+fn route_request(
     session: &SessionContext,
     cancel: &CancellationToken,
     children: &CancellationToken,
     request: UdpDatagram,
     responses: &mpsc::Sender<Result<DatagramResponse, TransportError>>,
     activity: &watch::Sender<Instant>,
-    associations: &mut BTreeMap<SocketAddr, Association>,
+    associations: &mut BTreeMap<AssociationKey, Association>,
     tasks: &mut JoinSet<FinishedAssociation>,
 ) -> Result<(), TransportError> {
     session.ensure_active()?;
+    if cancel.is_cancelled() {
+        return Err(TransportError::Cancelled);
+    }
     if request.header.port == 0 || request.payload.len() > MAX_UDP_FRAME {
         return Err(TransportError::Header);
     }
-    let target = guarded(session, cancel, async {
-        session
-            .targets(&request.header, true)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or(TransportError::Policy)
-    })
-    .await?;
+    let target = AssociationKey::from(&request.header);
     // Consume finished work before admitting another socket. This is bounded
     // by actual completions, not by the number of still-live associations.
     drain_finished(associations, tasks)?;
@@ -207,22 +228,14 @@ async fn route_request(
         .clone()
         .try_acquire_owned()
         .map_err(|_| TransportError::Limit)?;
-    let bind = if target.is_ipv4() {
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-    } else {
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-    };
-    let socket = guarded(session, cancel, async { Ok(UdpSocket::bind(bind).await?) }).await?;
-    let mut upload = UdpUpload::unauthenticated(socket);
-    upload.bind_authenticated(&session.account)?;
     let (sender, receiver) = mpsc::channel(DATAGRAM_QUEUE);
     sender
         .try_send(payload)
         .map_err(|_| TransportError::State)?;
     let worker = association_worker(
         session.clone(),
-        upload,
-        target,
+        request.header,
+        Instant::now(),
         receiver,
         responses.clone(),
         activity.clone(),
@@ -230,19 +243,24 @@ async fn route_request(
         permit,
     );
     let finished = FinishedAssociation {
-        target,
+        target: target.clone(),
         requests: sender.downgrade(),
     };
     let task = async move {
         worker.await;
         finished
     };
-    tasks.spawn(
-        session
-            .services
-            .tasks
-            .track_future(session.view.tasks.track_future(task)),
-    );
+    let task = session
+        .services
+        .tasks
+        .track_future(session.view.tasks.track_future(task));
+    // Register first, then recheck retirement/cancellation before spawning.
+    // Dropping a rejected tracked future also releases its reserved slot.
+    session.ensure_active()?;
+    if cancel.is_cancelled() || children.is_cancelled() {
+        return Err(TransportError::Cancelled);
+    }
+    tasks.spawn(task);
     associations.insert(target, Association { requests: sender });
     Ok(())
 }
@@ -254,14 +272,38 @@ mod cleanup_tests;
 #[allow(clippy::too_many_arguments)]
 async fn association_worker(
     session: SessionContext,
-    upload: UdpUpload,
-    target: SocketAddr,
+    header: TargetHeader,
+    started: Instant,
     mut requests: mpsc::Receiver<Vec<u8>>,
     responses: mpsc::Sender<Result<DatagramResponse, TransportError>>,
     activity: watch::Sender<Instant>,
     cancel: CancellationToken,
     _permit: OwnedSemaphorePermit,
 ) {
+    // The slot and bounded queue already exist, so slow DNS cannot block the
+    // session dispatcher or create an unbounded population of pending lookups.
+    let Ok(first_payload) = requests.try_recv() else {
+        return;
+    };
+    let selected = guarded(&session, &cancel, async {
+        select::first(&session, &header, &first_payload, &cancel, started).await
+    });
+    let (upload, target) = tokio::select! {
+        biased;
+        _ = responses.closed() => return,
+        selected = selected => match selected {
+            Ok(selected) => selected,
+            Err(_) => return,
+        },
+    };
+    drop(first_payload);
+    drop(header);
+    // A successful empty datagram is also a completed first send. Never keep
+    // lookup state here: every subsequent packet uses this same target/socket.
+    if cancel.is_cancelled() || session.record_alive().is_err() {
+        return;
+    }
+    activity.send_replace(Instant::now());
     let mut buffer = vec![0; MAX_UDP_FRAME + 1];
     let mut deadline = Instant::now() + UDP_IDLE_TIMEOUT;
     loop {
@@ -300,6 +342,9 @@ async fn association_worker(
             payload = requests.recv() => {
                 let Some(payload) = payload else { break };
                 let sent = guarded(&session, &cancel, async {
+                    if !session.allow_udp_target(target)? {
+                        return Err(TransportError::Policy);
+                    }
                     timeout_at(deadline, upload.send_to(&payload, target))
                         .await
                         .map_err(|_| TransportError::Timeout)?

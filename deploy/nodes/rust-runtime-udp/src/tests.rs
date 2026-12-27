@@ -28,15 +28,18 @@ use crate::{run_listener, UdpFactory};
 
 const WAIT: Duration = Duration::from_secs(5);
 
-struct Fixture {
-    registry: AccountRegistry,
+#[path = "factory_dns_tests.rs"]
+mod factory_dns_tests;
+
+pub(crate) struct Fixture {
+    pub(crate) registry: AccountRegistry,
     snapshot: NodeSnapshot,
-    services: Arc<Services>,
-    view: Arc<ListenerView>,
+    pub(crate) services: Arc<Services>,
+    pub(crate) view: Arc<ListenerView>,
 }
 
 impl Fixture {
-    fn new(multi: bool, limit: usize) -> Self {
+    pub(crate) fn new(multi: bool, limit: usize) -> Self {
         let rows: Vec<_> = [7, 8, 9]
             .into_iter()
             .map(|id| {
@@ -98,7 +101,7 @@ impl Fixture {
         }
     }
 
-    fn session(&self, uid: u32) -> SessionContext {
+    pub(crate) fn session(&self, uid: u32) -> SessionContext {
         SessionContext::authenticated(
             self.view.clone(),
             self.services.clone(),
@@ -108,7 +111,7 @@ impl Fixture {
         .unwrap()
     }
 
-    async fn finish(&self) {
+    pub(crate) async fn finish(&self) {
         self.view.cancel.cancel();
         self.services.tasks.close();
         self.view.tasks.close();
