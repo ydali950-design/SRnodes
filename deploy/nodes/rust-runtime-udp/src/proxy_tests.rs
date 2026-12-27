@@ -17,10 +17,73 @@ fn proxy_packet(source: SocketAddr, destination: SocketAddr, payload: &[u8]) -> 
 }
 
 #[tokio::test]
+async fn automatic_udp_mixes_plain_and_proxy_on_one_transport_without_crossing_sessions() {
+    let mut fixture = Fixture::new(false, 4);
+    Arc::get_mut(&mut fixture.services).unwrap().proxy_protocol =
+        jz_runtime_transport::ProxyProtocolMode::Auto;
+    let native = Native::start(&fixture).await;
+    let listener = native.socket.local_addr().unwrap();
+    let target = socket().await;
+    let client = socket().await;
+    let claimed: SocketAddr = "198.51.100.7:42007".parse().unwrap();
+    let mut origins = Vec::new();
+    for (with_header, payload) in [(false, b"plain".as_slice()), (true, b"proxy".as_slice())] {
+        let plain = encode_udp_response(target.local_addr().unwrap(), payload).unwrap();
+        let wire = client_wire(&fixture.view, 7, &plain);
+        let packet = if with_header {
+            proxy_packet(claimed, listener, &wire)
+        } else {
+            wire
+        };
+        client.send_to(&packet, listener).await.unwrap();
+        let (received, origin) = receive(&target).await;
+        assert_eq!(received, payload);
+        origins.push(origin);
+    }
+    assert_ne!(origins[0], origins[1]);
+    let mut download = 0;
+    for (origin, payload) in [
+        (origins[0], b"plain-reply".as_slice()),
+        (origins[1], b"proxy-reply".as_slice()),
+    ] {
+        target.send_to(payload, origin).await.unwrap();
+        let (wire, source) = receive(&client).await;
+        assert_eq!(source, listener);
+        assert_eq!(
+            plain_reply(&fixture.view, &wire),
+            encode_udp_response(target.local_addr().unwrap(), payload).unwrap()
+        );
+        download += wire.len() as u64;
+    }
+    let counters = fixture.view.accounts[&7].meter.snapshot().unwrap();
+    assert_eq!((counters.u, counters.d), (10, download));
+    let sources: std::collections::BTreeSet<_> = fixture
+        .services
+        .events
+        .capture()
+        .unwrap()
+        .alive
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry.user_id, 7);
+            entry.ip
+        })
+        .collect();
+    assert_eq!(
+        sources,
+        std::collections::BTreeSet::from([client.local_addr().unwrap().ip(), claimed.ip()])
+    );
+    native.stop().await;
+    fixture.finish().await;
+    assert_eq!(fixture.services.udp_session_slots.available_permits(), 4);
+}
+
+#[tokio::test]
 async fn proxy_udp_separates_claims_and_transport_paths_and_reports_only_authenticated_sources() {
     for shared_transport in [true, false] {
         let mut fixture = Fixture::new(false, 4);
-        Arc::get_mut(&mut fixture.services).unwrap().proxy_protocol = true;
+        Arc::get_mut(&mut fixture.services).unwrap().proxy_protocol =
+            jz_runtime_transport::ProxyProtocolMode::Required;
         let native = Native::start(&fixture).await;
         let listener = native.socket.local_addr().unwrap();
         let target = socket().await;
@@ -91,7 +154,8 @@ async fn proxy_udp_separates_claims_and_transport_paths_and_reports_only_authent
 #[tokio::test]
 async fn proxy_udp_rejects_missing_header_and_unauthenticated_payload_without_billing() {
     let mut fixture = Fixture::new(false, 4);
-    Arc::get_mut(&mut fixture.services).unwrap().proxy_protocol = true;
+    Arc::get_mut(&mut fixture.services).unwrap().proxy_protocol =
+        jz_runtime_transport::ProxyProtocolMode::Required;
     let native = Native::start(&fixture).await;
     let listener = native.socket.local_addr().unwrap();
     let target = socket().await;

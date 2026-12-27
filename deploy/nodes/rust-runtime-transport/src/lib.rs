@@ -100,11 +100,18 @@ impl RuntimeClock {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyProtocolMode {
+    Off,
+    Auto,
+    Required,
+}
+
 pub struct Services {
     tcp_address_memory: address_memory::TcpAddressMemory,
     pub connect_diagnostics: ConnectDiagnostics,
-    /// Unauthenticated forwarding metadata; enabled only by explicit node configuration.
-    pub proxy_protocol: bool,
+    /// Unauthenticated forwarding metadata; the daemon applies the node mode.
+    pub proxy_protocol: ProxyProtocolMode,
     pub resolver: DnsResolver,
     pub events: EventBook,
     pub clock: RuntimeClock,
@@ -127,7 +134,7 @@ impl Services {
         Ok(Self {
             tcp_address_memory: address_memory::TcpAddressMemory::default(),
             connect_diagnostics: ConnectDiagnostics::default(),
-            proxy_protocol: false,
+            proxy_protocol: ProxyProtocolMode::Off,
             resolver,
             events: EventBook::default(),
             clock: RuntimeClock::default(),
@@ -139,7 +146,15 @@ impl Services {
         })
     }
     pub fn with_proxy_protocol(mut self, enabled: bool) -> Self {
-        self.proxy_protocol = enabled;
+        self.proxy_protocol = if enabled {
+            ProxyProtocolMode::Required
+        } else {
+            ProxyProtocolMode::Off
+        };
+        self
+    }
+    pub fn with_proxy_protocol_mode(mut self, mode: ProxyProtocolMode) -> Self {
+        self.proxy_protocol = mode;
         self
     }
 }

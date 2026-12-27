@@ -38,7 +38,8 @@ async fn partial_obfs_input_eof_still_requires_complete_records() {
 async fn accepted_proxy_header_then_zero_ssr_input_is_an_empty_close() {
     bounded(async {
         let (_registry, mut context) = setup();
-        Arc::get_mut(&mut context.services).unwrap().proxy_protocol = true;
+        Arc::get_mut(&mut context.services).unwrap().proxy_protocol =
+            jz_runtime_transport::ProxyProtocolMode::Required;
         let (mut client, server) = pair().await;
         client
             .write_all(b"PROXY TCP4 198.51.100.7 127.0.0.1 42007 31007\r\n")

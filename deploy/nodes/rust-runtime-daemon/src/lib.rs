@@ -249,7 +249,17 @@ pub async fn run(
             config.max_tcp_connections(),
             config.max_udp_associations(),
         )?
-        .with_proxy_protocol(config.proxy_protocol()),
+        .with_proxy_protocol_mode(match config.proxy_protocol_mode() {
+            jz_node_runtime_host::ProxyProtocolMode::Off => {
+                jz_runtime_transport::ProxyProtocolMode::Off
+            }
+            jz_node_runtime_host::ProxyProtocolMode::Auto => {
+                jz_runtime_transport::ProxyProtocolMode::Auto
+            }
+            jz_node_runtime_host::ProxyProtocolMode::Required => {
+                jz_runtime_transport::ProxyProtocolMode::Required
+            }
+        }),
     );
     let mut state = RuntimeState {
         registry: AccountRegistry::new()?,

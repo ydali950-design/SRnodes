@@ -102,12 +102,17 @@ pub async fn run_listener(
                 };
                 let view = views.borrow().clone();
                 if view.cancel.is_cancelled() { continue }
-                let (source_peer, wire) = if services.proxy_protocol {
-                    match jz_runtime_net::proxy_protocol::parse_udp(&buffer[..length], transport_peer) {
-                        Ok(value) => value,
-                        Err(_) => continue,
-                    }
-                } else { (transport_peer, &buffer[..length]) };
+                let parsed = match services.proxy_protocol {
+                    jz_runtime_transport::ProxyProtocolMode::Off => Ok((transport_peer, &buffer[..length])),
+                    jz_runtime_transport::ProxyProtocolMode::Auto =>
+                        jz_runtime_net::proxy_protocol::parse_udp_optional(&buffer[..length], transport_peer),
+                    jz_runtime_transport::ProxyProtocolMode::Required =>
+                        jz_runtime_net::proxy_protocol::parse_udp(&buffer[..length], transport_peer),
+                };
+                let (source_peer, wire) = match parsed {
+                    Ok(value) => value,
+                    Err(_) => continue,
+                };
                 let peer = (transport_peer, source_peer);
                 let mut packet = match decode(view.clone(), services.clone(), source_peer, wire) {
                     Ok(packet) => packet,

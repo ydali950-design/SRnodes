@@ -16,8 +16,8 @@ use jz_runtime_session::{AuthTime, DecodedTcp, SessionCodec, SessionError, MAX_C
 #[cfg(all(test, target_os = "linux"))]
 use jz_runtime_transport::CONNECT_TIMEOUT;
 use jz_runtime_transport::{
-    ConnectionStage, DatagramFactory, ListenerView, Services, SessionContext, TransportError,
-    HANDSHAKE_TIMEOUT, STREAM_BUFFER,
+    ConnectionStage, DatagramFactory, ListenerView, ProxyProtocolMode, Services, SessionContext,
+    TransportError, HANDSHAKE_TIMEOUT, STREAM_BUFFER,
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::{tcp::OwnedReadHalf, TcpStream};
@@ -66,15 +66,29 @@ pub async fn run_connection(
     .await?;
     // This address is forwarding metadata, not user authentication. No account
     // or traffic is recorded until the existing SSR handshake authenticates.
-    let peer = if services.proxy_protocol {
-        located(ConnectionStage::ProxyHeader, async {
-            jz_runtime_net::proxy_protocol::read_tcp(&mut stream, peer, &view.cancel)
-                .await
-                .map_err(TransportError::from)
-        })
-        .await?
-    } else {
-        peer
+    // Optional detection is part of the existing handshake budget, rather
+    // than an additional wait before a fresh ten-second handshake timeout.
+    let auto_deadline = (services.proxy_protocol == ProxyProtocolMode::Auto)
+        .then(|| Instant::now() + HANDSHAKE_TIMEOUT);
+    let (peer, prefetched) = match services.proxy_protocol {
+        ProxyProtocolMode::Off => (peer, Vec::new()),
+        ProxyProtocolMode::Required => (
+            located(ConnectionStage::ProxyHeader, async {
+                jz_runtime_net::proxy_protocol::read_tcp(&mut stream, peer, &view.cancel)
+                    .await
+                    .map_err(TransportError::from)
+            })
+            .await?,
+            Vec::new(),
+        ),
+        ProxyProtocolMode::Auto => {
+            located(ConnectionStage::ProxyHeader, async {
+                jz_runtime_net::proxy_protocol::read_tcp_optional(&mut stream, peer, &view.cancel)
+                    .await
+                    .map_err(TransportError::from)
+            })
+            .await?
+        }
     };
     let mut codec = located(ConnectionStage::TcpSetup, async {
         let codec = view.security.new_tcp_session(tcp_mss(&stream))?;
@@ -88,13 +102,14 @@ pub async fn run_connection(
     let mut client_write = TcpDownload::handshake(client_write);
     let mut output = Queue::default();
     let cancellation = view.cancel.clone();
+    let handshake_deadline = auto_deadline.unwrap_or_else(|| Instant::now() + HANDSHAKE_TIMEOUT);
     let initial = located(ConnectionStage::Handshake, async {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(TransportError::Cancelled),
-            result = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(
+            result = tokio::time::timeout_at(handshake_deadline, handshake(
                 &mut client_read, &mut client_write, &mut output, &mut codec,
-                view, services, peer,
+                view, services, (peer, prefetched),
             )) => result.map_err(|_| TransportError::Timeout)?,
         }
     })
@@ -186,7 +201,7 @@ async fn handshake<C: Codec>(
     codec: &mut C,
     view: Arc<ListenerView>,
     services: Arc<Services>,
-    peer: SocketAddr,
+    (peer, mut prefetched): (SocketAddr, Vec<u8>),
 ) -> Result<Initial, TransportError> {
     let mut context: Option<SessionContext> = None;
     let mut initial = Vec::new();
@@ -202,14 +217,31 @@ async fn handshake<C: Codec>(
                 wire,
             });
         }
-        let read = guarded(&view, context.as_ref(), async {
+        let read = if !prefetched.is_empty() {
+            let prefix_len = prefetched.len();
+            if prefix_len > wire.len() {
+                return Err(TransportError::State);
+            }
+            wire[..prefix_len].copy_from_slice(&prefetched);
+            prefetched.clear();
+            // Merge bytes already available with the probed prefix. Splitting
+            // one ready packet would add an artificial rate-limiter debt wait.
+            let available = match client.try_read(&mut wire[prefix_len..]) {
+                Ok(length) => length,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => 0,
+                Err(error) => return Err(error.into()),
+            };
+            prefix_len + available
+        } else {
+            guarded(&view, context.as_ref(), async {
             loop {
                 tokio::select! {
                     result = client.read(&mut wire), if output.room_for(MAX_CONTROL_OUTPUT) => return result.map_err(TransportError::from),
                     result = output.write(writer, context.as_ref().map(|value| &value.account)), if !output.is_empty() => { result?; }
                 }
             }
-        }).await?;
+            }).await?
+        };
         if read == 0 {
             if !received_input {
                 return Err(TransportError::EmptyInput);
