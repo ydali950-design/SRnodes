@@ -188,15 +188,15 @@ python3 -m unittest discover -s deploy/nodes/rust-runtime-acceptance -p test_seq
 已编写的黑盒断言：
 
 - 双族同端口TCP/UDP真实目标：两向首选族、首选DNS NODATA后备用族；TCP另覆盖首选DNS不回复。只回答预先声明的测试域名，TTL为0，不向外递归。DNS记录仅保存用例标签、A/AAAA类型和是否实际发送回答。
-- 首选族TCP拒绝：在同端口保持该族socket绑定而不listen，通过实际节点SYN头证明先拨首选族、再拨另一族并成功回显。IPv4黑洞复用 `BacklogBlocker`，在产品请求前后均验证黑洞仍成立；只在直接探针结束后启动 `SynCapture`，要求观察到一个产品SYN流及IPv6目标实际收到载荷。
+- 首选族TCP拒绝：在同端口保持该族socket绑定而不listen，通过实际节点SYN头证明先拨首选族、再拨另一族并成功回显。IPv4黑洞复用 `BacklogBlocker`，在产品请求前后均验证黑洞仍成立；只在直接探针结束后启动 `SynCapture`，要求观察到一个产品SYN流及IPv6目标实际收到载荷。另附加实际节点的 `connect,close` 系统调用跟踪，按已取得的strace 6.13非阻塞 `EINPROGRESS` 格式，要求准确目标的IPv4 connect、该descriptor成功close、IPv6 connect依次发生；不使用延时阈值或SYN先后替代socket生命周期证据。允许descriptor复用和中间的无关API调用，首connect之前的close不能充当本次关闭证据。未知目标/close格式明确未覆盖，已识别重复或倒序失败；旧并拨的备用connect先于首socket关闭顺序会失败。
 - 持久ATYP3 UDP：同一个SOCKS控制连接和UDP发送socket；读取ATYP1/4回包，精确比较端口和载荷。首包成功后改变原域名DNS结果，要求后续仍到原目标、源socket不变且不再查询；两个不同原始域名解析到同一IP/端口时要求目标源socket不同。同时只抓Mihomo到节点的UDP头，要求匿名transport flow只有一个，避免把客户端多会话误判为节点关联隔离。
 - 已成功发送但目标不回包：两包均实际到达首选族同一socket，不迁移到备用族。零长度首包只有观察到目标收到 `bytes=0` 和实际空回复，随后非空包保持原socket时才记覆盖；如果Mihomo未转发空载荷，`not_covered`明确要求UDP crate的真实socket回归补充，不能按客户端超时算通过。
-- IPv6无路由首包：在IPv6优先轮用文档测试地址，实际Mihomo首包最终只到IPv4一次，第二包继续使用该socket。仅附加本夹具持有的节点进程，读取全部现有线程 `TracerPid` 确认实际附加后再发送；捕获参数为 `strace -f -ttt -s 0 --trace=sendto,sendmsg --attach=<owned-pid> --output=<private-file>`。依据已取得的strace 6.13两种sendto实际格式，严格要求产品自身的IPv6 `ENETUNREACH`、IPv4首包完整写入、IPv4第二包完整写入三条证据依次出现。不能用独立socket探针替代。未读取过的目标sendmsg/分裂syscall格式标为未覆盖；格式已识别但次数、长度或顺序不符则失败。
+- IPv6无路由首包：在IPv6优先轮用文档测试地址，实际Mihomo首包最终只到IPv4一次，第二包继续使用该socket。仅附加本夹具持有的节点进程，读取全部现有线程 `TracerPid` 确认实际附加后再发送；捕获参数为 `strace -f -ttt -s 0 --trace=sendto,sendmsg --attach=<owned-pid> --output=<private-file>`。依据已取得的strace 6.13两种sendto实际格式，严格要求产品自身的IPv6 `ENETUNREACH`、IPv4首包完整写入、IPv4第二包完整写入三条证据依次出现。不能用独立socket探针替代。先检查所有已识别事件仍是期望三事件的有序子序列：重复、错误长度/结果或倒序直接失败，不能被另一条未知格式降级。仅在已识别部分仍兼容且存在未读取过的目标sendmsg/分裂syscall格式时标为未覆盖。
 - 取消迟到DNS：门控真实UDP目标解析，账户API明确撤销并确认健康接口已应用后才释放已捕获的DNS回答；要求没有迟到目标收包、客户端回包或上/下行计费。此项覆盖账户退休阶段，不宣称包含进程退出、全部连接代次或所有取消窗口。
-- 所有成功载荷上行之和同时对照目标实际接收总量、显式用例载荷总量和站点收到的流量累计，失败尝试、协议头及另一个测试用户不得混入。另检查真实API字段、品牌User-Agent、诊断日志脱敏、所有自建进程/线程/socket退出及临时运行目录清理。
+- 所有成功载荷上行之和同时对照目标实际接收总量、显式用例载荷总量和站点收到的流量累计，失败尝试、协议头及另一个测试用户不得混入。另检查真实API字段、品牌User-Agent、诊断日志脱敏、所有自建进程/线程/socket退出及临时运行目录清理。节点与Mihomo在受控清理开始前必须仍存活，结束退出码必须为实际验证过的0。strace证据结束前必须仍存活，发送SIGINT后必须返回实际验证过的-2、节点保持存活且全部线程TracerPid归0；中途退出、其他退出码、超时强kill或清理失败均不能通过。
 
-只抓有界IP/TCP/UDP头，不保存抓包或载荷。每个头部捕获最多100000包、128个匿名flow、10000条头部观察，结束读取内核丢包计数；丢包、格式异常或清理失败不能形成有效证据。目标记录只保存族、长度、合成载荷SHA256和匿名source ID，不输出地址、端口或原始载荷。`udp-product.strace` 是私有原始诊断材料，含本次合成地址/端口，不属于应用脱敏日志，也不能发布；汇总只保留族、载荷长度及返回值。凭据和测试CA仍仅写入新建0700目录的0600私有输入，禁止入库。
+只抓有界IP/TCP/UDP头，不保存抓包或载荷。每个头部捕获最多100000包、128个匿名flow、10000条头部观察，结束读取内核丢包计数；丢包、格式异常或清理失败不能形成有效证据。目标记录只保存族、长度、合成载荷SHA256和匿名source ID，不输出地址、端口或原始载荷。`tcp-product.strace` / `udp-product.strace` 是私有原始诊断材料，含本次合成地址/端口和descriptor，不属于应用脱敏日志，也不能发布；汇总只保留族、顺序是否成立、载荷长度、返回值及进程退出状态。凭据和测试CA仍仅写入新建0700目录的0600私有输入，禁止入库。
 
 总结果为输出目录的 `sequential.json`，每轮另有 `result.json` 和 `events.jsonl`。`passed`表示全部请求项都有证据；`passed_with_limitations`表示所有已覆盖断言通过，但存在明确的 `not_covered` 项，两者退出码均为0，后者不得写成完整验收通过。任意已识别断言失败、故障未命中或清理失败退出1。结果仅描述受控loopback故障，不是公网网络根因结论或性能基准。
 
-实施记录：已读取并沿用精确夹具接口，独立脚本及10项纯解析回归源码已完成。开发机仅执行AST静态解析与 `git diff --check`；未导入脚本、启动程序、创建socket或运行测试。下一步由主任务在授权Linux隔离环境执行上述命令并核对实际产品trace，实际结果须另记，不能将本段当作通过证明。
+实施记录：已读取并沿用精确夹具接口，独立脚本及26项纯解析回归源码已完成。TCP connect/close格式、strace受控SIGINT返回值和节点/Mihomo正常清理返回值已由主任务的真实Linux进程取证；这些是新增断言的依据，不等同本脚本完整运行通过。开发机仅执行AST静态解析与 `git diff --check`；未导入脚本、启动程序、创建socket或运行测试。下一步由主任务在授权Linux隔离环境执行上述命令并核对实际产品trace，实际结果须另记，不能将本段当作通过证明。

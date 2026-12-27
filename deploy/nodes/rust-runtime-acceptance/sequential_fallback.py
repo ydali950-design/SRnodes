@@ -9,6 +9,7 @@ import shutil
 import signal
 import socket
 import struct
+import subprocess
 import threading
 import time
 
@@ -398,8 +399,6 @@ def product_send_evidence(text, port, first_length, second_length):
     The caller supplies the product's private trace, not a socket probe. Unknown
     target-related syntax or split syscall lines cannot establish this evidence.
     """
-    if "<unfinished ...>" in text or "resumed>" in text:
-        return {"status": "not_covered", "reason": "split_syscall_trace_requires_verified_parser"}
     prefix = r"\s*(\d+)\s+(\d+\.\d+) sendto\((\d+), \"\"\.\.\., (\d+), 0, "
     v6 = re.compile(prefix + r'\{sa_family=AF_INET6, sin6_port=htons\(' + str(port)
                     + r'\), sin6_flowinfo=htonl\(0\), inet_pton\(AF_INET6, "'
@@ -407,8 +406,11 @@ def product_send_evidence(text, port, first_length, second_length):
                     + r' = -1 ENETUNREACH \(Network is unreachable\)')
     v4 = re.compile(prefix + r'\{sa_family=AF_INET, sin_port=htons\(' + str(port)
                     + r'\), sin_addr=inet_addr\("127\.0\.0\.1"\)\}, 16\) = (\d+)')
-    events = []
+    events, unknown = [], set()
     for line in text.splitlines():
+        if "<unfinished ...>" in line or "resumed>" in line:
+            unknown.add("split_syscall_trace_requires_verified_parser")
+            continue
         six, four = v6.fullmatch(line), v4.fullmatch(line)
         if six:
             events.append({"family": 6, "length": int(six[4]), "result": "ENETUNREACH",
@@ -417,34 +419,121 @@ def product_send_evidence(text, port, first_length, second_length):
             events.append({"family": 4, "length": int(four[4]), "result": int(four[5]),
                            "at": float(four[2])})
         elif NO_ROUTE in line or "htons(" + str(port) + ")" in line:
-            return {"status": "not_covered", "reason": "unknown_product_target_syscall_format"}
+            unknown.add("unknown_product_target_syscall_format")
     expected = [(6, first_length, "ENETUNREACH"), (4, first_length, first_length),
                 (4, second_length, second_length)]
     actual = [(event["family"], event["length"], event["result"]) for event in events]
     ordered = all(left["at"] <= right["at"] for left, right in zip(events, events[1:]))
-    return {"status": "passed" if actual == expected and ordered else "failed",
-            "reason": "exact_product_first_send_error_then_success" if actual == expected and ordered
-                      else "product_send_sequence_mismatch",
+    # Unknown lines may explain a missing event, never an observed replay,
+    # wrong length/result, or reversed order. Check the known subsequence first.
+    cursor = 0
+    compatible = ordered
+    for event in actual:
+        while cursor < len(expected) and expected[cursor] != event:
+            cursor += 1
+        if cursor == len(expected):
+            compatible = False
+            break
+        cursor += 1
+    if not compatible:
+        status, reason = "failed", "product_send_sequence_mismatch"
+    elif unknown:
+        status, reason = "not_covered", sorted(unknown)[0]
+    elif actual == expected:
+        status, reason = "passed", "exact_product_first_send_error_then_success"
+    else:
+        status, reason = "failed", "product_send_sequence_mismatch"
+    return {"status": status, "reason": reason,
             "events": [{key: value for key, value in event.items() if key != "at"} for event in events],
-            "chronological": ordered}
+            "chronological": ordered, "unknown_formats": sorted(unknown)}
+
+
+def product_connect_evidence(text, port):
+    """Match actual strace 6.13 nonblocking connect/close output, not SYN timing.
+
+    The IPv4 attempt's descriptor must close successfully before the IPv6
+    connect enters. Descriptors can be reused, so ignore closes before that
+    exact IPv4 connect and allow unrelated API sockets in between.
+    """
+    prefix = r"\s*(\d+)\s+(\d+\.\d+) connect\((\d+), "
+    suffix = r" = -1 EINPROGRESS \(Operation now in progress\)"
+    v4 = re.compile(prefix + r'\{sa_family=AF_INET, sin_port=htons\(' + str(port)
+                    + r'\), sin_addr=inet_addr\("127\.0\.0\.2"\)\}, 16\)' + suffix)
+    v6 = re.compile(prefix + r'\{sa_family=AF_INET6, sin6_port=htons\(' + str(port)
+                    + r'\), sin6_flowinfo=htonl\(0\), inet_pton\(AF_INET6, "::1", '
+                    + r'&sin6_addr\), sin6_scope_id=0\}, 28\)' + suffix)
+    closed = re.compile(r"\s*(\d+)\s+(\d+\.\d+) close\((\d+)\)\s+= 0")
+    events, closes, close_gaps, unknown = [], [], [], set()
+    for position, line in enumerate(text.splitlines()):
+        if "<unfinished ...>" in line or "resumed>" in line:
+            unknown.add("split_connect_trace_requires_verified_parser")
+            if re.search(r"\bclose\b", line):
+                descriptor = re.search(r"close\((\d+)\)", line)
+                close_gaps.append({"position": position, "fd": int(descriptor[1]) if descriptor else None})
+            continue
+        four, six, close = v4.fullmatch(line), v6.fullmatch(line), closed.fullmatch(line)
+        if four or six:
+            match = four or six
+            events.append({"family": 4 if four else 6, "fd": int(match[3]),
+                           "at": float(match[2]), "position": position})
+        elif close:
+            closes.append({"fd": int(close[3]), "at": float(close[2]), "position": position})
+        elif "htons(" + str(port) + ")" in line:
+            unknown.add("unknown_product_connect_format")
+        elif " close(" in line:
+            unknown.add("unknown_product_close_format")
+            descriptor = re.search(r"close\((\d+)\)", line)
+            close_gaps.append({"position": position, "fd": int(descriptor[1]) if descriptor else None})
+    families = [event["family"] for event in events]
+    ordered = all(left["at"] <= right["at"] for left, right in zip(events, events[1:]))
+    compatible = families in ([], [4], [6], [4, 6]) and ordered
+    closed_before = False
+    unexplained_missing_close = False
+    if families == [4, 6] and ordered:
+        first, second = events
+        closed_before = any(close["fd"] == first["fd"]
+                            and first["position"] < close["position"] < second["position"]
+                            and first["at"] <= close["at"] <= second["at"] for close in closes)
+        # An unknown connect or an unrelated split call cannot explain the
+        # absent close. Only an unknown close of this descriptor in this exact
+        # interval can leave its lifetime unproven instead of already wrong.
+        possible_close_gap = any(first["position"] < gap["position"] < second["position"]
+                                 and gap["fd"] in (None, first["fd"]) for gap in close_gaps)
+        unexplained_missing_close = not closed_before and not possible_close_gap
+    if not compatible or unexplained_missing_close:
+        status, reason = "failed", "product_connect_sequence_mismatch"
+    elif unknown:
+        status, reason = "not_covered", sorted(unknown)[0]
+    elif families == [4, 6] and closed_before:
+        status, reason = "passed", "preferred_socket_closed_before_fallback_connect"
+    else:
+        status, reason = "failed", "product_connect_sequence_mismatch"
+    return {"status": status, "reason": reason, "connect_families": families,
+            "preferred_closed_before_fallback": closed_before, "chronological": ordered,
+            "unknown_formats": sorted(unknown)}
 
 
 class ProductTrace:
     """Attach only to this Fixture's child; retain raw output as private evidence."""
-    def __init__(self, fixture):
+    def __init__(self, fixture, transport="udp"):
+        require(transport in ("tcp", "udp"), "product_trace_transport")
         self.fixture, self.process = fixture, None
-        self.path = fixture.output / "udp-product.strace"
+        self.closed = False
+        self.transport = transport
+        self.path = fixture.output / (transport + "-product.strace")
         tracer = shutil.which("strace")
         require(tracer is not None, "strace_required")
         # O_EXCL/NOFOLLOW reserves the file before strace opens it; output is a
         # new root-private directory and no payload strings are requested.
         private_write(self.path, b"")
         try:
-            self.process = fixture.spawn("udp-product-trace", [tracer, "-f", "-ttt", "-s", "0",
-                "--trace=sendto,sendmsg", "--attach=" + str(fixture.runtime.pid),
+            calls = "connect,close" if transport == "tcp" else "sendto,sendmsg"
+            self.process = fixture.spawn(transport + "-product-trace", [tracer, "-f", "-ttt", "-s", "0",
+                "--trace=" + calls, "--attach=" + str(fixture.runtime.pid),
                 "--output=" + str(self.path)])
             fixture.wait(self.attached, "product_trace_attached_all_threads", seconds=8)
-            fixture.check("product_udp_trace_attached_to_owned_runtime", attached_threads=self.thread_count)
+            fixture.check("product_" + transport + "_trace_attached_to_owned_runtime",
+                          attached_threads=self.thread_count)
         except BaseException:
             self.close()
             raise
@@ -464,13 +553,60 @@ class ProductTrace:
         return bool(ready) and all(ready)
 
     def close(self):
+        if self.closed:
+            return
+        self.closed = True
         if self.process is not None:
-            self.fixture.stop(self.process, seconds=8)
+            alive_before_stop = self.process.poll() is None
+            lifecycle = {"transport": self.transport, "alive_before_stop": alive_before_stop,
+                         "required_kill": False}
+            self.fixture.result.setdefault("product_trace_lifecycle", []).append(lifecycle)
+            try:
+                if alive_before_stop:
+                    # Verified against the real runtime on strace 6.13: SIGINT
+                    # detaches all threads, returns -SIGINT, and leaves it alive.
+                    self.process.send_signal(signal.SIGINT)
+                    try:
+                        self.process.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        lifecycle["required_kill"] = True
+                        self.process.kill()
+                        self.process.wait(timeout=5)
+                        raise Failure("product_trace_required_kill") from None
+                else:
+                    self.process.wait(timeout=1)
+            finally:
+                lifecycle["exit_code"] = self.process.poll()
+            require(alive_before_stop, "product_trace_exited_before_evidence_finished")
+            require(self.process.returncode == -signal.SIGINT, "product_trace_unexpected_exit_code")
+            require(self.fixture.runtime.poll() is None, "runtime_exited_during_trace_detach")
+            self.fixture.wait(self.detached, "product_trace_detached_all_threads", seconds=5)
+            lifecycle["all_threads_detached"] = True
 
-    def evidence(self, port, first_length, second_length):
+    def detached(self):
+        tasks = list((Path("/proc") / str(self.fixture.runtime.pid) / "task").iterdir())
+        for task in tasks:
+            try:
+                rows = dict(line.split(":", 1) for line in (task / "status").read_text().splitlines()
+                            if ":" in line)
+            except FileNotFoundError:
+                return False
+            if rows.get("TracerPid", "").strip() != "0":
+                return False
+        return bool(tasks)
+
+    def read(self):
         self.close()
         require(self.path.stat().st_size <= 8 * 1024 * 1024, "product_trace_size_limit")
-        return product_send_evidence(self.path.read_text(encoding="ascii"), port, first_length, second_length)
+        return self.path.read_text(encoding="ascii")
+
+    def evidence(self, port, first_length, second_length):
+        require(self.transport == "udp", "product_trace_evidence_transport")
+        return product_send_evidence(self.read(), port, first_length, second_length)
+
+    def connect_evidence(self, port):
+        require(self.transport == "tcp", "product_trace_evidence_transport")
+        return product_connect_evidence(self.read(), port)
 
 
 def udp_response(packet):
@@ -639,9 +775,10 @@ class Acceptance:
         target = self.target("blackhole", tcp_families=(6,))
         domain = self.domain("blackhole", a=("127.0.0.2",))
         blocker = BacklogBlocker(target.port)
-        capture = None
+        capture, trace = None, None
         try:
             self.f.check("blackhole_fault_proven_before_product_request", probe_ms=blocker.probe_ms)
+            trace = ProductTrace(self.f, "tcp")
             capture = SynCapture(target.port)
             elapsed, _ = tcp_echo(self.f, domain, target, b"blackhole-fallback-once")
             valid = capture.close()
@@ -654,14 +791,28 @@ class Acceptance:
                          and sum(event["bytes"] for event in events) == len(b"blackhole-fallback-once"),
                          blocked_syn_flows=flows, kernel_drops=drops, echo_ms=elapsed)
             self.expected_upload += len(b"blackhole-fallback-once")
+            evidence = trace.connect_evidence(target.port)
+            self.f.result["tcp_product_syscalls"] = evidence
+            self.f.save()
+            if evidence["status"] == "not_covered":
+                self.f.result["not_covered"].append({"case": "tcp_blackhole_serial_socket_lifetime",
+                    "reason": evidence["reason"], "required_followup": "verify_actual_product_trace_format"})
+                self.f.save()
+            else:
+                self.f.check("tcp_blackhole_first_socket_closed_before_fallback_connect",
+                             evidence["status"] == "passed", **evidence)
             blocker.prove_blocked(target.port)
             self.f.check("blackhole_fault_still_present_after_fallback", probe_ms=blocker.probe_ms)
         finally:
             try:
-                if capture is not None:
-                    require(capture.close(), "blackhole_capture_cleanup")
+                if trace is not None:
+                    trace.close()
             finally:
-                blocker.close()
+                try:
+                    if capture is not None:
+                        require(capture.close(), "blackhole_capture_cleanup")
+                finally:
+                    blocker.close()
 
     def association(self):
         self.f.phase = "udp_association_identity"
@@ -862,6 +1013,15 @@ def run_round(binary, client, output, preference):
         old_term = signal.signal(signal.SIGTERM, signal.SIG_IGN)
         old_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
+            owned_processes = []
+            if fixture.runtime is not None:
+                owned_processes.append(("runtime", fixture.runtime))
+            owned_processes.extend(("mihomo", info["process"]) for info in fixture.client_info.values())
+            lifecycle = [{"role": role, "alive_before_cleanup": process.poll() is None}
+                         for role, process in owned_processes]
+            for evidence in lifecycle:
+                if not evidence["alive_before_cleanup"]:
+                    cleanup_errors.append(evidence["role"] + "_exited_before_cleanup")
             for capture in captures:
                 try:
                     if not capture.close():
@@ -872,6 +1032,11 @@ def run_round(binary, client, output, preference):
                 cleanup_fixture(fixture, servers)
             except Exception:
                 cleanup_errors.append("fixture_cleanup_exception")
+            for evidence, (_, process) in zip(lifecycle, owned_processes):
+                evidence["exit_code"] = process.poll()
+                if evidence["exit_code"] != 0:
+                    cleanup_errors.append(evidence["role"] + "_unexpected_exit_code")
+            fixture.result["owned_process_lifecycle"] = lifecycle
             for target in targets:
                 try:
                     if not target.close():
