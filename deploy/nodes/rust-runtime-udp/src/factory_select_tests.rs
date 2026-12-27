@@ -90,7 +90,7 @@ fn bind_failure_uses_only_the_explicit_platform_errno_allowlist() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn preferred_dns_wait_is_abandoned_at_five_seconds_before_fallback() {
     let fixture = Fixture::new(false, 2);
     let target = socket().await;
@@ -105,7 +105,6 @@ async fn preferred_dns_wait_is_abandoned_at_five_seconds_before_fallback() {
     let started = lookup.started.clone();
     let polls = lookup.polls.clone();
     let session = fixture.session(7);
-    tokio::time::pause();
     let began = Instant::now();
     let worker = tokio::spawn(async move {
         session
@@ -120,7 +119,15 @@ async fn preferred_dns_wait_is_abandoned_at_five_seconds_before_fallback() {
             .await
     });
     started.notified().await;
-    tokio::time::advance(FAMILY_BUDGET).await;
+    // Starting paused also fixes the timer driver's origin. Pausing after real
+    // socket setup leaves a fractional-millisecond origin whose timer-wheel
+    // rounding is unrelated to the target's five-second selection budget.
+    tokio::time::advance(FAMILY_BUDGET - Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(polls.lock().unwrap().as_slice(), &[began]);
+    assert!(!worker.is_finished());
+    assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().u, 0);
+    tokio::time::advance(Duration::from_millis(1)).await;
     started.notified().await;
     tokio::time::resume();
     let (upload, selected) = worker.await.unwrap().unwrap();
@@ -314,12 +321,29 @@ async fn real_unrouted_first_send_falls_back_and_charges_the_packet_once() {
     fixture.finish().await;
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[tokio::test]
 async fn real_send_permission_error_does_not_fallback_or_retire_the_account() {
     let fixture = Fixture::new(false, 2);
     let target = socket().await;
     let address = target.local_addr().unwrap();
-    let broadcast = SocketAddr::from((Ipv4Addr::BROADCAST, address.port()));
+    // The isolated loopback-only acceptance namespace has no default route.
+    // Its limited broadcast fails with ENETUNREACH instead of EACCES, so use
+    // the verified loopback broadcast and assert the actual syscall evidence.
+    let broadcast = SocketAddr::from(([127, 255, 255, 255], address.port()));
+    let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    assert_eq!(
+        probe
+            .send_to(b"probe", broadcast)
+            .await
+            .unwrap_err()
+            .raw_os_error(),
+        Some(13)
+    );
+    drop(probe);
     let session = fixture.session(7);
     let mut binds = 0;
     let result = session
