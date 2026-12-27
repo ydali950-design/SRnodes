@@ -745,23 +745,44 @@ class ProductTrace:
 
 def tcp_echo(fixture, domain, target, payload, keep=False):
     host = domain.encode("ascii")
-    stream = socket.create_connection(("127.0.0.1", fixture.client_info["sequential"]["port"]), timeout=12)
-    retained = False
-    started = time.monotonic()
+    stream, retained, stage = None, False, "connect"
+
+    def enter(value):
+        nonlocal stage
+        stage = value
+        fixture.record("sequential_tcp_stage", case=fixture.phase, stage=stage,
+                       client_exit_code=fixture.client_info["sequential"]["process"].poll())
+
     try:
+        enter("connect")
+        stream = socket.create_connection(("127.0.0.1", fixture.client_info["sequential"]["port"]), timeout=12)
+        started = time.monotonic()
         stream.settimeout(12)
+        enter("negotiation_send")
         stream.sendall(b"\x05\x01\x00")
+        enter("negotiation_receive")
         require(recv_exact(stream, 2) == b"\x05\x00", "socks_negotiation")
+        enter("request_send")
         stream.sendall(b"\x05\x01\x00\x03" + bytes((len(host),)) + host + struct.pack("!H", target.port))
+        enter("reply_receive")
         socks_reply(stream)
+        enter("payload_send")
         stream.sendall(payload)
+        enter("payload_receive")
         require(recv_exact(stream, len(payload)) == payload, "sequential_tcp_payload")
         if keep:
             fixture.streams.append(stream)
             retained = True
         return (time.monotonic() - started) * 1000, stream if keep else None
+    except BaseException as error:
+        evidence = {"case": fixture.phase, "stage": stage, "error_type": type(error).__name__,
+                    "client_exit_code": fixture.client_info["sequential"]["process"].poll()}
+        fixture.record("sequential_tcp_failure", **evidence)
+        fixture.result.setdefault("tcp_failures", []).append(evidence)
+        fixture.save()
+        raise
     finally:
-        if not retained:
+        if stream is not None and not retained:
             stream.close()
 
 
