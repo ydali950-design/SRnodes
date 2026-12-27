@@ -61,39 +61,45 @@ async fn proxy_header_read_obeys_listener_cancellation() {
 }
 
 #[tokio::test]
-async fn optional_detection_does_not_restart_the_plain_handshake_budget() {
-    let (_registry, mut context) = setup();
-    Arc::get_mut(&mut context.services).unwrap().proxy_protocol = ProxyProtocolMode::Auto;
-    let (mut client, server) = pair().await;
+async fn optional_detection_and_late_headers_share_the_original_handshake_budget() {
     tokio::time::pause();
-    let started = Instant::now();
-    let task = tokio::spawn(run_connection(
-        server,
-        context.peer,
-        context.view.clone(),
-        context.services.clone(),
-        Arc::new(NoDatagrams),
-    ));
-    tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(4)).await;
-    client.write_all(&[0x16]).await.unwrap();
-    for _ in 0..4 {
+    for (wire, first_second, stage) in [
+        (b"\x16".as_slice(), 6, ConnectionStage::Handshake),
+        (b"PROXY ".as_slice(), 9, ConnectionStage::ProxyHeader),
+    ] {
+        let (_registry, mut context) = setup();
+        Arc::get_mut(&mut context.services).unwrap().proxy_protocol = ProxyProtocolMode::Auto;
+        let (mut client, server) = pair().await;
+        let started = Instant::now();
+        let task = tokio::spawn(run_connection(
+            server,
+            context.peer,
+            context.view.clone(),
+            context.services.clone(),
+            Arc::new(NoDatagrams),
+        ));
         tokio::task::yield_now().await;
-    }
-    tokio::time::advance(Duration::from_secs(5)).await;
-    tokio::task::yield_now().await;
-    assert!(!task.is_finished());
-    tokio::time::advance(Duration::from_secs(2)).await;
-    for _ in 0..4 {
+        tokio::time::advance(Duration::from_secs(first_second)).await;
+        assert!(!task.is_finished());
+        client.write_all(wire).await.unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(9 - first_second)).await;
         tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            task.is_finished(),
+            "optional probing must not add a fresh handshake budget"
+        );
+        let error = task.await.unwrap().unwrap_err();
+        assert!(matches!(error.root_cause(), TransportError::Timeout));
+        assert_eq!(error.location().unwrap().0, stage);
+        assert!(started.elapsed() < Duration::from_secs(12));
+        assert_eq!(context.user.meter.snapshot().unwrap().u, 0);
     }
-    assert!(
-        task.is_finished(),
-        "optional probing must not add a fresh handshake budget"
-    );
-    let error = task.await.unwrap().unwrap_err();
-    assert!(matches!(error.root_cause(), TransportError::Timeout));
-    assert_eq!(error.location().unwrap().0, ConnectionStage::Handshake);
-    assert!(started.elapsed() < Duration::from_secs(12));
-    assert_eq!(context.user.meter.snapshot().unwrap().u, 0);
 }

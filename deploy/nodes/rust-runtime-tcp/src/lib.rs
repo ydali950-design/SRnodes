@@ -70,6 +70,25 @@ pub async fn run_connection(
     // than an additional wait before a fresh ten-second handshake timeout.
     let auto_deadline = (services.proxy_protocol == ProxyProtocolMode::Auto)
         .then(|| Instant::now() + HANDSHAKE_TIMEOUT);
+    if let Some(deadline) = auto_deadline {
+        // A silent direct client retains the original handshake deadline and
+        // diagnostic stage. Peek leaves the first byte for bounded detection.
+        located(ConnectionStage::Handshake, async {
+            let mut first = [0u8; 1];
+            tokio::select! {
+                biased;
+                _ = view.cancel.cancelled() => Err(TransportError::Cancelled),
+                result = tokio::time::timeout_at(deadline, stream.peek(&mut first)) => {
+                    if view.cancel.is_cancelled() {
+                        return Err(TransportError::Cancelled);
+                    }
+                    result.map_err(|_| TransportError::Timeout)??;
+                    Ok(())
+                },
+            }
+        })
+        .await?;
+    }
     let (peer, prefetched) = match services.proxy_protocol {
         ProxyProtocolMode::Off => (peer, Vec::new()),
         ProxyProtocolMode::Required => (
@@ -83,8 +102,20 @@ pub async fn run_connection(
         ),
         ProxyProtocolMode::Auto => {
             located(ConnectionStage::ProxyHeader, async {
-                jz_runtime_net::proxy_protocol::read_tcp_optional(&mut stream, peer, &view.cancel)
-                    .await
+                let result = tokio::time::timeout_at(
+                    auto_deadline.ok_or(TransportError::State)?,
+                    jz_runtime_net::proxy_protocol::read_tcp_optional(
+                        &mut stream,
+                        peer,
+                        &view.cancel,
+                    ),
+                )
+                .await;
+                if view.cancel.is_cancelled() {
+                    return Err(TransportError::Cancelled);
+                }
+                result
+                    .map_err(|_| TransportError::Timeout)?
                     .map_err(TransportError::from)
             })
             .await?

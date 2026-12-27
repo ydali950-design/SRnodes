@@ -76,7 +76,7 @@ bash ./deploy.sh docker --bind-ipv4 127.0.0.3 --bind-ipv6 off --proxy-protocol r
 
 离线安装包同样可用 `bash ./configured-install.sh program --bind-ipv4 127.0.0.2 --bind-ipv6 off --proxy-protocol required`。不提供参数仍生成原三字段配置，由运行时按缺省 Auto 读取；相同参数重装保持幂等，遗漏或改变已保存参数不会覆盖原配置。升级不修改配置字节或配置摘要，已有显式false/true仍保持Off/Required。已安装配置受完整摘要保护，不能手改后用 `--node-id` 跳过检查。
 
-Auto 兼容同一监听上的普通 SSR 流量、TCP PROXY protocol v1/v2和原生UDP v2 DGRAM流量；完整签名识别后的错误、截断或不支持头部直接拒绝，不降级为普通流量。UDP v1不支持。TCP探测和读头共用5秒总期限，分片不重新计时。`required` 是严格模式，要求TCP连接和每个UDP请求带对应头；`off` 不解析PROXY头。UDP over TCP按TCP连接模式处理头部。当前按维护者确认不设上游来源白名单：任何能够连接监听端口的来源都可能声明伪造的真实 IP，PROXY头部不是认证。SSR账户认证仍独立执行，未认证流量不归属其他用户。若需限制声明来源，由部署方配置网络访问范围。
+Auto 兼容同一监听上的普通 SSR 流量、TCP PROXY protocol v1/v2和原生UDP v2 DGRAM流量；完整签名识别后的错误、截断或不支持头部直接拒绝，不降级为普通流量。UDP v1不支持。TCP先沿用原10秒握手预算等待首字节，首字节就绪后的探测与读头共用5秒上限，整体仍受同一个10秒截止约束，分片不重新计时。`required` 是严格模式，要求TCP连接和每个UDP请求带对应头；`off` 不解析PROXY头。UDP over TCP按TCP连接模式处理头部。当前按维护者确认不设上游来源白名单：任何能够连接监听端口的来源都可能声明伪造的真实 IP，PROXY头部不是认证。SSR账户认证仍独立执行，未认证流量不归属其他用户。若需限制声明来源，由部署方配置网络访问范围。
 
 原生UDP响应发回实际传输对端，不带反向PROXY头。上游需要维护客户端与上游socket的返回映射，通常每个客户端使用独立上游UDP socket；不能依赖响应中的PROXY头区分共用一个上游socket的多个客户端。当前不支持v2 CRC32C TLV，收到该类型会拒绝。
 
