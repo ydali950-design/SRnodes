@@ -313,3 +313,75 @@ async fn initial_payload_is_not_throttled_a_second_time() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn pending_rate_timer_alone_wakes_each_direction_without_more_socket_traffic() {
+    bounded(async {
+        for upload in [false, true] {
+            let (_registry, mut context) = setup();
+            let (mut client, relay_client) = pair().await;
+            let (relay_target, mut target) = pair().await;
+            let view = Arc::get_mut(&mut context.view).unwrap();
+            let limiter = if upload {
+                &mut view.listener_rates.upload
+            } else {
+                &mut view.listener_rates.download
+            };
+            *limiter = TcpRateLimiter::new(100.0).unwrap();
+            // The previous reservation leaves two seconds of debt. The next
+            // block must really wait, rather than take the first-block burst.
+            limiter.wait_for(300, &view.cancel).await.unwrap();
+            context.services.tcp_diagnostics.start();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let task = pump(relay_client, relay_target, context.clone(), Vec::new());
+            let (sender, receiver) = if upload {
+                (&mut client, &mut target)
+            } else {
+                (&mut target, &mut client)
+            };
+            tokio::time::timeout_at(deadline, async {
+                sender.write_all(b"held").await.unwrap();
+                wait_for_read(
+                    &context,
+                    if upload {
+                        "client_read_bytes"
+                    } else {
+                        "target_read_bytes"
+                    },
+                    4,
+                )
+                .await;
+                assert!(
+                    timeout(Duration::from_millis(50), receiver.read(&mut [0; 1]))
+                        .await
+                        .is_err()
+                );
+                // No peer writes, shutdowns, cancellation or manual polling
+                // occurs here. Only the stored throttle's timer can resume it.
+                let mut received = [0; 4];
+                receiver.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, b"held");
+                assert!(read_count(
+                    &context,
+                    if upload {
+                        "upload_rate_pending_ms"
+                    } else {
+                        "download_rate_pending_ms"
+                    }
+                )
+                .is_some_and(|elapsed| elapsed >= 50));
+                context.view.cancel.cancel();
+                assert!(matches!(task.await.unwrap(), Err(error)
+                    if matches!(error.root_cause(), TransportError::Cancelled)));
+            })
+            .await
+            .expect("rate timer did not resume forwarding before the absolute deadline");
+            let counters = context.user.meter.snapshot().unwrap();
+            assert_eq!(
+                (counters.u, counters.d),
+                if upload { (4, 0) } else { (0, 4) }
+            );
+        }
+    })
+    .await;
+}
