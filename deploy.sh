@@ -16,6 +16,7 @@ usage() {
     builtin printf '%s\n' \
         '用法：bash deploy.sh（无参数默认独立程序/systemd 部署）' \
         '       bash deploy.sh --install-manager（只安装 SR 中文管理命令）' \
+        '       bash deploy.sh --update-all（更新全部已安装节点，保留状态，最后更新 SR）' \
         '       bash deploy.sh program|docker [--version v0.1.6] [--node-id ID]' \
         '       bash deploy.sh program|docker --batch-add（交互批量添加，最多100个节点）' \
         '       [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off]' \
@@ -43,8 +44,9 @@ valid_id() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( 10#$1 <= 2147483647 )); }
 
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
 [[ ${BASH_VERSINFO[0]} -gt 4 || ( ${BASH_VERSINFO[0]} == 4 && ${BASH_VERSINFO[1]} -ge 3 ) ]] || fail '需要 Bash 4.3 或更新版本。'
-manager_only=0
+manager_only=0 update_all=0
 if [[ $# == 1 && $1 == --install-manager ]]; then manager_only=1; shift; fi
+if [[ $# == 1 && $1 == --update-all ]]; then update_all=1; shift; fi
 mode=${1-program}
 [[ $mode == program || $mode == docker ]] || fail '部署模式无效，请用 --help 查看中文说明。'
 if (( $# > 0 )); then shift; fi
@@ -82,10 +84,36 @@ done
 for utility in curl stat mktemp mkdir chmod sha256sum tar awk; do
     command -v "$utility" >/dev/null || fail "缺少部署依赖：$utility。"
 done
-if [[ $batch_add == 1 || ( $manager_only == 0 && -z $requested_id && -t 0 ) ]]; then
+if [[ $batch_add == 1 || ( $manager_only == 0 && $update_all == 0 && -z $requested_id && -t 0 ) ]]; then
     command -v stty >/dev/null || fail '缺少部署依赖：stty。'
 fi
 safe_directory /root || fail 'root 私有目录权限不安全。'
+
+update_child= update_cancelled=0
+forward_update_signal() {
+    update_cancelled=$1
+    [[ -z $update_child ]] || kill -TERM "$update_child" 2>/dev/null || :
+}
+bootstrap_step() {
+    if [[ $update_all == 0 ]]; then "$@"; return $?; fi
+    local code
+    (( update_cancelled == 0 )) || exit "$update_cancelled"
+    "$@" <&0 &
+    update_child=$!
+    if (( update_cancelled != 0 )); then kill -TERM "$update_child" 2>/dev/null || :; fi
+    if wait "$update_child"; then code=0; else code=$?; fi
+    if (( update_cancelled != 0 )); then
+        trap '' INT TERM
+        wait "$update_child" 2>/dev/null || :
+        exit "$update_cancelled"
+    fi
+    update_child=
+    return "$code"
+}
+if [[ $update_all == 1 ]]; then
+    trap 'forward_update_signal 130' INT
+    trap 'forward_update_signal 143' TERM
+fi
 
 # Batch state contains only node IDs and status. Credentials remain unexported
 # shell variables and are sent to the existing installer exclusively on stdin.
@@ -239,22 +267,22 @@ if [[ ! -e $cache && ! -L $cache ]]; then mkdir -m 700 -- "$cache" || fail '无�
 safe_directory "$cache" && [[ $(stat -c '%a' -- "$cache") == 700 ]] || fail '私有下载目录权限不安全。'
 stage=$(mktemp -d "$cache/release-$version.XXXXXXXX") || fail '无法创建私有下载目录。'
 trap 'unset input_site input_key input_node input_nodes; fail "部署失败，私有下载文件已保留。"' ERR
-if [[ $batch_add == 0 ]]; then
+if [[ $batch_add == 0 && $update_all == 0 ]]; then
     trap 'unset input_site input_key input_node; fail "部署中断，私有下载文件已保留。"' INT TERM
 fi
 
 # Pin the management script independently of the unchanged runtime release.
-manager_commit=c28cc16b8da3d122dd4f8602ec493339d3b44c4b
-manager_sha256=7c3ec757dd1701bda11defe69d607f78684fd7d112ba81ff9566ab5976cf03d0
+manager_commit=8e13af715fd1cd43c821969fc0bba20ec8e8afed
+manager_sha256=19ead34c89cbbed5e1d1a5405c5a48f8c8fd6280f17edd9b5d92cf4dbe2cf5cf
 manager_raw=https://raw.githubusercontent.com/ydali950-design/SRnodes/$manager_commit/deploy/nodes/rust-deploy/manage.sh
 manager_api=https://api.github.com/repos/ydali950-design/SRnodes/contents/deploy/nodes/rust-deploy/manage.sh?ref=$manager_commit
 manager_curl=(curl --disable --fail --silent --show-error --location
     --proto '=https' --proto-redir '=https' --disallow-username-in-url
     --max-redirs 5 --connect-timeout 15 --max-time 60 --max-filesize 131072)
 builtin printf '%s\n' '正在下载并校验 SR 中文管理命令……' >&3
-if ! "${manager_curl[@]}" --output "$stage/manage.sh" --url "$manager_raw" </dev/null >/dev/null; then
+if ! bootstrap_step "${manager_curl[@]}" --output "$stage/manage.sh" --url "$manager_raw" </dev/null >/dev/null; then
     builtin printf '%s\n' '主下载入口不可用，正在尝试 GitHub 官方备用入口……' >&3
-    "${manager_curl[@]}" --header 'Accept: application/vnd.github.raw+json' \
+    bootstrap_step "${manager_curl[@]}" --header 'Accept: application/vnd.github.raw+json' \
         --output "$stage/manage.sh" --url "$manager_api" </dev/null >/dev/null \
         || fail 'SR 管理命令下载失败，尚未安装节点。'
 fi
@@ -263,7 +291,7 @@ chmod 600 -- "$stage/manage.sh"
 manager_actual=$(sha256sum -- "$stage/manage.sh")
 [[ ${manager_actual%% *} == "$manager_sha256" ]] || fail 'SR 管理脚本校验失败，尚未安装节点。'
 /bin/bash -n "$stage/manage.sh" || fail 'SR 管理脚本语法校验失败。'
-/bin/bash "$stage/manage.sh" --check-register 2>&3 || fail 'SR 注册路径检查失败，尚未安装节点。'
+bootstrap_step /bin/bash "$stage/manage.sh" --check-register 2>&3 || fail 'SR 注册路径检查失败，尚未安装节点。'
 if [[ $manager_only == 1 ]]; then
     /bin/bash "$stage/manage.sh" --register 2>&3 || fail 'SR 管理命令注册失败，节点配置未修改。'
     trap - ERR INT TERM
@@ -279,7 +307,7 @@ release_url=https://github.com/ydali950-design/SRnodes/releases/download/$versio
 for file in "$archive" "$archive.sha256"; do
     download_limit=134217728
     if [[ $file == "$archive.sha256" ]]; then download_limit=256; fi
-    curl --disable --fail --silent --show-error --location \
+    bootstrap_step curl --disable --fail --silent --show-error --location \
         --proto '=https' --proto-redir '=https' --disallow-username-in-url \
         --max-redirs 5 --connect-timeout 15 --max-time 180 \
         --max-filesize "$download_limit" \
@@ -359,6 +387,19 @@ run_batch() {
     builtin printf '%s\n' '批量添加结束。输入 SR 可打开中文管理菜单。' >&3
     return "$result"
 }
+if [[ $update_all == 1 ]]; then
+    if bootstrap_step /bin/bash "$stage/manage.sh" --update-all-bundle "$bundle" 2>&3; then update_result=0
+    else update_result=$?; fi
+    (( update_cancelled == 0 )) || exit "$update_cancelled"
+    [[ $update_result == 0 ]] || exit "$update_result"
+    bootstrap_step /bin/bash "$stage/manage.sh" --register 2>&3 \
+        || fail '节点处理结束，但 SR 管理命令注册失败；请用 --install-manager 单独重试。'
+    (( update_cancelled == 0 )) || exit "$update_cancelled"
+    trap - ERR INT TERM
+    builtin printf '%s\n' '全部节点处理及 SR 管理程序更新完成。请重新输入 SR。' >&3
+    builtin printf '安装文件保留于：%s\n' "$stage" >&3
+    exit 0
+fi
 if [[ $batch_add == 1 ]]; then
     if run_batch; then batch_result=0; else batch_result=$?; fi
     exit "$batch_result"
