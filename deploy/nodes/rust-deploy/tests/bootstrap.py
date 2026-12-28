@@ -91,7 +91,7 @@ mv() {
     if [[ ${SRNODES_TEST_UPDATE_REGISTER_HOLD-} == 1 && $# == 4 &&
           $1 == -Tf && $2 == -- && $4 == /usr/local/bin/SR ]]; then
         # Pause after publication without replacing the real registration traps.
-        python3 "$SRNODES_TEST_RECORDER" --register-probe "$BASHPID"
+        python3 "$SRNODES_TEST_RECORDER" --register-probe "$BASHPID" 2>&3
         builtin printf '%s\n' unexpected > "${SRNODES_TEST_UPDATE_PROBE%.json}.continued"
     fi
 }
