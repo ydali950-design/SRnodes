@@ -1,5 +1,5 @@
 #!/bin/bash
-# SRnodes Chinese management entry; node identity is verified before every action.
+# SR Chinese management entry; node identity is verified before every action.
 set +x
 set -Eeuo pipefail
 umask 077
@@ -61,14 +61,14 @@ bounded() {
     if [[ $readonly_query == 1 ]]; then timeout_options+=(--foreground); fi
     timeout "${timeout_options[@]}" --kill-after=2s "$budget" "$@" </dev/null
 }
-manager_version=v0.1.7
+manager_version=v0.1.8
 paint() {
     if [[ -t 1 && -n ${TERM-} && ${TERM-} != dumb && ! -v NO_COLOR ]]; then
         builtin printf '\033[%sm%s\033[0m\n' "$1" "$2"
     else note "$2"; fi
 }
 usage() {
-    note "SR 节点管理 | 管理脚本 $manager_version"
+    note "SR 管理脚本 $manager_version"
     note '  SR                 打开中文交互菜单'
     note '  SR 列表            查看已安装节点'
     note '  SR 状态 节点ID     查看运行和健康状态'
@@ -1288,7 +1288,7 @@ node_details() (
     else read_state 2; label=$(display_state); enabled=$(display_enabled); fi
     version=$(runtime_version) || version=未知
     note "节点 $node_id | $mode_name | $label | 自启动：$enabled"
-    note "当前已安装程序版本：$version"
+    note "SR 程序版本：$version"
     note "配置位置：$config"
 )
 node_overview() (
@@ -1309,10 +1309,8 @@ node_overview() (
             if [[ $mode == program ]]; then mode_name=独立程序; else mode_name=Docker; fi
             if [[ $uninstalled == 1 ]]; then label='已卸载'; enabled=否
             else read_state 2; label=$(display_state); enabled=$(display_enabled); fi
-            if [[ $state == active || $state == running ]] && [[ $uninstalled == 0 ]]; then
-                paint '32' "  $node_id  [$mode_name]  [$label]  [自启：$enabled]"
-            else paint '33' "  $node_id  [$mode_name]  [$label]  [自启：$enabled]"; fi
-            note "       $config"
+            note "  $node_id  [$label]  $mode_name  自启：$enabled"
+            note "    $config"
         ) 3>/dev/null || paint '33' "  $id  [状态未知：身份校验或状态读取失败]"
     done
     (( count > 0 )) || note '  暂无可显示的节点；选择1查看列表。'
@@ -1331,37 +1329,36 @@ render_menu() {
     [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || $version == 未知 || $version == 已卸载 ||
        $version == '未运行，暂不可读取' || $version == 尚未选择 ]] || version=未知
     note ''
-    paint '1;36' "SRnodes 节点管理  [管理脚本 $manager_version]"
-    note '------------------------------------------------'
+    paint '1;36' "SR 管理脚本 $manager_version"
     if [[ -n $selected ]]; then
-        note "当前节点：$selected  |  已安装程序：$version"
-    else note '当前节点：尚未选择'; fi
-    note ''
-    paint '36' '节点管理'
+        note "当前节点：$selected | SR 程序：$version"
+    else note '当前节点：未选择'; fi
+    note '  0. 退出'
+    note '--------------------------------'
+    note '节点操作'
     note '  1. 查看节点列表 / 选择节点'
     note '  2. 查看节点状态与详情'
     note '  3. 启动节点'
     note '  4. 停止节点'
     note '  5. 重启节点'
     note '  6. 查看最近日志'
-    note ''
-    paint '36' '安装与更新'
+    note '--------------------------------'
+    note '安装与更新'
     note '  7. 新增独立程序节点'
     note '  8. 新增 Docker 节点'
     note '  9. 批量添加节点'
-    note '  10. 更新程序'
-    note ''
-    paint '36' '卸载与退出'
-    note '  11. 卸载当前节点（保留配置和日志）'
-    note '  12. 完整卸载所有节点和 SR'
-    note '  0. 退出'
-    note ''
-    paint '36' '节点概览'
+    note ' 10. 更新程序'
+    note '--------------------------------'
+    note '卸载'
+    note ' 11. 卸载当前节点（保留配置和日志）'
+    note ' 12. 完整卸载所有节点和 SR'
+    note '--------------------------------'
+    note '节点列表'
     if [[ -n $overview ]]; then note "$overview"; fi
     if [[ $snapshot_code != 0 ]]; then
         paint '33' '  部分状态未知：查询超时或失败，未完成的节点请稍后查看详情。'
     elif [[ -z $overview ]]; then paint '33' '  状态暂不可读取，请稍后查看节点详情。'; fi
-    note '------------------------------------------------'
+    note '--------------------------------'
 }
 details_with_timeout() {
     local code
