@@ -447,6 +447,85 @@ def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_inpu
         os.close(terminal)
 
 
+def nonterminal_update_run(command, env, marker, folder):
+    """Cancel only the parent, without a controlling TTY or its hangup cleanup."""
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    transcript = bytearray()
+    evidence = {'parent_pid': process.pid, 'terminal': False, 'parent_term_sent': False,
+                'checked_before_fallback_cleanup': False, 'fallback_signals': []}
+    probe_path = folder / 'process.json'
+    original = (Path('/proc') / str(process.pid) / 'stat').read_text().split(') ', 1)[1].split()
+    parent_identity = {'pid': process.pid, 'starttime': original[19]}
+
+    def process_state(probe):
+        path = Path('/proc') / str(probe['pid']) / 'stat'
+        try:
+            fields = path.read_text().split(') ', 1)[1].split()
+        except FileNotFoundError:
+            return {'stopped': True}
+        return {'stopped': fields[19] != probe['starttime'] or fields[0] == 'Z',
+                'pgid': int(fields[2]), 'sid': int(fields[3])}
+
+    def tracked_processes():
+        values = [parent_identity]
+        if probe_path.exists():
+            probe = json.loads(probe_path.read_text())
+            values.extend([probe, *([probe['helper']] if 'helper' in probe else [])])
+        return values
+
+    def signal_tracked_group(signum):
+        # Revalidate recorded PID/starttime and the dedicated session before
+        # using its group for failure cleanup. Never count this as cancellation.
+        states = [process_state(item) for item in tracked_processes()]
+        if any(not item['stopped'] and item['pgid'] == process.pid and item['sid'] == process.pid
+               for item in states):
+            try:
+                os.killpg(process.pid, signum)
+                evidence['fallback_signals'].append(signum)
+            except ProcessLookupError:
+                pass
+
+    try:
+        deadline = time.monotonic() + 45
+        while marker.encode() not in transcript:
+            require(time.monotonic() < deadline, 'nonterminal_update_marker_timeout')
+            if select.select([process.stdout], [], [], 0.1)[0]:
+                chunk = os.read(process.stdout.fileno(), 65536)
+                require(bool(chunk), 'nonterminal_update_marker_missing')
+                transcript.extend(chunk)
+                require(len(transcript) <= 1024 * 1024, 'nonterminal_update_output_limit')
+        require(process.poll() is None, 'nonterminal_update_parent_exited_before_signal')
+        os.kill(process.pid, signal.SIGTERM)
+        evidence['parent_term_sent'] = True
+        try:
+            remaining, _ = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            raise Failure('nonterminal_update_cancel_timeout')
+        transcript.extend(remaining)
+        probe = json.loads(probe_path.read_text())
+        children = [probe, *([probe['helper']] if 'helper' in probe else [])]
+        evidence['exit_code'] = process.returncode
+        evidence['children'] = [{**item, **process_state(item)} for item in children]
+        evidence['continued'] = probe_path.with_suffix('.continued').exists()
+        evidence['checked_before_fallback_cleanup'] = True
+        (folder / 'nonterminal-cancellation.json').write_text(json.dumps(evidence, indent=2))
+        require(all(item['stopped'] for item in evidence['children']), 'nonterminal_update_child_not_stopped')
+        require(not evidence['continued'], 'nonterminal_update_continued_after_cancel')
+        return subprocess.CompletedProcess(command, process.returncode, b'', bytes(transcript))
+    finally:
+        save_redacted_transcript(folder, bytes(transcript), [])
+        signal_tracked_group(signal.SIGTERM)
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        signal_tracked_group(signal.SIGKILL)
+        process.wait(timeout=2)
+        process.stdout.close()
+        (folder / 'nonterminal-cancellation.json').write_text(json.dumps(evidence, indent=2))
+
+
 def build_archive(path, variant):
     bodies = {name: INSTALLER if name == "install.sh" else b"synthetic bootstrap fixture\n" for name in FILES}
     bodies["SHA256SUMS"] = ''.join(hashlib.sha256(bodies[name]).hexdigest() + '  ' + name + '\n'
@@ -694,6 +773,12 @@ def update_cases(output, command_prefix, base_env, result):
                       'phase': 'capability', 'visited': [], 'pending': ['901', '902', '903']})
         cases.append({'name': 'update_registration_' + kind, 'interrupt': kind, 'code': code,
                       'phase': 'registration'})
+    cases.extend([
+        {'name': 'update_capability_no_tty_parent_term', 'interrupt': 'parent_term', 'code': 143,
+         'phase': 'capability', 'tty': False, 'visited': [], 'pending': ['901', '902', '903']},
+        {'name': 'update_registration_no_tty_parent_term', 'interrupt': 'parent_term', 'code': 143,
+         'phase': 'registration', 'tty': False},
+    ])
     for case in cases:
         name = case['name']
         folder = output / name
@@ -735,9 +820,12 @@ def update_cases(output, command_prefix, base_env, result):
                 marker = {'capability': 'synthetic_capability_waiting',
                           'registration': 'synthetic_update_registration_waiting'}.get(
                               case.get('phase'), 'synthetic_update_waiting')
-                completed = interactive_run(command, env, [], [],
-                    (marker, case['interrupt']), check_terminal=True,
-                    evidence=(folder, []))
+                if case.get('tty', True):
+                    completed = interactive_run(command, env, [], [],
+                        (marker, case['interrupt']), check_terminal=True,
+                        evidence=(folder, []))
+                else:
+                    completed = nonterminal_update_run(command, env, marker, folder)
             else:
                 completed = subprocess.run(command, input=b'', env=env, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, timeout=45, check=False)
