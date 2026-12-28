@@ -5,6 +5,7 @@ Uses only synthetic loopback API credentials. Run program and Docker separately
 in fresh remote rootfs/PID/network namespaces, never against installed nodes.
 """
 import fcntl
+import json
 import os
 from pathlib import Path
 import pty
@@ -12,6 +13,7 @@ import select
 import shlex
 import signal
 import stat
+import subprocess
 import sys
 import termios
 import time
@@ -24,6 +26,14 @@ multi = retained.multi
 require = multi.require
 COMMAND = Path("/usr/local/bin/SR")
 REGISTRY = Path("/usr/local/lib/srnodes-manager")
+
+
+def process_stopped(record):
+    try:
+        fields = (Path("/proc") / str(record["pid"]) / "stat").read_text().split(") ", 1)[1].split()
+        return fields[19] != record["starttime"] or fields[0] == "Z"
+    except FileNotFoundError:
+        return True
 
 
 class Harness(retained.Harness):
@@ -159,6 +169,27 @@ class Harness(retained.Harness):
                     and (self.deploy.identity(path), self.deploy.digest(path)) == saved,
                     "unknown_test_file_identity_changed")
             path.unlink()
+        self.phase = "same_device_bind_mount_rejections"
+        targets = [("configuration_directory", self.nodes[902]["config"].parent),
+                   ("configuration_file", self.nodes[902]["config"])]
+        if self.args.mode == "program":
+            targets.append(("program_release", self.nodes[902]["current"].resolve(strict=True)))
+        for name, target in targets:
+            original = self.deploy.identity(target)
+            self.command("create_bind_mount_" + name, ["mount", "--bind", target, target])
+            try:
+                require(self.deploy.identity(target) == original, "bind_mount_changed_device_or_inode")
+                self.purge("reject_bind_mount_" + name, "确认", expected=1)
+                self.unchanged(before, "same_device_" + name + "_mount_prevents_all_deletion")
+            finally:
+                try:
+                    self.command("remove_bind_mount_" + name, ["umount", target])
+                except BaseException:
+                    # Do not let normal recursive fixture cleanup cross a mount
+                    # that this test could not remove.
+                    self.purge_started = True
+                    self.purge_reconciled = False
+                    raise
 
     def create_unrelated_container(self):
         if self.args.mode != "docker":
@@ -183,6 +214,100 @@ class Harness(retained.Harness):
             self.keepalive_thread.join(timeout=5)
             require(not self.keepalive_thread.is_alive(), "keepalive_thread_still_running")
         require(self.keepalive_error is None, "keepalive_failed_before_full_uninstall")
+
+    def parent_term(self):
+        self.phase = "parent_only_term_at_first_mutation"
+        before = {node_id: self.snapshot(node) for node_id, node in self.nodes.items()}
+        helper = self.output / "blocked-uninstall.py"
+        marker = self.output / "blocked-uninstall.json"
+        self.deploy.private_write(helper, '''import json, os, signal, sys, time
+from pathlib import Path
+target = Path(sys.argv[1])
+top = int(sys.argv[2])
+rows = []
+pid = os.getpid()
+while True:
+    fields = (Path('/proc') / str(pid) / 'stat').read_text().split(') ', 1)[1].split()
+    rows.append({'pid': pid, 'starttime': fields[19]})
+    if pid == top:
+        break
+    pid = int(fields[1])
+    if pid <= 1 or len(rows) > 16:
+        sys.exit(42)
+def terminate(signum, frame):
+    sys.exit(143)
+signal.signal(signal.SIGTERM, terminate)
+with target.open('x') as stream:
+    json.dump(rows, stream)
+while True:
+    time.sleep(1)
+''')
+        if self.args.mode == "program":
+            expected = ["--kill-after=2s", "60s", "systemctl", "stop", self.nodes[901]["unit"]]
+        else:
+            expected = ["--kill-after=2s", "10s", "docker", "--host", "unix:///var/run/docker.sock",
+                        "update", "--restart=no", self.nodes[901]["container"]]
+        conditions = ["$# == " + str(len(expected))]
+        conditions += ["${" + str(index) + "} == " + shlex.quote(value)
+                       for index, value in enumerate(expected, 1)]
+        key = "BASH_FUNC_timeout%%"
+        require(key not in self.env, "timeout_override_already_present")
+        environment = dict(self.env)
+        environment[key] = ("() { if [[ " + " && ".join(conditions) + " ]]; then python3 "
+                            + shlex.quote(str(helper)) + " " + shlex.quote(str(marker))
+                            + " \"$SR_PURGE_TEST_ROOT\"; return \"$?\"; fi; command timeout \"$@\"; }")
+        process = subprocess.Popen(["/bin/bash", "-c",
+                                    'export SR_PURGE_TEST_ROOT=$$; exec /bin/bash "$@"',
+                                    "purge-test", str(self.args.manager), "完整卸载", "确认"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   env=environment, start_new_session=True)
+        self.purge_started = True
+        stdout, stderr = b"", b""
+        records = []
+        try:
+            deadline = time.monotonic() + 30
+            while not self.deploy.present(marker) and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            require(self.deploy.present(marker), "parent_term_did_not_reach_first_mutation")
+            # The helper publishes only after installing its termination handler.
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    records = json.loads(marker.read_bytes())
+                    break
+                except json.JSONDecodeError:
+                    require(time.monotonic() < deadline, "parent_term_probe_not_complete")
+                    time.sleep(0.01)
+            require(type(records) is list and len(records) >= 2 and records[-1]["pid"] == process.pid,
+                    "parent_term_probe_ancestry")
+            process.send_signal(signal.SIGTERM)
+            stdout, stderr = process.communicate(timeout=90)
+            require(process.returncode == 143, "parent_term_exit_not_143")
+            require(all(process_stopped(record) for record in records), "parent_term_left_uninstall_child_alive")
+            self.unchanged(before, "parent_only_term_preserves_nodes_before_first_mutation")
+            self.check("parent_only_term_reaches_and_reaps_all_recorded_processes", parent_only_signal=True,
+                       actual_blocking_step_observed=True, recorded_processes=len(records), exit_code=143)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    stdout, stderr = process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    stdout, stderr = process.communicate(timeout=10)
+            # Only recorded children whose start identity still matches can be
+            # cleaned after a failed cancellation assertion.
+            for record in records:
+                if not process_stopped(record):
+                    os.kill(record["pid"], signal.SIGTERM)
+            deadline = time.monotonic() + 3
+            while any(not process_stopped(record) for record in records) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            for record in records:
+                if not process_stopped(record):
+                    os.kill(record["pid"], signal.SIGKILL)
+            self.deploy.private_write(self.output / "parent-term.stdout.log", self.redact(stdout))
+            self.deploy.private_write(self.output / "parent-term.stderr.log", self.redact(stderr))
 
     def partial_failure(self):
         self.phase = "partial_uninstall_failure"
@@ -221,6 +346,34 @@ class Harness(retained.Harness):
             require(item["state"] in ("created", "exited") and item["restart"] == "no",
                     "partial_failure_did_not_stop_container")
 
+    def held_runtime_lock(self):
+        if self.args.mode != "program":
+            return
+        self.phase = "runtime_lock_contention_on_retry"
+        path = self.deploy.RUNTIME_ROOT / "901/control.lock"
+        self.deploy.safe_path(path)
+        before = {node_id: self.configuration(node) for node_id, node in self.nodes.items()}
+        with path.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.purge("retry_rejects_held_runtime_lock", "确认", expected=1)
+            self.check("runtime_lock_contention_preserves_files_and_recovery_entry",
+                       before == {node_id: self.configuration(node) for node_id, node in self.nodes.items()}
+                       and self.deploy.present(COMMAND) and self.deploy.present(REGISTRY / "purge"))
+
+    def empty_uninstall(self):
+        self.phase = "full_uninstall_without_nodes"
+        self.register()
+        self.purge_reconciled = False
+        self.purge("full_uninstall_without_nodes", "确认")
+        require(not self.deploy.present(COMMAND) and not self.deploy.present(REGISTRY / "managed")
+                and not self.deploy.present(REGISTRY / "purge")
+                and not self.deploy.present(REGISTRY / "purge-complete"), "empty_uninstall_not_complete")
+        for path, saved in self.lock_identities.items():
+            require(self.deploy.present(path) and self.deploy.identity(path) == saved,
+                    "empty_uninstall_changed_lock")
+        self.check("zero_nodes_removes_reinstalled_manager_and_keeps_lock_identities")
+        self.purge_reconciled = True
+
     def verify_removed(self):
         self.phase = "verify_full_uninstall_postconditions"
         for node_id, node in self.nodes.items():
@@ -254,7 +407,8 @@ class Harness(retained.Harness):
             require(self.deploy.identity(path) == saved, "lock_file_deleted_or_replaced")
         self.check("deployment_registration_and_runtime_locks_keep_same_inodes")
         require(not self.deploy.present(COMMAND) and not self.deploy.present(REGISTRY / "managed")
-                and not self.deploy.present(REGISTRY / "purge"), "manager_or_recovery_record_remains")
+                and not self.deploy.present(REGISTRY / "purge")
+                and not self.deploy.present(REGISTRY / "purge-complete"), "manager_or_recovery_record_remains")
         self.check("sr_entry_and_registration_removed_only_after_all_nodes")
         # These removals were explicitly checked above. Keep common fixture
         # cleanup strict instead of teaching it to ignore missing resources.
@@ -293,10 +447,13 @@ class Harness(retained.Harness):
             paths += [self.deploy.RUNTIME_ROOT / str(node_id) / "control.lock" for node_id in self.nodes]
         self.lock_identities = {path: self.deploy.identity(path) for path in paths}
         self.deleted_container_ids = set(self.owned_containers) | set(self.retired_containers)
+        self.parent_term()
         self.partial_failure()
+        self.held_runtime_lock()
         self.phase = "retry_via_menu_12_default_confirmation"
         self.menu(b"\n")
         self.verify_removed()
+        self.empty_uninstall()
 
     def cleanup(self):
         errors = []
