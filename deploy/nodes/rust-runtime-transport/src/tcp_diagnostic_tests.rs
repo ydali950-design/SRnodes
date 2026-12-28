@@ -212,7 +212,7 @@ async fn exact_byte_budget_reserves_terminal_line_and_counts_controls() {
     assert_eq!(value(&lines[0], "output_truncated_sessions"), 1);
     assert_eq!(value(&lines[0], "admission_omitted"), 0);
     assert_eq!(value(&lines[0], "output_bytes_before"), before as u64);
-    assert!(before + lines[0].len() + 1 <= MAX_OUTPUT);
+    assert!(before + lines[0].len() < MAX_OUTPUT);
     assert!(diagnostics.begin().0.is_none());
     assert!(diagnostics.take().is_empty());
 }
@@ -233,4 +233,44 @@ async fn output_uses_only_fixed_labels_and_numeric_values() {
     assert!(text.bytes().all(|byte| byte.is_ascii_lowercase()
         || byte.is_ascii_digit()
         || b"_= \n".contains(&byte)));
+}
+
+#[test]
+fn contended_sample_uses_the_same_boundary_for_elapsed_time_and_metrics() {
+    let diagnostics = Arc::new(TcpDiagnostics::default());
+    diagnostics.start();
+    let trace = diagnostics.begin();
+    trace.probe().flow(10, 0, true, false);
+    let record = trace.0.as_ref().unwrap().upgrade().unwrap();
+    let mut metrics = record.metrics.lock().unwrap();
+    let sampler = {
+        let diagnostics = diagnostics.clone();
+        std::thread::spawn(move || diagnostics.take())
+    };
+    // Two strong owners exist before take: the registry and this test. Its
+    // third owner is cloned only after take has captured the registry time.
+    // Holding the metrics lock keeps that sampler blocked at this boundary.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while Arc::strong_count(&record) < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sampler did not reach the session lock"
+        );
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let updated_at = Instant::now();
+    metrics.upload_gate.set(false, updated_at);
+    metrics.client_read = 17;
+    metrics.changed = true;
+    let gate_ms = metrics.upload_gate.milliseconds(updated_at);
+    let updated_elapsed_ms = updated_at.duration_since(record.started).as_millis() as u64;
+    drop(metrics);
+    let lines = sampler.join().unwrap();
+    let line = session(&lines);
+    assert!(line.contains("phase=progress reason=none "));
+    assert_eq!(value(line, "client_read_bytes"), 17);
+    assert_eq!(value(line, "upload_gate_ms"), gate_ms);
+    assert!(value(line, "elapsed_ms") >= updated_elapsed_ms);
+    assert!(value(line, "upload_gate_ms") <= value(line, "elapsed_ms"));
 }

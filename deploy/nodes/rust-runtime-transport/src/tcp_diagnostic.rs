@@ -432,15 +432,19 @@ impl TcpDiagnostics {
             .map(|(&id, session)| (id, session.clone()))
             .collect();
         for (id, session) in sessions {
-            let metrics = {
+            let (metrics, snapshot_at) = {
                 let Ok(mut metrics) = session.metrics.lock() else {
                     continue;
                 };
                 // Clear while holding only this short lock. Updates occurring
                 // during formatting set changed again and survive this drain.
                 let snapshot = (**metrics).clone();
+                // A busy session may update while this sampler waits for its
+                // lock. Timestamp the same protected state, not the earlier
+                // beginning of the whole registry drain.
+                let snapshot_at = Instant::now();
                 metrics.changed = false;
-                snapshot
+                (snapshot, snapshot_at)
             };
             let finish = metrics.ended.or_else(|| {
                 window.stopped.map(|(_, reason, at)| {
@@ -458,7 +462,7 @@ impl TcpDiagnostics {
                 continue;
             }
             let at = finish
-                .map_or(now, |(_, at)| at)
+                .map_or(snapshot_at, |(_, at)| at)
                 .min(session.switch.deadline);
             let phase = if finish.is_some() { "end" } else { "progress" };
             let reason = finish.map_or("none", |(reason, _)| reason);
