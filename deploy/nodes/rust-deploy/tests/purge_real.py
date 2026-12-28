@@ -280,9 +280,11 @@ while True:
                     time.sleep(0.01)
             require(type(records) is list and len(records) >= 2 and records[-1]["pid"] == process.pid,
                     "parent_term_probe_ancestry")
+            cancelled_at = time.monotonic()
             process.send_signal(signal.SIGTERM)
-            stdout, stderr = process.communicate(timeout=90)
+            stdout, stderr = process.communicate(timeout=15)
             require(process.returncode == 143, "parent_term_exit_not_143")
+            require(time.monotonic() - cancelled_at < 8, "parent_term_waited_for_blocked_command")
             require(all(process_stopped(record) for record in records), "parent_term_left_uninstall_child_alive")
             self.unchanged(before, "parent_only_term_preserves_nodes_before_first_mutation")
             self.check("parent_only_term_reaches_and_reaps_all_recorded_processes", parent_only_signal=True,

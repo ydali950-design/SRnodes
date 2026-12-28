@@ -663,7 +663,7 @@ class Harness:
         self.patch_state(enabled_failure=False)
         transcript = self.menu([('请输入选项：', b'0\n')])
         self.check('grouped_colored_menu_and_overview',
-                   all(label in transcript for label in ('管理脚本 v0.1.6', '安装与更新', '卸载与退出',
+                   all(label in transcript for label in ('管理脚本 v0.1.7', '安装与更新', '卸载与退出',
                                                          '10. 更新程序', '[自启：是]',
                                                          '/etc/jznode-rust/901/config.json'))
                    and '13.' not in transcript and '\x1b[1;36m' in transcript)
