@@ -713,8 +713,17 @@ purge_all() {
     }
     mark_command_cancelled() {
         local command_dir
+        local -a command_record=()
         present "$purge_active" || return 0
-        command_directory || return 1
+        if ! command_directory; then
+            # Renaming a proven-complete control directory is atomic. A signal
+            # in the short index-cleanup window does not need to cancel it again.
+            private_dir "$command_complete" && private_file "$purge_active" || return 1
+            mapfile -t command_record < "$purge_active" || return 1
+            [[ ${#command_record[@]} == 2 && ${command_record[0]} =~ ^\.purge-command\.[a-zA-Z0-9]{8}$ &&
+               ${command_record[1]} == "$(inode "$command_complete")" ]] || return 1
+            return 0
+        fi
         if ! present "$command_dir/cancel"; then
             (set -o noclobber; : > "$command_dir/cancel") || return 1
         fi
@@ -757,6 +766,7 @@ purge_all() {
         # observes this flag and cancels its handshake instead of starting work.
         [[ $purge_launching == 0 ]] || return 0
         trap '' INT TERM
+        if present "$command_complete"; then cleanup_command || :; exit "$result"; fi
         if present "$purge_active"; then
             command_directory || fail '本次取消通道身份已变化。'
             deadline=$((SECONDS + 7))
@@ -905,10 +915,16 @@ SUPERVISOR
             if (( purge_cancelled != 0 && cancel_deadline == 0 )); then cancel_deadline=$((SECONDS + 7)); fi
             if (( cancel_deadline != 0 )); then (( SECONDS < cancel_deadline )) || fail '卸载子进程取消未在期限内确认。'; fi
             (( SECONDS < command_deadline )) || fail '卸载子进程未在期限内提供清理证明。'
-            if ! IFS= read -r command_stat < "/proc/$command_pid/stat"; then fail '卸载子进程已退出，但清理状态未确认。'; fi
+            if ! IFS= read -r command_stat < "/proc/$command_pid/stat"; then
+                if private_file "$command_dir/done"; then break; fi
+                fail '卸载子进程已退出，但清理状态未确认。'
+            fi
             command_stat=${command_stat##*) }
             read -r -a command_fields <<< "$command_stat"
-            [[ ${#command_fields[@]} -gt 19 && ${command_fields[19]} == "${ready[1]}" && ${command_fields[0]} != Z ]] || fail '卸载子进程已结束，但清理状态未确认。'
+            if [[ ${#command_fields[@]} -le 19 || ${command_fields[19]} != "${ready[1]}" || ${command_fields[0]} == Z ]]; then
+                if private_file "$command_dir/done"; then break; fi
+                fail '卸载子进程已结束，但清理状态未确认。'
+            fi
             sleep 0.02
         done
         result=$(cat -- "$command_dir/done") || fail '卸载子进程结果读取失败。'
