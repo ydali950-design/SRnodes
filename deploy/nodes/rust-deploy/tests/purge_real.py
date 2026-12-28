@@ -257,9 +257,9 @@ while True:
     time.sleep(1)
 ''')
         if self.args.mode == "program":
-            expected = ["--kill-after=2s", "60s", "systemctl", "stop", self.nodes[901]["unit"]]
+            expected = ["--foreground", "--kill-after=2s", "60s", "systemctl", "stop", self.nodes[901]["unit"]]
         else:
-            expected = ["--kill-after=2s", "10s", "docker", "--host", "unix:///var/run/docker.sock",
+            expected = ["--foreground", "--kill-after=2s", "10s", "docker", "--host", "unix:///var/run/docker.sock",
                         "update", "--restart=no", self.nodes[901]["container"]]
         conditions = ["$# == " + str(len(expected))]
         conditions += ["${" + str(index) + "} == " + shlex.quote(value)
@@ -342,9 +342,9 @@ while True:
         marker = self.output / "injected-delete-failure"
         require(not self.deploy.present(marker), "fault_marker_exists")
         if self.args.mode == "program":
-            expected = ["--kill-after=2s", "10s", "systemctl", "disable", self.nodes[901]["unit"]]
+            expected = ["--foreground", "--kill-after=2s", "10s", "systemctl", "disable", self.nodes[901]["unit"]]
         else:
-            expected = ["--kill-after=2s", "15s", "docker", "--host", "unix:///var/run/docker.sock",
+            expected = ["--foreground", "--kill-after=2s", "15s", "docker", "--host", "unix:///var/run/docker.sock",
                         "container", "rm", self.nodes[901]["container"]]
         conditions = ["$# == " + str(len(expected))]
         conditions += ["${" + str(index) + "} == " + shlex.quote(value)
@@ -435,6 +435,8 @@ while True:
         require(not self.deploy.present(COMMAND) and not self.deploy.present(REGISTRY / "managed")
                 and not self.deploy.present(REGISTRY / "purge")
                 and not self.deploy.present(REGISTRY / "purge-complete"), "manager_or_recovery_record_remains")
+        require({path.name for path in REGISTRY.iterdir()} == {"register.lock"},
+                "manager_control_records_remain")
         self.check("sr_entry_and_registration_removed_only_after_all_nodes")
         # These removals were explicitly checked above. Keep common fixture
         # cleanup strict instead of teaching it to ignore missing resources.
