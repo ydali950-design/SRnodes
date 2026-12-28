@@ -9,6 +9,9 @@ pub(super) struct ClientInput {
     pub buffer: Vec<u8>,
 }
 
+// Keep the established ownership boundary; the additional probe is passive
+// and must not be bundled into the authenticated context or traffic payload.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn drive<C: Codec>(
     codec: &mut C,
     mut client_read: OwnedReadHalf,
