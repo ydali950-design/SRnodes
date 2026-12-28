@@ -61,7 +61,7 @@ bounded() {
     if [[ $readonly_query == 1 ]]; then timeout_options+=(--foreground); fi
     timeout "${timeout_options[@]}" --kill-after=2s "$budget" "$@" </dev/null
 }
-manager_version=v0.1.6
+manager_version=v0.1.7
 paint() {
     if [[ -t 1 && -n ${TERM-} && ${TERM-} != dumb && ! -v NO_COLOR ]]; then
         builtin printf '\033[%sm%s\033[0m\n' "$1" "$2"
@@ -79,6 +79,7 @@ usage() {
     note '  SR 日志 节点ID     查看最近100行程序日志'
     note '  SR 卸载节点 节点ID 确认   卸载指定节点，保留配置、版本和日志'
     note '  SR 卸载管理命令 确认     仅移除 SR 命令，保留所有节点'
+    note '  SR 完整卸载 确认         停止并删除全部受管节点、配置、版本和 SR 命令'
     note '  SR --help          显示帮助'
     note '菜单10更新程序：已选择节点时更新该节点，未选择节点时更新全部已安装节点；成功后更新管理程序。'
 }
@@ -480,6 +481,514 @@ uninstall_manager() (
     rm -- "$registry/managed" || fail 'SR 命令已移除，但管理凭据清理失败。'
     note 'SR 管理命令已卸载，所有节点和配置保持不变。注册锁保留供以后安全重装。'
 )
+
+# The inventory is a root-private, resumable deletion receipt. No configuration
+# contents or credentials are copied into it. Missing objects are accepted only
+# when resuming this exact receipt; replaced objects are never deleted.
+purge_files() {
+    local result
+    python3 - "$1" "$2" <<'PY' &
+import hashlib, json, os, re, stat, sys
+from pathlib import Path
+
+action, state = sys.argv[1:]
+state = Path(state)
+base = Path('/etc/jznode-rust')
+program = Path('/opt/jznode-rust/nodes')
+def reject():
+    raise ValueError('unsafe purge inventory')
+def pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result: reject()
+        result[key] = value
+    return result
+def read_json(path):
+    with path.open('r', encoding='utf-8') as stream:
+        return json.load(stream, object_pairs_hook=pairs)
+def sha(path):
+    result = hashlib.sha256()
+    with path.open('rb') as stream:
+        for data in iter(lambda: stream.read(1024 * 1024), b''): result.update(data)
+    return result.hexdigest()
+def identity(path):
+    value = path.lstat()
+    if value.st_uid != 0: reject()
+    return value
+def ancestry(path):
+    for part in (path, *path.parents):
+        try: value = identity(part)
+        except FileNotFoundError: continue
+        if not stat.S_ISDIR(value.st_mode) or value.st_mode & 0o022: reject()
+def text_lines(path):
+    data = path.read_text(encoding='ascii')
+    if not data: return []
+    if not data.endswith('\n') or '\r' in data or '\0' in data: reject()
+    return data.splitlines()
+try:
+    nodes = []
+    for row in text_lines(state / 'nodes'):
+        fields = row.split('|')
+        if len(fields) != 5: reject()
+        number, mode, site, config, has_unit = fields
+        if (not re.fullmatch(r'[1-9][0-9]{0,9}', number) or int(number) > 2147483647
+                or mode not in ('program', 'docker') or has_unit not in ('0', '1')
+                or not re.fullmatch('[0-9a-f]{64}', site)
+                or not re.fullmatch('[0-9a-f]{64}', config)): reject()
+        if number in [item[0] for item in nodes]: reject()
+        nodes.append(fields)
+    roots = [base / row[0] for row in nodes]
+    roots += [program / row[0] for row in nodes if row[1] == 'program']
+    units = [Path('/etc/systemd/system') / ('jznode-rust-' + row[0] + '.service')
+             for row in nodes if row[4] == '1']
+    mounts = []
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        raw = line.split()[4]
+        mounts.append(Path(re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), raw)))
+    for root in roots:
+        if any(mount == root or root in mount.parents for mount in mounts): reject()
+        ancestry(root.parent)
+    ancestry(Path('/etc/systemd/system'))
+    if set(child.name for child in base.iterdir()) - ({row[0] for row in nodes} | {'deploy.lock'}): reject()
+    receipt = state / 'files.json'
+    if action == 'plan':
+        entries = []
+        def collect(path):
+            value = identity(path)
+            item = {'path': str(path), 'device': value.st_dev, 'inode': value.st_ino}
+            if stat.S_ISDIR(value.st_mode):
+                if stat.S_IMODE(value.st_mode) != 0o700: reject()
+                item['kind'] = 'directory'
+                for child in sorted(path.iterdir()): collect(child)
+            elif stat.S_ISREG(value.st_mode):
+                if value.st_nlink != 1 or value.st_mode & 0o022: reject()
+                item.update(kind='file', digest=sha(path))
+            elif stat.S_ISLNK(value.st_mode):
+                if path.parent not in roots or path.parent.parent != program or path.name != 'current': reject()
+                target = os.readlink(path)
+                if not re.fullmatch(r'releases/[0-9a-f]{64}', target): reject()
+                item.update(kind='link', target=target)
+            else: reject()
+            entries.append(item)
+        for number, mode, site, config_hash, has_unit in nodes:
+            config_dir = base / number
+            if set(child.name for child in config_dir.iterdir()) - {'config.json', 'DNS.toml', 'managed', 'uninstalled', 'backups'}: reject()
+            config = read_json(config_dir / 'config.json')
+            if not isinstance(config, dict) or config.get('RUNTIME_DIR', '/run/jznode-rust') != '/run/jznode-rust': reject()
+            if sha(config_dir / 'config.json') != config_hash: reject()
+            collect(config_dir)
+            node_dir = program / number
+            if mode == 'program' and node_dir.exists():
+                if set(child.name for child in node_dir.iterdir()) - {'current', 'releases'}: reject()
+                releases = node_dir / 'releases'
+                if releases.exists():
+                    if not stat.S_ISDIR(identity(releases).st_mode): reject()
+                    for release in releases.iterdir():
+                        if not re.fullmatch('[0-9a-f]{64}', release.name): reject()
+                        if not stat.S_ISDIR(identity(release).st_mode): reject()
+                        if set(child.name for child in release.iterdir()) != {'jz-node', 'ca-certificates.crt'}: reject()
+                        if not stat.S_ISREG(identity(release / 'jz-node').st_mode): reject()
+                        if sha(release / 'jz-node') != release.name: reject()
+                collect(node_dir)
+            runtime = Path('/run/jznode-rust') / number
+            if runtime.exists():
+                ancestry(runtime)
+                if stat.S_IMODE(identity(runtime).st_mode) != 0o700: reject()
+                lock = runtime / 'control.lock'
+                if not lock.is_file() or lock.is_symlink(): reject()
+                value = identity(lock)
+                if value.st_nlink != 1 or stat.S_IMODE(value.st_mode) != 0o600: reject()
+            if has_unit == '1': collect(Path('/etc/systemd/system') / ('jznode-rust-' + number + '.service'))
+        with receipt.open('x', encoding='utf-8') as stream:
+            json.dump({'version': 1, 'entries': entries}, stream, separators=(',', ':'))
+            stream.flush(); os.fsync(stream.fileno())
+    elif action in ('check', 'delete'):
+        data = read_json(receipt)
+        if not isinstance(data, dict) or set(data) != {'version', 'entries'} or data['version'] != 1: reject()
+        if not isinstance(data['entries'], list): reject()
+        seen = set()
+        for entry in data['entries']:
+            if not isinstance(entry, dict): reject()
+            path = Path(entry.get('path', ''))
+            kind = entry.get('kind')
+            required = {'path', 'kind', 'device', 'inode'}
+            if kind == 'file': required.add('digest')
+            elif kind == 'link': required.add('target')
+            elif kind != 'directory': reject()
+            if set(entry) != required or str(path) != entry['path'] or '..' in path.parts: reject()
+            if path in seen or not (path in units or any(path == root or root in path.parents for root in roots)): reject()
+            seen.add(path)
+            if kind == 'file' and not re.fullmatch('[0-9a-f]{64}', entry['digest']): reject()
+            if kind == 'link' and (path.name != 'current' or path.parent.parent != program
+                                  or not re.fullmatch(r'releases/[0-9a-f]{64}', entry['target'])): reject()
+            if not isinstance(entry['device'], int) or not isinstance(entry['inode'], int): reject()
+            if not os.path.lexists(path): continue
+            ancestry(path.parent)
+            value = identity(path)
+            if (value.st_dev, value.st_ino) != (entry['device'], entry['inode']): reject()
+            if kind == 'directory':
+                if not stat.S_ISDIR(value.st_mode) or stat.S_IMODE(value.st_mode) != 0o700: reject()
+            elif kind == 'file':
+                if not stat.S_ISREG(value.st_mode) or value.st_nlink != 1 or value.st_mode & 0o022 or sha(path) != entry['digest']: reject()
+            elif not stat.S_ISLNK(value.st_mode) or os.readlink(path) != entry['target']: reject()
+        # The inventory order is children before their parents. Each operation
+        # is rechecked and non-recursive; unexpected files prevent rmdir.
+        if action == 'delete':
+            for entry in data['entries']:
+                path = Path(entry['path'])
+                if not os.path.lexists(path): continue
+                ancestry(path.parent)
+                value = identity(path)
+                if (value.st_dev, value.st_ino) != (entry['device'], entry['inode']): reject()
+                if entry['kind'] == 'directory': path.rmdir()
+                elif entry['kind'] == 'file':
+                    if not stat.S_ISREG(value.st_mode) or value.st_nlink != 1 or sha(path) != entry['digest']: reject()
+                    path.unlink()
+                else:
+                    if not stat.S_ISLNK(value.st_mode) or os.readlink(path) != entry['target']: reject()
+                    path.unlink()
+    else: reject()
+except (OSError, ValueError, TypeError, KeyError, UnicodeError):
+    sys.exit(1)
+PY
+    purge_child=$!
+    if wait "$purge_child"; then result=0; else result=$?; fi
+    purge_child=
+    return "$result"
+}
+
+purge_all() {
+    command -v python3 >/dev/null || fail '完整卸载需要 python3，用于严格读取配置和核验文件边界。'
+    command -v setsid >/dev/null || fail '完整卸载需要 setsid，用于隔离并取消本次子进程。'
+    set +m
+    registration_check
+    private_file "$registry/register.lock" || fail '管理注册锁缺失或不安全。'
+    local register_inode expected_target expected_record saved_record
+    register_inode=$(inode "$registry/register.lock") || fail '注册锁身份读取失败。'
+    exec {register_fd}>> "$registry/register.lock" || fail '注册锁打开失败。'
+    flock -n "$register_fd" || fail '另一个管理注册操作正在进行。'
+    [[ $(inode "$registry/register.lock") == "$register_inode" ]] || fail '注册锁已变化。'
+    registration_check
+    safe_file "$target" && private_file "$registry/managed" || fail 'SR 管理命令尚未安装。'
+    expected_target=$(inode "$target") || fail 'SR 命令身份读取失败。'
+    expected_record=$(inode "$registry/managed") || fail 'SR 凭据身份读取失败。'
+    [[ $expected_target =~ ^[0-9]+:[0-9]+$ && $expected_record =~ ^[0-9]+:[0-9]+$ ]] || fail 'SR 管理身份无效。'
+    saved_record=$(cat -- "$registry/managed") || fail '管理凭据读取失败。'
+    if ! present "$base"; then mkdir -m 700 -- "$base" || fail '节点锁目录创建失败。'; fi
+    private_dir "$base" || fail '节点管理目录不安全。'
+    if ! present "$base/deploy.lock"; then (set -o noclobber; : > "$base/deploy.lock") || fail '节点锁创建失败。'; fi
+    lock_node
+    local receipt=$registry/purge retired=$registry/purge-complete stage= started=0 completed=0 docker_available=0 purge_child=
+    local directory id item name value full_id extra node_mode node_site node_config has_unit
+    local current_id current_name current_site current_node current_runtime current_traffic current_image
+    local -a records=() backup_lines=() node_ids=() runtime_fds=()
+    local -A collected=() known_sites=() known_modes=() known_containers=()
+    finish_purge() {
+        local code=$?
+        trap - EXIT INT TERM
+        if [[ -n $stage && -d $stage && ! -L $stage ]]; then
+            # A failed preflight contains only fixed-name inventory files.
+            for item in nodes containers images files.json; do
+                if private_file "$stage/$item"; then rm -- "$stage/$item" || :; fi
+            done
+            rmdir -- "$stage" 2>/dev/null || :
+        fi
+        if [[ $completed == 0 && $started == 1 ]]; then
+            note '完整卸载未完成，SR 管理入口和卸载记录已保留；部分节点可能已经停止或删除。'
+            note '修复上述错误后，重新执行 SR 完整卸载 确认 继续；不会自动恢复已删除内容。'
+        fi
+        exit "$code"
+    }
+    trap finish_purge EXIT
+    cancel_purge() {
+        local result=$1
+        trap '' INT TERM
+        # Always use job references, including the launch window before $!
+        # has been assigned. No saved PID is used to signal another process.
+        builtin kill -TERM -- '%python3' 2>/dev/null || :
+        builtin kill -TERM -- '%setsid' 2>/dev/null || :
+        wait 2>/dev/null || :
+        exit "$result"
+    }
+    trap 'cancel_purge 130' INT
+    trap 'cancel_purge 143' TERM
+    purge_bounded() {
+        local result
+        # The supervisor is the leader of a new session. GNU timeout forwards
+        # cancellation to its own command group; the session group also covers
+        # shell-function wrappers used by controlled fault-injection tests.
+        setsid /bin/bash -c '
+            cancel() {
+                trap "" INT TERM
+                builtin kill -TERM -- "%timeout" 2>/dev/null || :
+                builtin kill -TERM -- -$$ 2>/dev/null || :
+                wait 2>/dev/null || :
+                exit "$1"
+            }
+            trap "cancel 130" INT
+            trap "cancel 143" TERM
+            timeout --kill-after=2s "$@" </dev/null &
+            if wait "$!"; then exit 0; else exit "$?"; fi
+        ' srnodes-purge "$@" &
+        if wait "$!"; then result=0; else result=$?; fi
+        return "$result"
+    }
+    cleanup_completed() {
+        local path
+        private_dir "$retired" || fail '已完成卸载记录目录不安全。'
+        shopt -s nullglob dotglob
+        for path in "$retired"/*; do
+            case ${path##*/} in nodes|containers|images|files.json) private_file "$path" || fail '已完成卸载记录不安全。' ;; *) fail '已完成卸载记录存在未知文件。' ;; esac
+        done
+        for path in nodes containers images files.json; do
+            if present "$retired/$path"; then rm -- "$retired/$path" || fail '已完成卸载记录清理失败，请重试。'; fi
+        done
+        rmdir -- "$retired" || fail '已完成卸载记录目录清理失败，请重试。'
+    }
+    if present "$retired"; then
+        ! present "$receipt" || fail '同时存在两个卸载阶段记录，请先人工检查。'
+        cleanup_completed
+    fi
+    if command -v docker >/dev/null; then
+        [[ -S /var/run/docker.sock && ! -L /var/run/docker.sock && $(stat -c '%u' /var/run/docker.sock) == 0 ]] || fail 'Docker socket 不安全，未执行卸载。'
+        purge_bounded 5s "${docker_cmd[@]}" info --format '{{.ServerVersion}}' >/dev/null || fail 'Docker 不可达，无法排除残留节点。'
+        docker_available=1
+    elif present /var/run/docker.sock; then fail 'Docker 客户端缺失，无法核验残留容器。'; fi
+    container_snapshot() {
+        purge_bounded 5s "${docker_cmd[@]}" container inspect --format '{{.Id}}|{{index .Config.Labels "io.jznode.node-id"}}|{{index .Config.Labels "io.jznode.site-sha256"}}|{{.Name}}|{{if index .Config.Labels "io.jznode.runtime"}}{{index .Config.Labels "io.jznode.runtime"}}{{else}}absent{{end}}|{{if index .Config.Labels "io.jznode.traffic-mode"}}{{index .Config.Labels "io.jznode.traffic-mode"}}{{else}}absent{{end}}|{{.Image}}' "$1"
+    }
+    collect_container() {
+        local wanted=$1 expected_name=$2 allow_legacy=$3 actual state_value
+        [[ $docker_available == 1 && $wanted =~ ^[0-9a-f]{64}$ ]] || fail '容器备份身份无效。'
+        actual=$(container_snapshot "$wanted") || fail '容器身份读取失败。'
+        IFS='|' read -r current_id current_node current_site current_name current_runtime current_traffic current_image extra <<< "$actual"
+        [[ -z $extra && $actual != *$'\n'* && $current_id == "$wanted" && $current_node == "$node_id" &&
+           $current_site == "$site_sha" && $current_image =~ ^sha256:[0-9a-f]{64}$ ]] || fail '容器备份归属不匹配。'
+        [[ ( $current_runtime == rust-v1 && $current_traffic == absent ) ||
+           ( $allow_legacy == 1 && $current_runtime == absent && $current_traffic == plain-v1 ) ]] || fail '容器类型不受本次卸载管理。'
+        if [[ -v collected[$wanted] ]]; then
+            # A failed menu11 uninstall retains its receipt after restoring the
+            # same immutable container to the already verified current name.
+            [[ ${collected[$wanted]} == "$actual" ]] || fail '重复备份记录的容器身份不一致。'
+            return 0
+        fi
+        [[ $current_name == "/$expected_name" ]] || fail '容器备份名称与记录不匹配。'
+        state_value=$(purge_bounded 5s "${docker_cmd[@]}" container inspect --format '{{.State.Status}}' "$wanted") || fail '容器状态读取失败。'
+        [[ $state_value == running || $state_value == exited || $state_value == created ]] || fail '容器处于特殊状态，未执行卸载。'
+        builtin printf '%s\n' "$actual" >> "$stage/containers" || fail '容器卸载记录写入失败。'
+        collected[$wanted]=$actual
+        if [[ $current_runtime == rust-v1 ]]; then
+            value=$(purge_bounded 5s "${docker_cmd[@]}" image inspect --format '{{index .Config.Labels "io.jznode.runtime"}}' "$current_image") || fail '镜像归属读取失败。'
+            [[ $value == rust-v1 ]] || fail 'Rust 容器镜像标签不匹配。'
+            builtin printf '%s\n' "$current_image" >> "$stage/images" || fail '镜像卸载记录写入失败。'
+        fi
+    }
+    if ! present "$receipt"; then
+        stage=$(mktemp -d "$registry/.purge.XXXXXXXX") || fail '卸载预检目录创建失败。'
+        for item in nodes containers images; do (set -o noclobber; : > "$stage/$item") || fail '卸载清单创建失败。'; done
+        shopt -s nullglob dotglob
+        for directory in "$base"/*; do
+            [[ $directory == "$base/deploy.lock" ]] && continue
+            id=${directory##*/}
+            valid_id "$id" || fail '节点目录存在未知文件或未完成安装，未执行卸载。'
+            read_node "$id"
+            verify_backend
+            node_ids+=("$id")
+            has_unit=0
+            if [[ $mode == program && $uninstalled == 0 ]]; then has_unit=1; fi
+            if [[ $mode == program && $uninstalled == 1 ]]; then
+                value=$(purge_bounded 5s systemctl show --property=ActiveState --value "jznode-rust-$id.service") || fail '已卸载节点状态读取失败。'
+                [[ $value == inactive || $value == failed ]] || fail '已卸载节点仍有活动服务。'
+                purge_bounded 5s systemctl cat "jznode-rust-$id.service" >/dev/null && fail '已卸载节点存在其他服务定义。'
+            fi
+            builtin printf '%s|%s|%s|%s|%s\n' "$id" "$mode" "$site_sha" "$config_sha" "$has_unit" >> "$stage/nodes" || fail '节点卸载记录写入失败。'
+            if [[ $mode == docker && $uninstalled == 0 ]]; then collect_container "$container" "jznode-$id" 0; fi
+            if present "$base/$id/backups"; then
+                private_dir "$base/$id/backups" || fail '节点备份目录不安全。'
+                for item in "$base/$id/backups"/*; do
+                    name=${item##*/}
+                    if [[ $name =~ ^jznode-$id-backup-[a-zA-Z0-9]{8}$ ]]; then
+                        [[ $mode == docker ]] && private_file "$item" || fail '升级备份记录不安全。'
+                        mapfile -t backup_lines < "$item" || fail '升级备份读取失败。'
+                        [[ ${#backup_lines[@]} == 8 && ${backup_lines[0]} == jznode-rust-backup-v1 && ${backup_lines[1]} == "$id" &&
+                           ${backup_lines[2]} == "$site_sha" && ${backup_lines[4]} == "jznode-$id" && ${backup_lines[5]} == "$name" &&
+                           ( ${backup_lines[7]} == 0 || ${backup_lines[7]} == 1 ) ]] || fail '升级备份记录无效。'
+                        collect_container "${backup_lines[3]}" "$name" 1
+                    elif [[ $name =~ ^uninstall\.[a-zA-Z0-9]{8}$ ]]; then
+                        private_dir "$item" && private_file "$item/state" || fail '卸载备份记录不安全。'
+                        mapfile -t backup_lines < "$item/state" || fail '卸载备份读取失败。'
+                        [[ ${#backup_lines[@]} == 5 && ${backup_lines[0]} == srnodes-uninstall-v1 && ${backup_lines[1]} == "$id" &&
+                           ${backup_lines[2]} == "$mode" && ( ${backup_lines[3]} == 0 || ${backup_lines[3]} == 1 ) &&
+                           ( ${backup_lines[4]} == 0 || ${backup_lines[4]} == 1 ) ]] || fail '卸载备份状态无效。'
+                        for directory in "$item"/*; do
+                            private_file "$directory" || fail '卸载备份文件不安全。'
+                            case ${directory##*/} in state|previous-uninstalled|uninstalled) ;; unit|current-target) [[ $mode == program ]] || fail '卸载备份类型不匹配。' ;; container) [[ $mode == docker ]] || fail '卸载备份类型不匹配。' ;; *) fail '卸载备份存在未知文件。' ;; esac
+                        done
+                        if [[ $mode == docker ]]; then
+                            private_file "$item/container" || fail '卸载容器记录缺失。'
+                            mapfile -t backup_lines < "$item/container" || fail '卸载容器记录读取失败。'
+                            [[ ${#backup_lines[@]} == 4 && ${backup_lines[1]} == "jznode-$id" && ${backup_lines[2]} == "jznode-$id-backup-$name" && ${backup_lines[3]} == unless-stopped ]] || fail '卸载容器记录无效。'
+                            collect_container "${backup_lines[0]}" "${backup_lines[2]}" 0
+                        else
+                            private_file "$item/unit" && private_file "$item/current-target" || fail '卸载服务备份缺失。'
+                            cmp -s "$item/unit" <(expected_unit) || fail '卸载服务备份已修改。'
+                        fi
+                    else fail '节点备份中存在未知资源，未执行卸载。'; fi
+                done
+            fi
+            if [[ $docker_available == 1 ]]; then
+                value=$(purge_bounded 5s "${docker_cmd[@]}" container ls --all --quiet --no-trunc --filter "label=io.jznode.site-sha256=$site_sha" --filter "label=io.jznode.node-id=$id") || fail '节点关联容器查询失败。'
+                while IFS= read -r full_id; do
+                    [[ -n $full_id ]] || continue
+                    [[ $full_id =~ ^[0-9a-f]{64}$ && -v collected[$full_id] ]] || fail '存在无受管备份记录的关联容器，未执行卸载。'
+                done <<< "$value"
+            fi
+        done
+        purge_files plan "$stage" || fail '文件预检失败：配置或目录身份异常、存在未知文件/挂载，或 RUNTIME_DIR 不是默认目录。未执行卸载。'
+        mv -T -- "$stage" "$receipt" || fail '卸载记录发布失败。'
+        stage=
+    fi
+    started=1
+    private_dir "$receipt" || fail '卸载记录目录不安全。'
+    for item in nodes containers images files.json; do private_file "$receipt/$item" || fail '卸载记录文件缺失或不安全。'; done
+    for item in "$receipt"/*; do
+        case ${item##*/} in nodes|containers|images|files.json) ;; *) fail '卸载记录目录存在未知文件。' ;; esac
+    done
+    purge_files check "$receipt" || fail '卸载清单与现有文件不匹配，停止继续删除。'
+    # Validate every persisted backend row before any mutation on a resumed run.
+    while IFS='|' read -r id node_mode node_site node_config has_unit extra; do
+        valid_id "$id" && [[ -z $extra && ( $node_mode == program || $node_mode == docker ) &&
+           $node_site =~ ^[0-9a-f]{64}$ && $node_config =~ ^[0-9a-f]{64}$ && ( $has_unit == 0 || $has_unit == 1 ) ]] || fail '节点卸载记录无效。'
+        known_sites[$id]=$node_site; known_modes[$id]=$node_mode
+    done < "$receipt/nodes"
+    while IFS='|' read -r full_id id node_site name current_runtime current_traffic current_image extra; do
+        [[ $full_id =~ ^[0-9a-f]{64}$ && -z $extra && $node_site =~ ^[0-9a-f]{64}$ && $current_image =~ ^sha256:[0-9a-f]{64}$ ]] && valid_id "$id" || fail '容器卸载记录无效。'
+        [[ $name == "/jznode-$id" || $name =~ ^/jznode-$id-backup-([a-zA-Z0-9]{8}|uninstall\.[a-zA-Z0-9]{8})$ ]] || fail '容器卸载名称无效。'
+        [[ ( $current_runtime == rust-v1 && $current_traffic == absent ) || ( $current_runtime == absent && $current_traffic == plain-v1 ) ]] || fail '容器卸载类型无效。'
+        [[ ${known_sites[$id]-} == "$node_site" && ${known_modes[$id]-} == docker && ! -v known_containers[$full_id] ]] || fail '容器卸载记录不属于受管节点。'
+        known_containers[$full_id]=1
+    done < "$receipt/containers"
+    check_container_set() {
+        local listing found_id found_name expected_name
+        if [[ $docker_available == 0 ]]; then
+            [[ ! -s $receipt/containers ]] || fail '清理容器需要本地 Docker。'
+            return 0
+        fi
+        listing=$(purge_bounded 5s "${docker_cmd[@]}" container ls --all --no-trunc --format '{{.ID}}|{{.Names}}') || fail '容器集合读取失败。'
+        while IFS='|' read -r found_id found_name; do
+            [[ -n $found_id ]] || continue
+            [[ $found_id =~ ^[0-9a-f]{64}$ ]] || fail '容器列表身份无效。'
+            for id in "${!known_sites[@]}"; do
+                if [[ $found_name == "jznode-$id" || $found_name == "jznode-$id-backup-"* ]]; then
+                    [[ -v known_containers[$found_id] ]] || fail '出现新的同名节点容器，拒绝继续卸载。'
+                fi
+            done
+        done <<< "$listing"
+        for id in "${!known_sites[@]}"; do
+            listing=$(purge_bounded 5s "${docker_cmd[@]}" container ls --all --quiet --no-trunc --filter "label=io.jznode.site-sha256=${known_sites[$id]}" --filter "label=io.jznode.node-id=$id") || fail '关联容器集合读取失败。'
+            while IFS= read -r found_id; do
+                [[ -n $found_id ]] || continue
+                [[ $found_id =~ ^[0-9a-f]{64}$ && -v known_containers[$found_id] ]] || fail '出现未登记的关联容器，拒绝继续卸载。'
+            done <<< "$listing"
+        done
+    }
+    check_container_set
+    # No backend is restarted on failure: this operation intentionally deletes
+    # everything. Its receipt remains until all cleanup has succeeded.
+    while IFS='|' read -r id node_mode node_site node_config has_unit; do
+        if [[ $has_unit == 1 ]]; then
+            if present "/etc/systemd/system/jznode-rust-$id.service"; then
+                value=$(purge_bounded 5s systemctl show --property=FragmentPath --value "jznode-rust-$id.service") || fail '服务定义路径读取失败。'
+                [[ $value == "/etc/systemd/system/jznode-rust-$id.service" ]] || fail '服务定义路径发生变化。'
+                value=$(purge_bounded 5s systemctl show --property=DropInPaths --value "jznode-rust-$id.service") || fail '服务覆盖定义读取失败。'
+                [[ -z $value ]] || fail '服务新增了未受管覆盖定义。'
+                purge_bounded 60s systemctl stop "jznode-rust-$id.service" >/dev/null || fail '节点服务停止失败。'
+            else
+                if purge_bounded 5s systemctl cat "jznode-rust-$id.service" >/dev/null; then fail '原服务已删除，但存在其他同名定义。'
+                else [[ $? == 1 ]] || fail '同名服务核验失败。'; fi
+            fi
+            value=$(purge_bounded 5s systemctl show --property=ActiveState --value "jznode-rust-$id.service") || fail '节点停止状态读取失败。'
+            [[ $value == inactive || $value == failed ]] || fail '节点尚未停止。'
+            if present "/etc/systemd/system/jznode-rust-$id.service"; then
+                value=$(purge_bounded 5s systemctl show --property=MainPID --value "jznode-rust-$id.service") || fail '节点进程状态读取失败。'
+                [[ $value == 0 ]] || fail '节点主进程仍存在。'
+                purge_bounded 10s systemctl disable "jznode-rust-$id.service" >/dev/null || fail '节点自启动关闭失败。'
+            fi
+        fi
+        if present "/run/jznode-rust/$id"; then
+            private_dir "/run/jznode-rust/$id" && private_file "/run/jznode-rust/$id/control.lock" || fail '节点运行锁不安全。'
+            local runtime_inode runtime_fd
+            runtime_inode=$(inode "/run/jznode-rust/$id/control.lock") || fail '节点运行锁身份读取失败。'
+            exec {runtime_fd}< "/run/jznode-rust/$id/control.lock" || fail '节点运行锁打开失败。'
+            flock -n "$runtime_fd" || fail '仍有节点进程持有运行锁，未删除其文件。'
+            [[ $(inode "/run/jznode-rust/$id/control.lock") == "$runtime_inode" ]] || fail '节点运行锁发生变化。'
+            runtime_fds+=("$runtime_fd")
+        fi
+    done < "$receipt/nodes"
+    container_present() {
+        local listing found_id found_name
+        listing=$(purge_bounded 5s "${docker_cmd[@]}" container ls --all --no-trunc --format '{{.ID}}|{{.Names}}') || fail '容器列表读取失败。'
+        while IFS='|' read -r found_id found_name; do [[ $found_id != "$1" ]] || return 0; done <<< "$listing"
+        return 1
+    }
+    while IFS= read -r value; do
+        [[ -n $value ]] || continue
+        [[ $docker_available == 1 ]] || fail '清理容器需要本地 Docker。'
+        full_id=${value%%|*}
+        if container_present "$full_id"; then
+            [[ $(container_snapshot "$full_id") == "$value" ]] || fail '容器身份发生变化，拒绝删除。'
+            purge_bounded 10s "${docker_cmd[@]}" update --restart=no "$full_id" >/dev/null || fail '容器自启动关闭失败。'
+            purge_bounded 60s "${docker_cmd[@]}" stop --time 45 "$full_id" >/dev/null || fail '容器停止失败。'
+            item=$(purge_bounded 5s "${docker_cmd[@]}" container inspect --format '{{.State.Status}}' "$full_id") || fail '容器停止状态读取失败。'
+            [[ $item == exited || $item == created ]] || fail '容器尚未停止。'
+            [[ $(container_snapshot "$full_id") == "$value" ]] || fail '容器删除前身份发生变化。'
+            purge_bounded 15s "${docker_cmd[@]}" container rm "$full_id" >/dev/null || fail '容器删除失败。'
+            if container_present "$full_id"; then fail '容器仍存在，清理未完成。'; fi
+        fi
+    done < "$receipt/containers"
+    check_container_set
+    while IFS= read -r current_image; do
+        [[ $current_image =~ ^sha256:[0-9a-f]{64}$ ]] || fail '镜像卸载记录无效。'
+        value=$(purge_bounded 5s "${docker_cmd[@]}" image ls --quiet --no-trunc) || fail '镜像列表读取失败。'
+        local image_found=0 image_used=0
+        while IFS= read -r item; do [[ $item != "$current_image" ]] || image_found=1; done <<< "$value"
+        [[ $image_found == 1 ]] || continue
+        [[ $(purge_bounded 5s "${docker_cmd[@]}" image inspect --format '{{index .Config.Labels "io.jznode.runtime"}}' "$current_image") == rust-v1 ]] || fail '镜像归属发生变化。'
+        value=$(purge_bounded 5s "${docker_cmd[@]}" container ls --all --quiet --no-trunc) || fail '镜像引用列表读取失败。'
+        while IFS= read -r full_id; do
+            [[ -n $full_id ]] || continue
+            [[ $full_id =~ ^[0-9a-f]{64}$ ]] || fail '镜像引用容器身份无效。'
+            item=$(purge_bounded 5s "${docker_cmd[@]}" container inspect --format '{{.Image}}' "$full_id") || fail '镜像引用读取失败。'
+            [[ $item != "$current_image" ]] || image_used=1
+        done <<< "$value"
+        if [[ $image_used == 1 ]]; then note '共享镜像仍被其他容器使用，已保留。'
+        else purge_bounded 15s "${docker_cmd[@]}" image rm "$current_image" >/dev/null || fail '专用镜像删除失败。'; fi
+    done < "$receipt/images"
+    purge_files delete "$receipt" || fail '节点文件清理失败；已完成部分不会回滚，剩余文件保留供重试。'
+    if command -v systemctl >/dev/null; then purge_bounded 10s systemctl daemon-reload >/dev/null || fail '服务定义刷新失败。'; fi
+    # Empty shared roots contain no business data; never recurse through them.
+    for directory in /opt/jznode-rust/nodes /opt/jznode-rust; do
+        if present "$directory"; then private_dir "$directory" || fail '程序根目录权限发生变化。'; rmdir -- "$directory" 2>/dev/null || :; fi
+    done
+    value=$(inode "$target") || fail 'SR 命令身份复核失败。'
+    item=$(inode "$registry/managed") || fail 'SR 凭据身份复核失败。'
+    [[ $value == "$expected_target" && $item == "$expected_record" ]] || fail 'SR 管理身份发生变化，保留命令。'
+    mv -T -- "$receipt" "$retired" || fail '已完成卸载记录归档失败，SR 命令已保留。'
+    cleanup_completed
+    started=0
+    # Finish the two-file registration commit without a catchable signal
+    # leaving the command present but its ownership receipt missing.
+    trap '' INT TERM
+    rm -- "$registry/managed" || fail '管理凭据删除失败，SR 命令已保留。'
+    if ! rm -- "$target"; then
+        (set -o noclobber; builtin printf '%s\n' "$saved_record" > "$registry/managed") || fail 'SR 命令移除失败且凭据恢复失败，请使用官方部署入口重新安装管理脚本。'
+        fail 'SR 命令移除失败，管理凭据已恢复。'
+    fi
+    completed=1
+    note '完整卸载完成：全部受管节点已停止，节点程序、配置、备份及 SR 管理命令已删除。'
+    note '保留并发安全锁及运行目录、系统共享 journal、共享或旧后端镜像，以及无清单的历史下载包。'
+    exit 0
+}
 list_nodes() (
     if ! present "$base"; then note '尚未安装受管节点。'; return 0; fi
     lock_node
@@ -619,7 +1128,7 @@ render_menu() {
     note ''
     paint '36' '卸载与退出'
     note '  11. 卸载当前节点（保留配置和日志）'
-    note '  12. 卸载 SR 管理命令（保留运行中的节点）'
+    note '  12. 完整卸载所有节点和 SR'
     note '  0. 退出'
     note ''
     paint '36' '节点概览'
@@ -854,6 +1363,7 @@ fi
 if (( $# > 0 )); then
     if [[ $# == 3 && $1 == 卸载节点 && $3 == 确认 ]]; then uninstall_node "$2"; exit $?; fi
     if [[ $# == 2 && $1 == 卸载管理命令 && $2 == 确认 ]]; then uninstall_manager; exit $?; fi
+    if [[ $# == 2 && $1 == 完整卸载 && $2 == 确认 ]]; then purge_all; exit $?; fi
     if [[ $# == 1 && $1 == 列表 ]]; then list_nodes; exit $?; fi
     if [[ $# == 2 ]]; then
         if [[ $1 == 详情 ]]; then details_with_timeout "$2"; exit $?; fi
@@ -991,9 +1501,10 @@ while true; do
                 *) note '部署模式无效，未执行安装。' ;;
             esac ;;
         12)
-            note '仅卸载 SR 管理命令，运行中的节点保持不变。'
-            menu_confirm '是否卸载 SR 管理命令？' || { note '操作已取消。'; continue; }
-            if uninstall_manager; then exit 0; fi ;;
+            note '将停止所有受管节点，并删除节点程序、配置、备份和 SR 管理命令，无法恢复。'
+            note '并发安全锁及运行目录、系统共享日志、共享或旧后端镜像、无清单的历史下载包不会删除。'
+            menu_confirm '是否完整卸载所有节点和 SR？' || { note '操作已取消。'; continue; }
+            if purge_all; then exit 0; fi ;;
         *) note '选项无效，请输入菜单中的数字。' ;;
     esac
 done
