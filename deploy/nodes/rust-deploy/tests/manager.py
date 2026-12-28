@@ -641,12 +641,12 @@ class Harness:
         details = self.execute(['详情', '901'])
         self.check('program_details_runtime_version_and_private_path',
                    '节点 901 | 独立程序 | 运行中 | 自启动：是' in details
-                   and '当前已安装程序版本：0.1.1' in details
+                   and 'SR 程序版本：0.1.1' in details
                    and '配置位置：/etc/jznode-rust/901/config.json' in details
                    and '\x1b[' not in details)
         details = self.execute(['详情', '903'])
         self.check('docker_details_live_version', 'Docker 容器 | 运行中' in details
-                   and '当前已安装程序版本：0.1.1' in details)
+                   and 'SR 程序版本：0.1.1' in details)
         self.patch_state(**{'903': 'exited'})
         before_calls = len(self.calls.read_text().splitlines())
         details = self.execute(['详情', '903'])
@@ -656,24 +656,25 @@ class Harness:
                    and not any('exec' in call or 'start' in call or 'run' in call for call in calls))
         self.patch_state(**{'903': 'running', 'runtime_version': self.secret + '\x1b[2J'})
         self.check('unexpected_runtime_version_not_echoed',
-                   '当前已安装程序版本：未知' in self.execute(['详情', '901'])
-                   and '当前已安装程序版本：未知' in self.execute(['详情', '903']))
+                   'SR 程序版本：未知' in self.execute(['详情', '901'])
+                   and 'SR 程序版本：未知' in self.execute(['详情', '903']))
         self.patch_state(runtime_version='JZ-Speed-Cloud-Node/0.1.1', enabled_failure=True)
         self.check('enabled_query_failure_is_unknown', '自启动：未知' in self.execute(['详情', '901']))
         self.patch_state(enabled_failure=False)
         transcript = self.menu([('请输入选项：', b'0\n')])
         self.check('grouped_colored_menu_and_overview',
-                   all(label in transcript for label in ('管理脚本 v0.1.7', '安装与更新', '卸载与退出',
-                                                         '10. 更新程序', '[自启：是]',
+                   all(label in transcript for label in ('SR 管理脚本 v0.1.8', '节点操作', '安装与更新', '卸载', '节点列表',
+                                                         '10. 更新程序', '自启：是',
                                                          '/etc/jznode-rust/901/config.json'))
                    and '13.' not in transcript and '\x1b[1;36m' in transcript)
-        options = re.findall(r'^  ([0-9]+)\. ([^\r\n]+)', transcript, re.MULTILINE)
-        self.check('menu_single_column_strict_numeric_order_and_mapping', options == [
+        options = re.findall(r'^ {1,2}([0-9]+)\. ([^\r\n]+)', transcript, re.MULTILINE)
+        self.check('menu_exit_first_then_single_column_numeric_order_and_mapping', options == [
+            ('0', '退出'),
             ('1', '查看节点列表 / 选择节点'), ('2', '查看节点状态与详情'),
             ('3', '启动节点'), ('4', '停止节点'), ('5', '重启节点'), ('6', '查看最近日志'),
             ('7', '新增独立程序节点'), ('8', '新增 Docker 节点'), ('9', '批量添加节点'),
             ('10', '更新程序'), ('11', '卸载当前节点（保留配置和日志）'),
-            ('12', '完整卸载所有节点和 SR'), ('0', '退出')])
+            ('12', '完整卸载所有节点和 SR')])
         for name, environment in (('no_color', dict(self.env, NO_COLOR='1')),
                                   ('dumb_terminal', dict(self.env, TERM='dumb'))):
             transcript = self.menu([('请输入选项：', b'0\n')], env=environment)
@@ -681,7 +682,7 @@ class Harness:
         self.patch_state(read_failure='--property=ActiveState')
         transcript = self.menu([('请输入选项：', b'0\n')])
         self.check('failed_state_query_overview_is_unknown',
-                   '901  [状态未知' in transcript and '901  [独立程序]  [已停止]' not in transcript)
+                   '901  [状态未知' in transcript and '901  [已停止]  独立程序' not in transcript)
         self.patch_state(read_failure=None, slow_queries=True)
         started = time.monotonic()
         transcript = self.menu([('请输入选项：', b'0\n')])
@@ -783,7 +784,7 @@ class Harness:
         self.check('program_update_confirmation_explains_installer_effect',
                    '目标版本：官方当前发布版' in transcript
                    and '更新后会启动当前节点并启用自启动；配置保留，其他节点不变。' in transcript
-                   and '当前已安装程序版本：0.1.1' in transcript
+                   and 'SR 程序版本：0.1.1' in transcript
                    and self.state_value('installer_args') == [])
         self.next_manager('docker-update')
         old_command = (identity(COMMAND), sha(COMMAND))

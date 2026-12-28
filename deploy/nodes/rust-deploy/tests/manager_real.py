@@ -249,7 +249,7 @@ class Harness(multi.Harness):
         require(match is not None, "runtime_version_protocol")
         self.check("details_matches_real_runtime_and_configuration",
                    "运行中 | 自启动：是".encode() in details.stdout
-                   and "当前已安装程序版本：".encode() + match[1] in details.stdout
+                   and "SR 程序版本：".encode() + match[1] in details.stdout
                    and ("配置位置：" + str(first["config"])).encode() in details.stdout
                    and b"\x1b[" not in details.stdout)
         self.preserve_second("list_and_status")

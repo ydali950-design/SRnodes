@@ -95,13 +95,33 @@ Docker改用 `--mode docker` 和新的输出目录。环境仅有回环接口、
 
 ## 卸载语义
 
-`SR 卸载节点 ID 确认` 与菜单均只操作指定身份。程序模式优雅停止并禁用服务，将unit与current目标写入该节点 `backups/uninstall.随机后缀` 后移除unit/current；版本文件、config、managed和journal保留。Docker模式设置restart=no、优雅停止，再按完整ID改名为私有记录中的备份名称，保留容器及日志；不执行删除容器或镜像。
+`SR 卸载节点 ID 确认` 与菜单11只操作指定身份。程序模式优雅停止并禁用服务，将unit与current目标写入该节点 `backups/uninstall.随机后缀` 后移除unit/current；版本文件、config、managed和journal保留。Docker模式设置restart=no、优雅停止，再按完整ID改名为私有记录中的备份名称，保留容器及日志；不执行删除容器或镜像。
 
 卸载完成写入同节点0600的 `uninstalled` 记录，标记为 `srnodes-uninstalled-v1` 并绑定节点、原模式和配置摘要。列表与状态明确显示“已卸载，配置已保留”。菜单更新当前节点使用原模式和 `--node-id` 重新调用安装器，重新创建运行实例；当前有效运行实体优先于旧卸载记录。卸载中失败会按备份恢复原注册/重启策略及原运行状态；恢复失败则中文提示并保留现场。
 
-`SR 卸载管理命令 确认` 只移除已验证的SR命令与管理凭据，保留注册锁用于安全重装，不停止或删除任何节点。菜单提供单独确认，普通节点操作不会触发卸载。
+兼容命令 `SR 卸载管理命令 确认` 只移除已验证的SR命令与管理凭据，保留注册锁用于安全重装，不停止或删除任何节点。菜单12已改用下节完整卸载，不再调用此命令。
 
 实际结果以私有输出目录的 `result.json` 为准，包含命令耗时、各阶段断言、旧连接保活次数和清理结果；原始日志、合成配置及凭据不得提交仓库。
+
+## 完整卸载验收
+
+菜单12与 `SR 完整卸载 确认` 会停止并清理全部受管节点，最后移除SR入口。使用 `purge_real.py` 分别验证真实systemd和Docker模式。只能在满足上文隔离要求且没有部署基线的rootfs中执行；生产机器不能直接执行这些测试。
+
+```bash
+python3 /root/source/deploy/nodes/rust-deploy/tests/purge_real.py \
+  --mode program \
+  --bundle /root/bundle/jznode-rust-bundle \
+  --client /root/mihomo \
+  --manager /root/source/deploy/nodes/rust-deploy/manage.sh \
+  --fixture /root/source/deploy/nodes/rust-runtime-acceptance/run.py \
+  --output /root/results/purge-program-new
+```
+
+Docker模式改为 `--mode docker`，使用新输出目录；仅在前轮 `cleanup_completed=true` 且无部署基线时复用隔离环境。覆盖身份拒绝、注册/部署/运行锁、同设备bind mount拒绝、菜单取消与回车执行、父TERM中止阻塞命令、停止后故障重试、程序及配置清理、备份容器清理、无关容器及共享镜像保留、锁inode保留和无节点卸载。
+
+`purge_timeout_real.py` 使用相同参数但只支持 `--mode program`，需另一个新输出目录。它让真实GNU timeout监督的测试命令忽略TERM，必须观察到10秒超时和随后KILL、退出137及完整进程链停止，再验证恢复入口和同命令重试。不会修改系统命令或产品源码。
+
+真实完整卸载program31项、Docker30项、自然超时10项通过；最终SR v0.1.8展示版本另通过117项PTY菜单回归与155项下载入口模拟回归。两版卸载逻辑逐字一致，具体源码摘要及未覆盖范围见 [验证记录](../../../../VALIDATION.md)。失败注入在首次删除前，不能据此声称已验证任意文件删除中断后的恢复；SIGINT、SIGKILL/掉电、混合模式同次卸载、主机或daemon重启未覆盖。
 
 ## v0.1.5 交互回归结果
 
