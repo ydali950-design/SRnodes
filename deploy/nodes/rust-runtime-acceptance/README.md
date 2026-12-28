@@ -176,7 +176,7 @@ python3 deploy/nodes/rust-runtime-acceptance/diagnose.py \
 
 独立脚本 `sequential_fallback.py` 复用现有 `Fixture` 的私有TLS账户API、精确流量上报和清理流程。TCP使用真实Mihomo，域名UDP使用 [udp_domain_client.rs](../rust-runtime-udp/examples/udp_domain_client.rs) 的普通模式认证测试工具，不修改生产模块。两轮分别明确配置 `OUTBOUND_PREFERENCE="ipv4"` 和 `"ipv6"`，每轮单独启动节点、客户端与测试服务，固定在只有lo、无外部路由的Linux隔离环境。脚本不下载文件、不访问真实站点、不更改宿主DNS、路由或sysctl。
 
-仅本脚本启用 `Fixture.start_client(require_running=True)`；原调用默认行为不变。Mihomo的TCP端口开始监听并不等于配置已进入Running。本脚本在原10秒等待预算内同时要求进程存活、`-post-up` 写入的固定标记完整且监听可用，然后才发起第一条业务请求，不重放请求。标记预建于0700私有目录，权限0600，读取时核对原inode和精确内容；shell命令仅含固定文本和经 `shlex.quote` 处理的私有路径，FD及原标记在成功/失败路径均清理。[v1.19.34 main.go](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/main.go) 明确在 `hub.Parse` 返回后执行post-up，[cmd.ExecShell](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/common/cmd/cmd.go) 在Linux使用 `sh -c` 并同步等待。该屏障证明业务启动阶段完成，不证明Go的信号通知通道已注册；真实清理退出0仍单独验证。此前一次未留下精确阶段的EOF未复现，不能据此将其根因认定为启动窗口。`tcp_echo` 的固定阶段记录用于故障取证，有少量记录开销，不属于无扰动性能基准。
+本脚本启用 `Fixture.start_client(require_running=True)`；原调用默认行为不变。Mihomo的TCP端口开始监听并不等于配置已进入Running。本脚本在原10秒等待预算内同时要求进程存活、`-post-up` 写入的固定标记完整且监听可用，然后才发起第一条业务请求，不重放请求。标记预建于0700私有目录，权限0600，读取时核对原inode和精确内容；shell命令仅含固定文本和经 `shlex.quote` 处理的私有路径，FD及原标记在成功/失败路径均清理。[v1.19.34 main.go](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/main.go) 明确在 `hub.Parse` 返回后执行post-up，[cmd.ExecShell](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/common/cmd/cmd.go) 在Linux使用 `sh -c` 并同步等待。该屏障证明业务启动阶段完成，不证明Go的信号通知通道已注册；真实清理退出0仍单独验证。此前一次未留下精确阶段的EOF未复现，不能据此将其根因认定为启动窗口。`tcp_echo` 的固定阶段记录用于故障取证，有少量记录开销，不属于无扰动性能基准。
 
 Mihomo v1.19.34 的SSR UDP路径先在客户端解析域名，再向上游编码IP地址；初次实际验收已命中该客户端DNS失败，节点没有收到域名查询或目标包，不能算节点回退失败，也不能通过启用客户端DNS把IP测试当作原始域名测试。该失败记录保留。本脚本结果明确标注 `tcp=mihomo`、`udp=rust_authenticated_fixture`，不宣称Mihomo域名UDP互操作。既有IP型UDP互操作由 `run.py`、`proxy_multi.py` 和 `proxy_auto.py` 单独覆盖，不能被本脚本替代。
 
@@ -210,3 +210,36 @@ Rust UDP工具的首行只通过stdin管道传入 `server_port/method/password/p
 总结果为输出目录的 `sequential.json`，每轮另有 `result.json` 和 `events.jsonl`。`passed`表示全部请求项都有证据；`passed_with_limitations`表示所有已覆盖断言通过，但存在明确的 `not_covered` 项，两者退出码均为0，后者不得写成完整验收通过。任意已识别断言失败、故障未命中或清理失败退出1。结果仅描述受控loopback故障，不是公网网络根因结论或性能基准。
 
 实施记录：已读取并沿用精确夹具接口，独立脚本及36项解析/私有标记回归源码已完成。TCP connect/close格式、strace受控SIGINT返回值、节点/Mihomo正常清理返回值及Rust UDP的MSG_NOSIGNAL格式已由主任务真实Linux进程取证；这些是新增断言的依据，不等同本脚本完整运行通过。开发机仅执行AST静态解析与 `git diff --check`；未导入脚本、启动程序、创建socket或运行测试。下一步由主任务在授权Linux隔离环境执行上述命令并核对实际产品trace，实际结果须另记，不能将本段当作通过证明。
+
+## TCP 固定负载开销对照
+
+`tcp_overhead.py` 是独立入口，不改变 `benchmark.py` 或 `resource_profile.py` 的负载和执行时间。它复用真实 `Fixture`、Mihomo、回环TCP echo目标及 `ProcessReader` / `measured`，不发送UDP测试载荷、不访问公网或生产站点。每个profile、限速档及发送块组合都重新创建Fixture、runtime和一个Mihomo进程；使用Running标记和目标接入屏障，先完成固定7字节warmup，再新建测量连接，无失败重试。
+
+固定矩阵为 `chacha/aes256/host/protocol` 四种profile，`node_speedlimit=0/8192/64` 三档，应用 `sendall` 块大小1024/32768字节，每方向32MiB，合计24个场景。按 `baseline → updated → updated → baseline` 执行96个独立场景。真实换算由 `rust-node-config::legacy_rate` 给出：`max(node,user) * 128 * 1024` B/s；用户及carrier行的 `node_speedlimit` 保持0，8192为1GiB/s，64为8MiB/s。非零高档用于覆盖限速代码路径，低档用于观察实际有限速传输表现；这些值是配置证据，脚本不直接测量限速等待时长，不能用较慢的wall time单独证明某个内部等待分支命中。warmup留下的少量限速债务如实保留，不重置产品限速器。
+
+可选 `--profile` 严格接受上述四个profile，`--scenario` 严格接受 `0:1024`、`0:32768`、`8192:1024`、`8192:32768`、`64:1024`、`64:32768`，含义为 `node_speedlimit:chunk_bytes`。例如先在下述命令追加 `--profile chacha --scenario 0:1024`，只执行4个ABBA场景以快速检查工具；再用新的结果目录省略两项筛选跑完整矩阵。筛选不缩小32MiB负载、不改变ABBA顺序，结果 `selection.full_matrix=false`，通过仅代表所选范围，不能写成完整矩阵通过。
+
+载荷是固定种子的SHAKE256输出，逐段按完整预期内容比对，避免重复单字节块掩盖错序。记录 `completed_sendall_bytes`、`received_bytes`、`verified_received_bytes` 及 `sendall_calls`；失败sendall已写出的未知前缀不虚构为0实际发送量或完成量，结果明确只统计成功返回的调用。完整双向校验才生成 `completed_bidirectional_payload_bytes`。不对流量API的旧版下行整块预记账行为新增断言，成功写入计费的功能验收仍由专门回归负责。
+
+资源记录使用runtime精确PID/starttime，含用户/系统CPU、原始tick与分辨率、RSS/PSS采样峰值、FD和线程数；CPU标准化为 `cpu_seconds_per_completed_bidirectional_gib`，失败测量保持null。wall吞吐从目标ready之后开始，进程CPU采样包含这次连接建立、载荷准备期间runtime后台工作；它不是纯粹某个函数的CPU开销。资源采样间隔为现有0.25秒，采样峰值不是真正连续峰值，RSS/PSS不等于分配次数。1KiB应用write也不保证runtime按1KiB read。结果包含客户端、echo及事件记录开销，不代表公网带宽或runtime最大吞吐。
+
+在已授权远端的仅lo网络命名空间执行。所有二进制预先准备，父结果目录必须存在且满足既有私有权限要求；下面路径是需替换的示例：
+
+```sh
+python3 -m unittest discover -s deploy/nodes/rust-runtime-acceptance -p test_tcp_overhead.py
+python3 -m unittest discover -s deploy/nodes/rust-runtime-acceptance -p test_resource_profile.py
+sudo unshare --net /bin/bash -c '
+  ip link set lo up
+  exec python3 /root/fixture/tcp_overhead.py \
+    --baseline /root/artifacts/jz-node-baseline \
+    --updated /root/artifacts/jz-node-updated \
+    --client /root/tools/mihomo \
+    --output /root/results/tcp-overhead-001
+'
+```
+
+可另选新结果目录追加 `--half-close-after-send`，每个发送线程完成后才执行 `SHUT_WR`，完整接收后还必须读到EOF；默认性能主测不半关闭。它不替代Rust层的短写、Pending取消、账户撤销、FIFO、计费、反向半关闭及限速等待回归。原短连接p50/p95与即时大包门禁继续由 `benchmark.py` 提供。
+
+基线与更新版必须使用同一远端机器、Rust工具链、target、release参数、依赖锁定和诊断状态，外层保存构建命令及源码提交。脚本记录每个Fixture的二进制与Mihomo SHA256，并要求同一ABBA角色的二进制及全部场景Mihomo摘要不变；摘要一致不等同编译参数一致。分别认定批量写、限速缓冲复用收益时，用各单项构建分别执行ABBA；只跑合并版只能说明综合变化。至少检查两次baseline的波动，变化未超出该波动或CPU接近tick分辨率时，保持“收益未证实”，不要用单轮百分比作结论。
+
+`comparison.json` 每完成一个场景就更新，保存全部成功和失败结果；每个场景自己的 `result.json` 在中断清理后也保存。总结果及退出码只有全部场景通过才为passed/0。只输出固定类别及异常类型，不打印地址、端口、凭据或异常原文；随机凭据、CA及私有配置仍留在0700结果目录，不得提交。清理检查原进程在停止前存活、所有本次进程正常退出0、资源线程结束及既有Fixture清理成功。开发机仅做AST静态解析和diff检查；本节不构成实际远端测试通过记录。
