@@ -2,6 +2,10 @@
 # Linux amd64; run from a root-owned, non-writable-by-others bundle.
 set +x
 set -Eeuo pipefail
+if [[ $# == 1 && $1 == --supports-update-existing ]]; then
+    builtin printf '%s\n' srnodes-update-existing-v1
+    exit 0
+fi
 umask 077
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -49,12 +53,15 @@ private_file() { safe_file "$1" && [[ $(stat -c '%a' -- "$1") == 600 ]]; }
 mode=${1-}
 [[ $mode == program || $mode == docker ]] || fail '用法错误：install.sh program|docker [--node-id ID] [--create-only] [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off] [--proxy-protocol off|auto|required]（省略时默认 auto）[--outbound-preference ipv4|ipv6]（省略时默认 ipv4）'
 shift
-requested_id= replace_legacy=0 create_only=0 creation_skipped=0
+requested_id= replace_legacy=0 create_only=0 creation_skipped=0 update_existing=
 declare -A setting_seen=()
 configure_args=()
 configure_count=0
 while (( $# )); do
     case $1 in
+        --update-existing)
+            [[ -z $update_existing && $# -ge 2 && $2 =~ ^[0-9a-f]{64}$ ]] || fail '参数无效。'
+            update_existing=$2; shift 2 ;;
         --create-only)
             [[ $create_only == 0 ]] || fail '参数无效。'
             create_only=1; shift ;;
@@ -73,6 +80,7 @@ while (( $# )); do
         *) fail '参数无效。' ;;
     esac
 done
+[[ -z $update_existing || ( -n $requested_id && $create_only == 0 && $replace_legacy == 0 && $configure_count == 0 ) ]] || fail '--update-existing 必须绑定节点 ID，且不能修改配置或迁移旧实例。'
 [[ -z $requested_id || $configure_count == 0 ]] || fail '--node-id 仅复用已确认配置，不能同时修改监听、PROXY protocol 或出站首选设置。'
 [[ $create_only == 0 || ( -z $requested_id && $replace_legacy == 0 ) ]] || fail '--create-only 仅用于首次配置，不能更新或替换已有节点。'
 [[ $EUID == 0 ]] || fail '必须以 root 运行。'
@@ -103,6 +111,9 @@ done
 binary_sha=${expected[jz-node]}
 safe_chain /etc && safe_chain /opt && safe_chain /run || fail '系统目录权限不安全。'
 base=/etc/jznode-rust
+if [[ -n $update_existing ]]; then
+    private_dir "$base" && private_file "$base/deploy.lock" || fail '已有节点管理目录或安装锁缺失、不安全。'
+fi
 make_private "$base" || fail '配置根目录权限不安全。'
 if ! present "$base/deploy.lock"; then (set -o noclobber; : > "$base/deploy.lock") || fail '安装锁创建失败。'; fi
 private_file "$base/deploy.lock" || fail '安装锁不安全。'
@@ -117,6 +128,8 @@ release_stage= release_stage_inode=
 committed=0 rollback_needed=0 rollback_failed=0
 new_container= old_container= old_name= old_policy= old_running=0 backup_name=
 old_policy_changed=0
+old_container_identity= old_install_id= existing_unit_inode= existing_current_inode=
+existing_state= existing_enabled= existing_container= existing_policy=
 unit_created=0 unit_enabled=0 old_enabled=0 old_active=0 current_changed=0 old_target= program_started=0
 backup_record= backup_record_inode=
 managed_published=0 managed_inode=
@@ -140,6 +153,42 @@ ours() {
     actual=$(container_identity "$1") || return 1
     [[ $actual == "$1|$site_sha|$node_id|rust-v1|absent" ]] &&
         [[ $("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.install-id"}}' "$1") == "${transaction##*/}" ]]
+}
+expected_unit() {
+    builtin printf '%s\n' \
+        '[Unit]' 'Description=JZ Rust node' 'After=network-online.target' 'Wants=network-online.target' \
+        '[Service]' 'Type=simple' 'User=root' 'Group=root' 'UMask=0077' \
+        "ExecStart=$node_dir/current/jz-node run --config $config" \
+        "Environment=SSL_CERT_FILE=$node_dir/current/ca-certificates.crt" \
+        'Restart=on-failure' 'RestartSec=3' 'KillSignal=SIGTERM' 'TimeoutStopSec=45' \
+        'NoNewPrivileges=yes' 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' \
+        'ProtectSystem=strict' 'ProtectHome=yes' 'PrivateTmp=yes' \
+        'RuntimeDirectory=jznode-rust' 'RuntimeDirectoryMode=0700' 'RuntimeDirectoryPreserve=yes' \
+        'ReadWritePaths=/run/jznode-rust' 'StandardOutput=journal' 'StandardError=journal' \
+        '[Install]' 'WantedBy=multi-user.target'
+}
+program_identity_matches() {
+    safe_file "$unit_path" && [[ $(inode "$unit_path") == "$existing_unit_inode" ]] &&
+        cmp -s "$unit_path" <(expected_unit) &&
+        [[ $(systemctl show --property=FragmentPath --value "$unit") == "$unit_path" &&
+           -z $(systemctl show --property=DropInPaths --value "$unit") ]]
+}
+old_container_matches() {
+    [[ $(container_identity "$old_container") == "$old_container_identity" &&
+       $("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.install-id"}}' "$old_container") == "$old_install_id" ]]
+}
+read_program_state() {
+    local state pid enabled_code=0
+    state=$(systemctl show --property=ActiveState --value "$unit") || return 1
+    pid=$(systemctl show --property=MainPID --value "$unit") || return 1
+    case $state in
+        active) [[ $pid =~ ^[1-9][0-9]*$ && $(systemctl show --property=SubState --value "$unit") == running ]] || return 1 ;;
+        inactive|failed) [[ $pid == 0 ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+    existing_state=$state
+    if systemctl is-enabled --quiet "$unit"; then existing_enabled=1
+    else enabled_code=$?; [[ $enabled_code == 1 ]] || return 1; existing_enabled=0; fi
 }
 restore_current() {
     [[ $current_changed == 1 ]] || return 0
@@ -171,6 +220,7 @@ rollback() {
             "${docker_cmd[@]}" rm "$new_container" >/dev/null || return 1
         fi
         if [[ -n $old_container && $old_policy_changed == 1 ]]; then
+            [[ -z $update_existing ]] || old_container_matches || return 1
             local current_name
             current_name=$("${docker_cmd[@]}" container inspect --format '{{.Name}}' "$old_container") || return 1
             if [[ $current_name == "/$backup_name" ]]; then
@@ -184,6 +234,14 @@ rollback() {
         fi
     else
         if [[ $unit_created == 0 && -f $unit_path && ! -L $unit_path && $unit_path -ef $transaction/unit ]]; then unit_created=1; fi
+        [[ -z $update_existing ]] || program_identity_matches || return 1
+        if [[ -n $update_existing && $current_changed == 1 ]]; then
+            [[ -L $node_dir/current ]] || return 1
+            [[ ( $(inode "$node_dir/current") == "$current_stage_inode" &&
+                 $(readlink -- "$node_dir/current") == "releases/$binary_sha" ) ||
+               ( $(inode "$node_dir/current") == "$existing_current_inode" &&
+                 $(readlink -- "$node_dir/current") == "$old_target" ) ]] || return 1
+        fi
         if [[ $program_started == 1 ]]; then systemctl stop "$unit" >/dev/null || return 1; fi
         restore_current || return 1
         if [[ $unit_enabled == 1 && $old_enabled == 0 ]]; then systemctl disable "$unit" >/dev/null || return 1; fi
@@ -206,7 +264,8 @@ rollback() {
 }
 finish() {
     local code=$?
-    trap - EXIT INT TERM
+    trap - EXIT
+    trap '' INT TERM
     set +e
     if [[ $committed == 0 ]]; then
         rollback || rollback_failed=1
@@ -235,6 +294,11 @@ read_identity() {
     valid_id "${identity_lines[0]}" && [[ ${identity_lines[1]} =~ ^[0-9a-f]{64}$ ]] || fail '身份输出无效。'
     node_id=${identity_lines[0]}; site_sha=${identity_lines[1]}
 }
+if [[ -n $update_existing ]]; then
+    private_dir "$base/$requested_id" && private_file "$base/$requested_id/managed" || fail '已有管理身份不安全或缺失。'
+    managed_digest=$(sha256sum -- "$base/$requested_id/managed")
+    [[ ${managed_digest%% *} == "$update_existing" ]] || fail '节点管理身份自列举后已变化，拒绝更新。'
+fi
 if [[ -z $requested_id ]]; then
     make_private "$transaction/input" || fail '临时配置目录创建失败。'
     "$bundle/jz-node" configure --config "$transaction/input/config.json" ${configure_args[@]+"${configure_args[@]}"} >/dev/null || fail '配置输入无效。'
@@ -260,6 +324,9 @@ if present "$managed"; then
     private_file "$managed" || fail '管理身份文件不安全。'
     mapfile -t managed_lines < "$managed"
     [[ ${#managed_lines[@]} == 5 && ${managed_lines[0]} == jznode-rust-managed-v1 && ${managed_lines[1]} == "$node_id" && ${managed_lines[2]} == "$site_sha" && ${managed_lines[4]} =~ ^[0-9a-f]{64}$ ]] || fail '已有节点身份不匹配。'
+    if [[ -n $update_existing ]]; then
+        cmp -s "$managed" <(builtin printf '%s\n' "${managed_lines[@]}") || fail '管理身份文件格式无效。'
+    fi
     [[ ${managed_lines[3]} == "$mode" ]] || fail '节点已由另一种部署模式管理。'
     private_file "$config" || fail '已有配置文件不安全。'
     config_digest=$(sha256sum -- "$config")
@@ -281,27 +348,17 @@ fi
 config_inode=$(inode "$config")
 config_digest=$(sha256sum -- "$config")
 config_sha=${config_digest%% *}
-dns_config=$config_dir/DNS.toml
-if present "$dns_config"; then
-    private_file "$dns_config" || fail 'DNS 配置文件权限不安全。'
-fi
-timeout --kill-after=1s 5s "$bundle/jz-node" dns-init --config "$config" </dev/null >/dev/null || fail 'DNS 配置初始化或校验失败，未切换实例。'
-private_file "$dns_config" || fail 'DNS 配置文件权限不安全。'
-dns_inode=$(inode "$dns_config")
-dns_digest=$(sha256sum -- "$dns_config")
-dns_sha=${dns_digest%% *}
-verify_dns_snapshot() {
+verify_managed_snapshot() {
+    [[ -n $update_existing ]] || return 0
     local current_digest
-    private_file "$dns_config" && [[ $(inode "$dns_config") == "$dns_inode" ]] || fail 'DNS 配置文件发生变化，未提交安装。'
-    current_digest=$(sha256sum -- "$dns_config")
-    [[ ${current_digest%% *} == "$dns_sha" ]] || fail 'DNS 配置文件发生变化，未提交安装。'
+    private_file "$managed" || fail '管理身份文件发生变化。'
+    current_digest=$(sha256sum -- "$managed")
+    [[ ${current_digest%% *} == "$update_existing" ]] || fail '管理身份文件发生变化。'
+    private_file "$config" && [[ $(inode "$config") == "$config_inode" ]] || fail '配置文件发生变化。'
+    current_digest=$(sha256sum -- "$config")
+    [[ ${current_digest%% *} == "$config_sha" ]] || fail '配置文件发生变化。'
 }
-SSL_CERT_FILE="$bundle/ca-certificates.crt" timeout --kill-after=2s 20s "$bundle/jz-node" check --config "$config" </dev/null >/dev/null || fail '远端只读预检失败，未切换实例。'
-[[ $(inode "$config") == "$config_inode" ]] || fail '配置文件发生变化。'
-config_digest=$(sha256sum -- "$config")
-[[ ${config_digest%% *} == "$config_sha" ]] || fail '配置文件发生变化。'
-verify_dns_snapshot
-
+verify_managed_snapshot
 docker_available=0
 if command -v docker >/dev/null; then
     unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH BUILDX_BUILDER
@@ -354,6 +411,95 @@ if present /run/jznode-rust; then
     fi
 fi
 
+if [[ -n $update_existing ]]; then
+    marked_uninstalled=0
+    if present "$config_dir/uninstalled"; then
+        private_file "$config_dir/uninstalled" || fail '卸载记录不安全。'
+        mapfile -t uninstalled_lines < "$config_dir/uninstalled"
+        [[ ${#uninstalled_lines[@]} == 4 && ${uninstalled_lines[0]} == srnodes-uninstalled-v1 &&
+           ${uninstalled_lines[1]} == "$node_id" && ${uninstalled_lines[2]} == "$mode" &&
+           ${uninstalled_lines[3]} == "$config_sha" ]] || fail '卸载记录身份不匹配。'
+        cmp -s "$config_dir/uninstalled" <(builtin printf '%s\n' "${uninstalled_lines[@]}") || fail '卸载记录格式无效。'
+        marked_uninstalled=1
+    fi
+    if [[ $mode == program ]]; then
+        command -v systemctl >/dev/null || fail '程序部署需要 systemd。'
+        node_dir=/opt/jznode-rust/nodes/$node_id
+        if ! present "$unit_path" && ! present "$node_dir/current"; then
+            [[ $marked_uninstalled == 1 ]] || fail '已有程序后台缺失，拒绝重新安装。'
+            systemctl cat "$unit" >/dev/null 2>&1 && fail '同名服务仍然存在，拒绝跳过。'
+            [[ -z $(systemctl show --property=FragmentPath --value "$unit") &&
+               -z $(systemctl show --property=DropInPaths --value "$unit") &&
+               $(systemctl show --property=ActiveState --value "$unit") == inactive &&
+               $(systemctl show --property=MainPID --value "$unit") == 0 ]] || fail '服务后台未确认消失，拒绝跳过。'
+            creation_skipped=1
+            note '节点已卸载，已跳过批量更新。'
+            exit 20
+        fi
+        private_dir "$node_dir" && private_dir "$node_dir/releases" && safe_file "$unit_path" || fail '已有程序后台不安全或缺失。'
+        [[ -L $node_dir/current && $(stat -c '%u' -- "$node_dir/current") == 0 ]] || fail '已有程序链接不受管理。'
+        old_target=$(readlink -- "$node_dir/current")
+        [[ $old_target =~ ^releases/([0-9a-f]{64})$ ]] || fail '已有程序链接无效。'
+        old_binary_sha=${BASH_REMATCH[1]}
+        private_dir "$node_dir/$old_target" && safe_file "$node_dir/$old_target/jz-node" &&
+            [[ -x $node_dir/$old_target/jz-node ]] && private_file "$node_dir/$old_target/ca-certificates.crt" || fail '已有程序版本不安全。'
+        old_binary_digest=$(sha256sum -- "$node_dir/$old_target/jz-node")
+        [[ ${old_binary_digest%% *} == "$old_binary_sha" ]] || fail '已有程序摘要不匹配。'
+        existing_unit_inode=$(inode "$unit_path")
+        existing_current_inode=$(inode "$node_dir/current")
+        program_identity_matches || fail '已有服务定义不受管理或已修改。'
+        read_program_state || fail '已有服务状态不允许安全更新。'
+        [[ $existing_state != active ]] || old_active=1
+        old_enabled=$existing_enabled
+    else
+        if ! container_exists "$old_name"; then
+            [[ $marked_uninstalled == 1 ]] || fail '已有容器后台缺失，拒绝重新安装。'
+            creation_skipped=1
+            note '节点已卸载，已跳过批量更新。'
+            exit 20
+        fi
+        identity_value=$(container_identity "$old_name") || fail '已有容器身份读取失败。'
+        IFS='|' read -r existing_container existing_site existing_node existing_runtime existing_traffic extra <<< "$identity_value"
+        [[ $existing_container =~ ^[0-9a-f]{64}$ &&
+           $identity_value == "$existing_container|$site_sha|$node_id|rust-v1|absent" && -z $extra &&
+           $("${docker_cmd[@]}" container inspect --format '{{.Name}}' "$existing_container") == "/$old_name" ]] || fail '已有容器身份不匹配，未停止。'
+        existing_state=$("${docker_cmd[@]}" container inspect --format '{{.State.Status}}' "$existing_container") || fail '已有容器状态读取失败。'
+        [[ $existing_state == running || $existing_state == exited || $existing_state == created ]] || fail '已有容器状态不允许安全更新。'
+        existing_policy=$("${docker_cmd[@]}" container inspect --format '{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}|{{.HostConfig.AutoRemove}}' "$existing_container") || fail '已有容器重启策略读取失败。'
+        IFS='|' read -r policy_name policy_count auto_remove extra <<< "$existing_policy"
+        [[ $existing_policy == "$policy_name|$policy_count|false" && $policy_count =~ ^[0-9]+$ && -z $extra ]] || fail '已有容器重启策略不受支持。'
+        case $policy_name in
+            no|always|unless-stopped) [[ $policy_count == 0 ]] || fail '已有容器重启策略不受支持。' ;;
+            on-failure) ;;
+            *) fail '已有容器重启策略不受支持。' ;;
+        esac
+        old_container_identity=$identity_value
+        old_install_id=$("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.install-id"}}' "$existing_container") || fail '已有容器安装身份读取失败。'
+        [[ $old_install_id == .install.* && $old_install_id != *$'\n'* && $old_install_id != *'|'* ]] || fail '已有容器安装身份无效。'
+    fi
+fi
+
+dns_config=$config_dir/DNS.toml
+if present "$dns_config"; then
+    private_file "$dns_config" || fail 'DNS 配置文件权限不安全。'
+fi
+timeout --kill-after=1s 5s "$bundle/jz-node" dns-init --config "$config" </dev/null >/dev/null || fail 'DNS 配置初始化或校验失败，未切换实例。'
+private_file "$dns_config" || fail 'DNS 配置文件权限不安全。'
+dns_inode=$(inode "$dns_config")
+dns_digest=$(sha256sum -- "$dns_config")
+dns_sha=${dns_digest%% *}
+verify_dns_snapshot() {
+    local current_digest
+    private_file "$dns_config" && [[ $(inode "$dns_config") == "$dns_inode" ]] || fail 'DNS 配置文件发生变化，未提交安装。'
+    current_digest=$(sha256sum -- "$dns_config")
+    [[ ${current_digest%% *} == "$dns_sha" ]] || fail 'DNS 配置文件发生变化，未提交安装。'
+}
+SSL_CERT_FILE="$bundle/ca-certificates.crt" timeout --kill-after=2s 20s "$bundle/jz-node" check --config "$config" </dev/null >/dev/null || fail '远端只读预检失败，未切换实例。'
+[[ $(inode "$config") == "$config_inode" ]] || fail '配置文件发生变化。'
+config_digest=$(sha256sum -- "$config")
+[[ ${config_digest%% *} == "$config_sha" ]] || fail '配置文件发生变化。'
+verify_dns_snapshot
+
 wait_healthy() {
     local deadline=$((SECONDS + 35)) remaining budget
     while (( SECONDS < deadline )); do
@@ -400,36 +546,38 @@ if [[ $mode == program ]]; then
         old_target=$(readlink -- "$node_dir/current")
         [[ $old_target =~ ^releases/[0-9a-f]{64}$ ]] && private_dir "$node_dir/$old_target" && safe_file "$node_dir/$old_target/jz-node" && private_file "$node_dir/$old_target/ca-certificates.crt" || fail '已有程序链接无效。'
     fi
-    builtin printf '%s\n' \
-        '[Unit]' 'Description=JZ Rust node' 'After=network-online.target' 'Wants=network-online.target' \
-        '[Service]' 'Type=simple' 'User=root' 'Group=root' 'UMask=0077' \
-        "ExecStart=$node_dir/current/jz-node run --config $config" \
-        "Environment=SSL_CERT_FILE=$node_dir/current/ca-certificates.crt" \
-        'Restart=on-failure' 'RestartSec=3' 'KillSignal=SIGTERM' 'TimeoutStopSec=45' \
-        'NoNewPrivileges=yes' 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' \
-        'ProtectSystem=strict' 'ProtectHome=yes' 'PrivateTmp=yes' \
-        'RuntimeDirectory=jznode-rust' 'RuntimeDirectoryMode=0700' 'RuntimeDirectoryPreserve=yes' \
-        'ReadWritePaths=/run/jznode-rust' 'StandardOutput=journal' 'StandardError=journal' \
-        '[Install]' 'WantedBy=multi-user.target' > "$transaction/unit"
+    expected_unit > "$transaction/unit"
     if present "$unit_path"; then
         [[ $managed_exists == 1 && -n $old_target ]] && safe_file "$unit_path" && cmp -s "$unit_path" "$transaction/unit" || fail '已有服务定义不受管理或已修改。'
         [[ $(systemctl show --property=FragmentPath --value "$unit") == "$unit_path" && -z $(systemctl show --property=DropInPaths --value "$unit") ]] || fail '服务包含未管理的覆盖定义。'
-        if systemctl is-enabled --quiet "$unit"; then old_enabled=1; fi
-        if systemctl is-active --quiet "$unit"; then old_active=1; fi
-        if [[ $old_target == "releases/$binary_sha" && $old_active == 1 && $old_enabled == 1 ]] &&
-            timeout --kill-after=1s 3s "$node_dir/current/jz-node" health --config "$config" </dev/null >/dev/null; then
+        if [[ -n $update_existing ]]; then
+            program_identity_matches && [[ $(inode "$node_dir/current") == "$existing_current_inode" ]] || fail '已有程序身份在预检期间变化。'
+            initial_state=$existing_state
+            read_program_state && [[ $existing_state == "$initial_state" && $existing_enabled == "$old_enabled" ]] || fail '已有服务状态在预检期间变化。'
+        else
+            if systemctl is-enabled --quiet "$unit"; then old_enabled=1; fi
+            if systemctl is-active --quiet "$unit"; then old_active=1; fi
+        fi
+        if [[ $old_target == "releases/$binary_sha" ]] &&
+            { [[ -n $update_existing && $old_active == 0 ]] ||
+              { [[ $old_active == 1 && ( $old_enabled == 1 || -n $update_existing ) ]] &&
+                timeout --kill-after=1s 3s "$node_dir/current/jz-node" health --config "$config" </dev/null >/dev/null; }; }; then
+            verify_managed_snapshot
             verify_dns_snapshot
             committed=1
-            note '相同版本已安装，节点健康检查已通过。'
+            if [[ -n $update_existing && $old_active == 0 ]]; then note '相同版本已安装，节点保持停止状态。'
+            else note '相同版本已安装，节点健康检查已通过。'; fi
             exit 0
         fi
     else
+        [[ -z $update_existing ]] || fail '已有服务定义缺失，拒绝重新安装。'
         systemctl cat "$unit" >/dev/null 2>&1 && fail '已有同名服务不受管理。'
         [[ -z $old_target ]] || fail '已有程序缺少服务定义。'
         rollback_needed=1
         ln -T -- "$transaction/unit" "$unit_path" || fail '服务定义发布失败。'
         unit_created=1
     fi
+    verify_managed_snapshot
     verify_dns_snapshot
     rollback_needed=1
     current_stage=$node_dir/.current-${transaction##*/}
@@ -439,11 +587,20 @@ if [[ $mode == program ]]; then
     mv -Tf -- "$current_stage" "$node_dir/current"
     systemctl daemon-reload >/dev/null
     [[ $(systemctl show --property=FragmentPath --value "$unit") == "$unit_path" && -z $(systemctl show --property=DropInPaths --value "$unit") ]] || fail '服务包含未管理的覆盖定义。'
-    program_started=1
-    systemctl restart "$unit" >/dev/null || fail '程序启动失败。'
-    wait_healthy || fail '程序健康检查超时。'
-    unit_enabled=1
-    systemctl enable "$unit" >/dev/null || fail '服务自启动设置失败。'
+    if [[ -z $update_existing || $old_active == 1 ]]; then
+        [[ -z $update_existing ]] || program_identity_matches || fail '服务身份发生变化，拒绝启动。'
+        program_started=1
+        systemctl restart "$unit" >/dev/null || fail '程序启动失败。'
+        wait_healthy || fail '程序健康检查超时。'
+    fi
+    if [[ -z $update_existing ]]; then
+        unit_enabled=1
+        systemctl enable "$unit" >/dev/null || fail '服务自启动设置失败。'
+    else
+        program_identity_matches && read_program_state && [[ $existing_enabled == "$old_enabled" ]] || fail '服务状态复核失败。'
+        if [[ $old_active == 1 ]]; then [[ $existing_state == active ]] || fail '服务未保持运行状态。'
+        else [[ $existing_state == inactive || $existing_state == failed ]] || fail '服务未保持停止状态。'; fi
+    fi
 else
     make_private "$transaction/context" || fail '构建目录创建失败。'
     cp -- "$bundle/jz-node" "$bundle/ca-certificates.crt" "$bundle/Dockerfile" "$transaction/context/"
@@ -457,15 +614,24 @@ else
         [[ $old_state == running || $old_state == exited || $old_state == created ]] || fail '已有容器状态不允许安全迁移。'
         IFS='|' read -r policy_name policy_count auto_remove < <("${docker_cmd[@]}" container inspect --format '{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}|{{.HostConfig.AutoRemove}}' "$old_container")
         [[ $auto_remove == false && $policy_count =~ ^[0-9]+$ ]] || fail '已有容器重启策略不受支持。'
+        if [[ -n $update_existing ]]; then
+            [[ $old_container == "$existing_container" && $old_state == "$existing_state" &&
+               "$policy_name|$policy_count|$auto_remove" == "$existing_policy" &&
+               $("${docker_cmd[@]}" container inspect --format '{{.Name}}' "$old_container") == "/$old_name" ]] &&
+                old_container_matches || fail '已有容器身份或状态在预检期间变化。'
+        fi
         if [[ $old_runtime == rust-v1 && $old_traffic == absent ]]; then
             [[ $managed_exists == 1 ]] || fail '已有 Rust 容器缺少管理身份。'
-            if [[ $old_state == running && $policy_name == unless-stopped && $("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.binary-sha256"}}' "$old_container") == "$binary_sha" &&
+            if [[ ( -n $update_existing || ( $old_state == running && $policy_name == unless-stopped ) ) && $("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.binary-sha256"}}' "$old_container") == "$binary_sha" &&
                 $("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.ca-sha256"}}' "$old_container") == "${expected[ca-certificates.crt]}" ]] &&
                 docker_dns_mount_matches "$old_container" &&
-                timeout --kill-after=1s 3s "${docker_cmd[@]}" exec "$old_container" /usr/local/bin/jz-node health --config /etc/jznode-rust/config.json </dev/null >/dev/null; then
+                { [[ -n $update_existing && $old_state != running ]] ||
+                  timeout --kill-after=1s 3s "${docker_cmd[@]}" exec "$old_container" /usr/local/bin/jz-node health --config /etc/jznode-rust/config.json </dev/null >/dev/null; }; then
+                verify_managed_snapshot
                 verify_dns_snapshot
                 committed=1
-                note '相同版本已安装，节点健康检查已通过。'
+                if [[ $old_state != running ]]; then note '相同版本已安装，节点保持停止状态。'
+                else note '相同版本已安装，节点健康检查已通过。'; fi
                 exit 0
             fi
         elif [[ $old_runtime == absent && $old_traffic == plain-v1 ]]; then
@@ -482,16 +648,22 @@ else
         backup_name=$old_name-backup-${transaction##*.}
         container_exists "$backup_name" && fail '备份容器名称已存在。'
         builtin printf '%s\n' jznode-rust-backup-v1 "$node_id" "$site_sha" "$old_container" "$old_name" "$backup_name" "$old_policy" "$old_running" > "$transaction/backup"
+        verify_managed_snapshot
         verify_dns_snapshot
         rollback_needed=1
         old_policy_changed=1
         "${docker_cmd[@]}" update --restart=no "$old_container" >/dev/null || fail '旧容器重启策略更新失败。'
-        "${docker_cmd[@]}" stop --time 45 "$old_container" >/dev/null || fail '旧容器停止失败。'
+        if [[ -z $update_existing || $old_running == 1 ]]; then
+            "${docker_cmd[@]}" stop --time 45 "$old_container" >/dev/null || fail '旧容器停止失败。'
+        fi
         "${docker_cmd[@]}" rename "$old_container" "$backup_name" >/dev/null || fail '旧容器备份失败。'
     else
+        [[ -z $update_existing ]] || fail '已有容器后台缺失，拒绝重新安装。'
         verify_dns_snapshot
         rollback_needed=1
     fi
+    new_policy=unless-stopped
+    [[ -z $update_existing ]] || new_policy=$old_policy
     "${docker_cmd[@]}" create --cidfile "$transaction/new-container" --name "$old_name" \
         --network host --read-only --cap-drop ALL --cap-add NET_BIND_SERVICE \
         --security-opt no-new-privileges=true \
@@ -499,7 +671,7 @@ else
         --mount "type=bind,source=$config,target=/etc/jznode-rust/config.json,readonly" \
         --mount "type=bind,source=$dns_config,target=/etc/jznode-rust/DNS.toml,readonly" \
         --log-driver json-file --log-opt max-size=10m --log-opt max-file=1 \
-        --restart unless-stopped --stop-timeout 45 \
+        --restart "$new_policy" --stop-timeout 45 \
         --label "io.jznode.site-sha256=$site_sha" --label "io.jznode.node-id=$node_id" \
         --label io.jznode.runtime=rust-v1 --label "io.jznode.binary-sha256=$binary_sha" \
         --label "io.jznode.ca-sha256=${expected[ca-certificates.crt]}" \
@@ -509,8 +681,16 @@ else
     [[ $new_container =~ ^[0-9a-f]{64}$ ]] && ours "$new_container" || fail '新容器身份验证失败。'
     docker_dns_mount_matches "$new_container" || fail '新容器 DNS 配置挂载验证失败。'
     verify_dns_snapshot
-    "${docker_cmd[@]}" start "$new_container" >/dev/null || fail 'Rust 容器启动失败。'
-    wait_healthy || fail 'Rust 容器健康检查超时。'
+    if [[ -z $update_existing || $old_running == 1 ]]; then
+        "${docker_cmd[@]}" start "$new_container" >/dev/null || fail 'Rust 容器启动失败。'
+        wait_healthy || fail 'Rust 容器健康检查超时。'
+    fi
+    if [[ -n $update_existing ]]; then
+        ours "$new_container" && [[ $("${docker_cmd[@]}" container inspect --format '{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}|{{.HostConfig.AutoRemove}}' "$new_container") == "$existing_policy" ]] || fail '新容器重启策略复核失败。'
+        new_state=$("${docker_cmd[@]}" container inspect --format '{{.State.Status}}' "$new_container")
+        if [[ $old_running == 1 ]]; then [[ $new_state == running ]] || fail '容器未保持运行状态。'
+        else [[ $new_state == created ]] || fail '容器未保持停止状态。'; fi
+    fi
     if [[ -n $old_container ]]; then
         make_private "$config_dir/backups" || fail '备份记录目录不安全。'
         backup_record=$config_dir/backups/$backup_name
@@ -519,6 +699,7 @@ else
         rm -- "$transaction/backup"
     fi
 fi
+verify_managed_snapshot
 verify_dns_snapshot
 if [[ $managed_exists == 0 ]]; then
     builtin printf '%s\n' jznode-rust-managed-v1 "$node_id" "$site_sha" "$mode" "$config_sha" > "$transaction/managed"
@@ -528,4 +709,6 @@ if [[ $managed_exists == 0 ]]; then
     rm -- "$transaction/managed"
 fi
 committed=1
-note '安装完成，节点健康检查已通过。'
+if [[ -n $update_existing && ( ( $mode == program && $old_active == 0 ) || ( $mode == docker && $old_running == 0 ) ) ]]; then
+    note '更新完成，节点保持停止状态。'
+else note '安装完成，节点健康检查已通过。'; fi
