@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 mod diagnostics;
 mod manager;
 mod reports;
+mod tcp_diagnostic;
 pub use manager::ListenerManager;
 
 pub type DriverFuture = Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'static>>;
@@ -272,6 +273,9 @@ pub async fn run(
             }
         }),
     );
+    // Register before any health-ready publication. Diagnostic control never
+    // changes the normal health protocol or the proxy cancellation token.
+    let mut tcp_signals = tcp_diagnostic::Signals::register();
     let mut state = RuntimeState {
         registry: AccountRegistry::new()?,
         manager: ListenerManager::new(driver),
@@ -337,6 +341,20 @@ pub async fn run(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
+                action = tcp_signals.recv() => {
+                    match action {
+                        tcp_diagnostic::Action::Start => {
+                            tcp_diagnostic::flush(&services.tcp_diagnostics);
+                            services.tcp_diagnostics.start();
+                        },
+                        tcp_diagnostic::Action::Stop => services.tcp_diagnostics.stop(),
+                        tcp_diagnostic::Action::Disabled => {
+                            services.tcp_diagnostics.stop();
+                            tcp_diagnostic::disabled();
+                        },
+                    }
+                    tcp_diagnostic::flush(&services.tcp_diagnostics);
+                },
                 result = &mut health_task => { result.map_err(|_| DaemonError::HealthTask)??; return Err(DaemonError::HealthTask); },
                 Some(result) = reports.join_next(), if !reports.is_empty() => { result.map_err(|_| DaemonError::ListenerTask)??; },
                 Some(result) = fetches.join_next(), if !fetches.is_empty() => {
@@ -344,6 +362,7 @@ pub async fn run(
                     if !cancel.is_cancelled() { state.apply(&config, &services, fetched).await?; }
                 },
                 _ = health_ticks.tick() => {
+                    tcp_diagnostic::flush(&services.tcp_diagnostics);
                     state.manager.check_tasks()?;
                     health.update(HealthSnapshot {
                         ready: state.last_sync.is_some(), listeners:state.manager.len(),users:state.registry.accounts().len(),config_revision:state.revision,
@@ -383,6 +402,8 @@ pub async fn run(
     // A completed drain includes the final cancellation/connection outcomes.
     // Emit the remaining buckets even if no later connection produces an event.
     state.manager.flush_diagnostics();
+    services.tcp_diagnostics.shutdown();
+    tcp_diagnostic::flush(&services.tcp_diagnostics);
     for summary in services.connect_diagnostics.take() {
         eprintln!("{summary}");
     }

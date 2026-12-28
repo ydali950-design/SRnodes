@@ -3,6 +3,7 @@
 mod connect;
 mod queue;
 mod tcp;
+mod tcp_diagnostic;
 mod udp;
 
 use std::future::Future;
@@ -160,32 +161,39 @@ pub async fn run_connection(
     located(ConnectionStage::TcpSetup, async { context.record_alive() }).await?;
     match initial.header.connect_type {
         ConnectType::Tcp => {
-            let target = located(
-                ConnectionStage::TargetConnect,
-                context.guard(while_writing(
-                    connect::target(&context, &initial.header),
-                    &mut output,
-                    &mut client_write,
-                    Some(&context),
-                )),
-            )
-            .await?;
-            located(
-                ConnectionStage::TcpRelay,
-                context.guard(tcp::drive(
-                    &mut codec,
-                    client_read,
-                    client_write,
-                    target,
-                    output,
-                    tcp::ClientInput {
-                        payload: initial.payload,
-                        buffer: initial.wire,
-                    },
-                    &context,
-                )),
-            )
-            .await
+            let trace = context.services.tcp_diagnostics.begin();
+            let result = async {
+                let target = located(
+                    ConnectionStage::TargetConnect,
+                    context.guard(while_writing(
+                        connect::target(&context, &initial.header),
+                        &mut output,
+                        &mut client_write,
+                        Some(&context),
+                    )),
+                )
+                .await?;
+                located(
+                    ConnectionStage::TcpRelay,
+                    context.guard(tcp::drive(
+                        &mut codec,
+                        client_read,
+                        client_write,
+                        target,
+                        output,
+                        tcp::ClientInput {
+                            payload: initial.payload,
+                            buffer: initial.wire,
+                        },
+                        &context,
+                        trace.probe(),
+                    )),
+                )
+                .await
+            }
+            .await;
+            trace.finish(&result);
+            result
         }
         ConnectType::UdpOverTcp => {
             drop(initial.wire);

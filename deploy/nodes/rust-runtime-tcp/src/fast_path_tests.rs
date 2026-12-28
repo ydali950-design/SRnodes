@@ -114,6 +114,7 @@ async fn unlimited_upload_reuses_the_handshake_allocation_and_keeps_exact_bytes(
                             buffer: initial.wire,
                         },
                         &session,
+                        jz_runtime_transport::TcpProbe::default(),
                     ))
                     .await;
                 (result, codec.reads)
@@ -286,6 +287,7 @@ async fn unlimited_read_still_rejects_changed_identity_before_any_write_or_charg
                         buffer: vec![0; STREAM_BUFFER],
                     },
                     &session,
+                    jz_runtime_transport::TcpProbe::default(),
                 ))
                 .await
         });
@@ -357,6 +359,7 @@ async fn unlimited_decode_cannot_forward_after_account_or_listener_revocation() 
                             buffer: vec![0; STREAM_BUFFER],
                         },
                         &session,
+                        jz_runtime_transport::TcpProbe::default(),
                     ))
                     .await
             });

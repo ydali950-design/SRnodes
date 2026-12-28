@@ -19,10 +19,12 @@ use tokio_util::task::TaskTracker;
 mod address_memory;
 mod connect_diagnostic;
 mod diagnostic;
+mod tcp_diagnostic;
 mod udp_diagnostic;
 pub use address_memory::TcpAddressHistory;
 pub use connect_diagnostic::{ConnectAttemptOutcome, ConnectAttemptSummary, ConnectDiagnostics};
 pub use diagnostic::{ConnectionOutcome, ConnectionStage};
+pub use tcp_diagnostic::{TcpDiagnostics, TcpProbe, TcpTrace, TcpWriteSide};
 pub use udp_diagnostic::{UdpDiagnostics, UdpOutcome, UdpReason, UdpStage, UdpSummary};
 
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -113,6 +115,7 @@ pub struct Services {
     tcp_address_memory: address_memory::TcpAddressMemory,
     pub connect_diagnostics: ConnectDiagnostics,
     pub udp_diagnostics: UdpDiagnostics,
+    pub tcp_diagnostics: TcpDiagnostics,
     /// Unauthenticated forwarding metadata; the daemon applies the node mode.
     pub proxy_protocol: ProxyProtocolMode,
     pub resolver: DnsResolver,
@@ -138,6 +141,7 @@ impl Services {
             tcp_address_memory: address_memory::TcpAddressMemory::default(),
             connect_diagnostics: ConnectDiagnostics::default(),
             udp_diagnostics: UdpDiagnostics::default(),
+            tcp_diagnostics: TcpDiagnostics::default(),
             proxy_protocol: ProxyProtocolMode::Off,
             resolver,
             events: EventBook::default(),

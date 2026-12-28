@@ -1,7 +1,7 @@
 use super::*;
 use jz_node_relay::TcpUpload;
 use jz_runtime_session::{MAX_ENCODED_OUTPUT, MAX_PLAINTEXT_OUTPUT};
-use jz_runtime_transport::TCP_IDLE_TIMEOUT;
+use jz_runtime_transport::{TcpProbe, TcpWriteSide, TCP_IDLE_TIMEOUT};
 
 pub(super) struct ClientInput {
     pub payload: Vec<u8>,
@@ -12,15 +12,20 @@ pub(super) struct ClientInput {
 pub(super) async fn drive<C: Codec>(
     codec: &mut C,
     mut client_read: OwnedReadHalf,
-    mut client_write: TcpDownload,
+    client_write: TcpDownload,
     target: TcpStream,
     mut output: Queue,
     input: ClientInput,
     context: &SessionContext,
+    probe: TcpProbe,
 ) -> Result<(), TransportError> {
     let (mut target_read, target_write) = target.into_split();
     let mut target_write = TcpUpload::unauthenticated(target_write);
     target_write.bind_authenticated(&context.account)?;
+    let mut target_write =
+        tcp_diagnostic::Writer::new(target_write, probe.clone(), TcpWriteSide::Target);
+    let mut client_write =
+        tcp_diagnostic::Writer::new(client_write, probe.clone(), TcpWriteSide::Client);
     let mut upload = Queue::default();
     upload.push(input.payload, false)?;
     let mut client_buffer = input.buffer;
@@ -45,11 +50,18 @@ pub(super) async fn drive<C: Codec>(
         }
         let shutdown_upload = client_eof && upload_rate.is_none();
         let shutdown_download = target_eof && download_rate.is_none() && controls.is_empty();
+        probe.flow(
+            upload.remaining(),
+            output.remaining(),
+            !client_eof && !upload.room_for(MAX_PLAINTEXT_OUTPUT),
+            !target_eof && (!controls.is_empty() || !output.room_for_target(MAX_ENCODED_OUTPUT)),
+        );
         let activity = tokio::select! {
             _ = &mut idle => return Err(TransportError::Timeout.at(ConnectionStage::TcpIdle, last_activity.elapsed())),
             result = client_read.read(&mut client_buffer), if !client_eof && upload_rate.is_none()
                 && upload.room_for(MAX_PLAINTEXT_OUTPUT) => {
                 let size = result?;
+                probe.client_read(size);
                 if size == 0 {
                     codec.finish()?;
                     client_eof = true;
@@ -61,7 +73,7 @@ pub(super) async fn drive<C: Codec>(
                 }
                 size > 0
             }
-            result = pending_block(&mut upload_rate), if upload_rate.is_some() => {
+            result = tcp_diagnostic::rate(&mut upload_rate, &probe, true), if upload_rate.is_some() => {
                 let bytes = result?;
                 upload_rate = None;
                 receive_upload(codec, &bytes, &mut upload, &mut output,
@@ -74,12 +86,13 @@ pub(super) async fn drive<C: Codec>(
             result = target_read.read(&mut target_buffer), if !target_eof && download_rate.is_none()
                 && controls.is_empty() && output.room_for_target(MAX_ENCODED_OUTPUT) => {
                 let size = result?;
+                probe.target_read(size);
                 if size == 0 { target_eof = true; }
                 else if unlimited_download { encode_download(codec, &target_buffer[..size], &mut output, context)?; }
                 else { download_rate = Some(rate_block(context, target_buffer[..size].to_vec(), false)); }
                 size > 0
             }
-            result = pending_block(&mut download_rate), if download_rate.is_some()
+            result = tcp_diagnostic::rate(&mut download_rate, &probe, false), if download_rate.is_some()
                 && controls.is_empty() && output.room_for_target(MAX_ENCODED_OUTPUT) => {
                 let bytes = result?;
                 download_rate = None;

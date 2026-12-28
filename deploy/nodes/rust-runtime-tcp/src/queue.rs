@@ -38,6 +38,9 @@ impl Queue {
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
     }
+    pub fn remaining(&self) -> usize {
+        self.allocated - self.blocks.front().map_or(0, |block| block.offset)
+    }
     pub fn push(&mut self, bytes: Vec<u8>, target: bool) -> Result<(), TransportError> {
         if bytes.is_empty() {
             return Ok(());

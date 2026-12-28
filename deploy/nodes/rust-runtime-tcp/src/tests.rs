@@ -118,7 +118,8 @@ fn pump(
         let (read, write) = client.into_split();
         let mut write = TcpDownload::handshake(write);
         write.bind_authenticated(&context.account)?;
-        context
+        let trace = context.services.tcp_diagnostics.begin();
+        let result = context
             .guard(tcp::drive(
                 &mut Plain,
                 read,
@@ -130,8 +131,11 @@ fn pump(
                     buffer: vec![0; STREAM_BUFFER],
                 },
                 &context,
+                trace.probe(),
             ))
-            .await
+            .await;
+        trace.finish(&result);
+        result
     })
 }
 
@@ -179,6 +183,7 @@ fn queues_and_initial_parser_enforce_limits() {
 async fn tcp_upload_half_close_preserves_target_response_and_exact_counters() {
     bounded(async {
         let (_registry, context) = setup();
+        context.services.tcp_diagnostics.start();
         let (mut client, relay_client) = pair().await;
         let (relay_target, mut target) = pair().await;
         let task = pump(
@@ -204,6 +209,16 @@ async fn tcp_upload_half_close_preserves_target_response_and_exact_counters() {
         let counters = context.user.meter.snapshot().unwrap();
         assert_eq!(counters.u, 12);
         assert_eq!(counters.d, 15);
+        let lines = context.services.tcp_diagnostics.take();
+        let line = lines
+            .iter()
+            .find(|line| line.starts_with("event=tcp_session "))
+            .unwrap();
+        assert!(line.contains("phase=end reason=completed "));
+        assert!(line.contains("client_eof=1 target_eof=1 "));
+        // Initial plaintext was already consumed by the handshake. It belongs
+        // to target writes, not to the relay's client read byte counter.
+        assert!(line.contains("client_read_bytes=4 target_write_bytes=12 "));
     })
     .await;
 }
@@ -283,6 +298,7 @@ async fn target_half_close_discards_only_sendback_and_keeps_same_decode_upload()
                         buffer: vec![0; STREAM_BUFFER],
                     },
                     &session,
+                    jz_runtime_transport::TcpProbe::default(),
                 ))
                 .await
         });
@@ -363,6 +379,48 @@ async fn account_and_listener_cancellation_interrupt_idle_socket_reads() {
                 Err(error) if matches!(error.root_cause(), TransportError::Cancelled)
             ));
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn diagnostic_owner_records_outer_guard_cancellation_after_bidirectional_io() {
+    bounded(async {
+        let (_registry, context) = setup();
+        context.services.tcp_diagnostics.start();
+        let (mut client, relay_client) = pair().await;
+        let (relay_target, mut target) = pair().await;
+        let task = pump(relay_client, relay_target, context.clone(), Vec::new());
+        client.write_all(b"hello").await.unwrap();
+        let mut upload = [0; 5];
+        target.read_exact(&mut upload).await.unwrap();
+        assert_eq!(&upload, b"hello");
+        target.write_all(b"welcome").await.unwrap();
+        let mut download = [0; 7];
+        client.read_exact(&mut download).await.unwrap();
+        assert_eq!(&download, b"welcome");
+        context.view.cancel.cancel();
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(TransportError::Cancelled)
+        ));
+        let lines = context.services.tcp_diagnostics.take();
+        let sessions: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("event=tcp_session "))
+            .collect();
+        assert_eq!(sessions.len(), 1);
+        let line = sessions[0];
+        assert!(line.contains("phase=end reason=cancelled "));
+        for field in [
+            "client_read_bytes=5 ",
+            "target_write_bytes=5 ",
+            "target_read_bytes=7 ",
+            "client_write_bytes=7 ",
+        ] {
+            assert!(line.contains(field), "missing fixed metric {field}");
+        }
+        assert!(line.contains("client_eof=0 target_eof=0 "));
     })
     .await;
 }

@@ -16,7 +16,7 @@ jz-runtime-transport = { path = "../rust-runtime-transport" }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
