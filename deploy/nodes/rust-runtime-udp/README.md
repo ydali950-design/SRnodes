@@ -142,5 +142,7 @@ Compiling this test source does not establish runtime acceptance. The main task
 owns remote execution and full native/UDP-over-TCP deployment interoperability.
 
 Existing delayed-completion, concurrent cleanup, natural-expiration/reopen and
-concurrent native-peer accounting coverage remains in place. The changed UDP
-suite requires a fresh remote run before this implementation is accepted.
+concurrent native-peer accounting coverage remains in place. Remote acceptance
+subsequently passed the 54-check UDP suite and both 38-check IPv4/IPv6 loopback
+selection matrices. See the v0.1.7 record in the repository's VALIDATION.md;
+loopback results do not establish public-network IPv6 reachability.
