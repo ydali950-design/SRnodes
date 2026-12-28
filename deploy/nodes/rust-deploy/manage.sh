@@ -486,7 +486,7 @@ uninstall_manager() (
 # contents or credentials are copied into it. Missing objects are accepted only
 # when resuming this exact receipt; replaced objects are never deleted.
 purge_files() {
-    purge_execute 60s python3 - "$1" "$2" <<'PY'
+    purge_execute 60s python3 -I - "$1" "$2" <<'PY'
 import hashlib, json, os, re, stat, sys
 from pathlib import Path
 
@@ -695,7 +695,7 @@ purge_all() {
         exit "$code"
     }
     trap finish_purge EXIT
-    local purge_active=$registry/purge-active purge_owner_pid=$BASHPID purge_owner_start
+    local purge_active=$registry/purge-active command_complete=$registry/purge-command-complete purge_owner_pid=$BASHPID purge_owner_start
     local -a owner_fields=()
     IFS= read -r value < "/proc/$purge_owner_pid/stat" || fail '无法读取卸载进程身份。'
     value=${value##*) }
@@ -720,19 +720,34 @@ purge_all() {
         fi
         private_file "$command_dir/cancel"
     }
+    cleanup_finished_command() {
+        local path
+        local -a command_record=()
+        private_dir "$command_complete" || return 1
+        shopt -s nullglob dotglob
+        for path in "$command_complete"/*; do
+            case ${path##*/} in ready|go|cancel|done) private_file "$path" || return 1 ;; *) return 1 ;; esac
+        done
+        if present "$purge_active"; then
+            private_file "$purge_active" || return 1
+            mapfile -t command_record < "$purge_active" || return 1
+            [[ ${#command_record[@]} == 2 && ${command_record[0]} =~ ^\.purge-command\.[a-zA-Z0-9]{8}$ &&
+               ${command_record[1]} == "$(inode "$command_complete")" ]] || return 1
+            rm -- "$purge_active" || return 1
+        fi
+        for path in ready go cancel done; do
+            if present "$command_complete/$path"; then rm -- "$command_complete/$path" || return 1; fi
+        done
+        rmdir -- "$command_complete"
+    }
     cleanup_command() {
-        local command_dir path
+        local command_dir
+        if present "$command_complete"; then cleanup_finished_command || return 1; fi
         present "$purge_active" || return 0
         command_directory || return 1
         private_file "$command_dir/done" || return 1
-        for path in "$command_dir"/*; do
-            case ${path##*/} in ready|go|cancel|done) private_file "$path" || return 1 ;; *) return 1 ;; esac
-        done
-        rm -- "$purge_active" || return 1
-        for path in ready go cancel done; do
-            if present "$command_dir/$path"; then rm -- "$command_dir/$path" || return 1; fi
-        done
-        rmdir -- "$command_dir"
+        mv -T -- "$command_dir" "$command_complete" || return 1
+        cleanup_finished_command
     }
     cancel_purge() {
         local result=$1 command_dir deadline
@@ -755,12 +770,12 @@ purge_all() {
     }
     trap 'cancel_purge 130' INT
     trap 'cancel_purge 143' TERM
-    if present "$purge_active"; then
+    if present "$purge_active" || present "$command_complete"; then
         cleanup_command || fail '存在尚未完成的卸载子进程记录，未开始新操作。'
     fi
     purge_execute() {
-        local command_dir command_inode command_pid result command_deadline
-        local -a ready=()
+        local command_dir command_inode command_pid result command_deadline command_stat command_budget=$1 cancel_deadline=0
+        local -a ready=() command_fields=()
         purge_launching=1
         command_dir=$(mktemp -d "$registry/.purge-command.XXXXXXXX") || fail '卸载子进程目录创建失败。'
         command_inode=$(inode "$command_dir") || fail '卸载子进程目录身份读取失败。'
@@ -770,7 +785,7 @@ purge_all() {
         if (( purge_cancelled != 0 )); then mark_command_cancelled || fail '取消记录写入失败。'; fi
         # FD4 preserves a Python file-operation script supplied on stdin. The
         # supervisor code itself uses stdin; ordinary backend calls use /dev/null.
-        python3 - "$command_dir" "$purge_owner_pid" "$purge_owner_start" "$@" 4<&0 <<'SUPERVISOR' &
+        python3 -I - "$command_dir" "$purge_owner_pid" "$purge_owner_start" "$@" 4<&0 <<'SUPERVISOR' &
 import json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 
@@ -866,6 +881,9 @@ try:
 except BaseException:
     try: terminate_group()
     except BaseException: pass
+    if child is None or group_cleaned:
+        try: publish('done', '1\n')
+        except BaseException: pass
     # A missing done receipt means cleanup was not proven. The parent keeps
     # the active record rather than claiming cancellation succeeded.
     sys.exit(1)
@@ -881,18 +899,32 @@ SUPERVISOR
         [[ ${#ready[@]} == 2 && ${ready[0]} == "$command_pid" && ${ready[1]} =~ ^[0-9]+$ ]] || fail '卸载子进程握手身份无效。'
         if (( purge_cancelled != 0 )); then mark_command_cancelled || fail '取消记录写入失败。'
         else (set -o noclobber; : > "$command_dir/go") || fail '卸载子进程放行失败。'; fi
-        if wait "$command_pid"; then result=0; else result=$?; fi
-        # wait may be interrupted by a catchable signal; cancellation is a
-        # control-file request, and the supervisor proves completion via done.
-        if (( purge_cancelled != 0 )); then
-            command_deadline=$((SECONDS + 7))
-            while ! private_file "$command_dir/done"; do
-                (( SECONDS < command_deadline )) || fail '卸载子进程取消尚未完成。'
-                sleep 0.02
-            done
-            wait "$command_pid" 2>/dev/null || :
-            result=$purge_cancelled
-        fi
+        [[ $command_budget =~ ^[1-9][0-9]*s$ ]] || fail '卸载命令超时配置无效。'
+        command_deadline=$((SECONDS + ${command_budget%s} + 8))
+        while ! private_file "$command_dir/done"; do
+            if (( purge_cancelled != 0 && cancel_deadline == 0 )); then cancel_deadline=$((SECONDS + 7)); fi
+            if (( cancel_deadline != 0 )); then (( SECONDS < cancel_deadline )) || fail '卸载子进程取消未在期限内确认。'; fi
+            (( SECONDS < command_deadline )) || fail '卸载子进程未在期限内提供清理证明。'
+            if ! IFS= read -r command_stat < "/proc/$command_pid/stat"; then fail '卸载子进程已退出，但清理状态未确认。'; fi
+            command_stat=${command_stat##*) }
+            read -r -a command_fields <<< "$command_stat"
+            [[ ${#command_fields[@]} -gt 19 && ${command_fields[19]} == "${ready[1]}" && ${command_fields[0]} != Z ]] || fail '卸载子进程已结束，但清理状态未确认。'
+            sleep 0.02
+        done
+        result=$(cat -- "$command_dir/done") || fail '卸载子进程结果读取失败。'
+        [[ $result =~ ^[0-9]{1,3}$ ]] && (( 10#$result <= 255 )) || fail '卸载子进程结果无效。'
+        # Completion is published only after process-group cleanup. Also wait
+        # for the exact supervisor identity to exit before reaping the child.
+        command_deadline=$((SECONDS + 2))
+        while IFS= read -r command_stat < "/proc/$command_pid/stat"; do
+            command_stat=${command_stat##*) }
+            read -r -a command_fields <<< "$command_stat"
+            [[ ${#command_fields[@]} -gt 19 && ${command_fields[19]} == "${ready[1]}" && ${command_fields[0]} != Z ]] || break
+            (( SECONDS < command_deadline )) || fail '卸载监督进程尚未退出。'
+            sleep 0.01
+        done
+        wait "$command_pid" 2>/dev/null || :
+        if (( purge_cancelled != 0 )); then result=$purge_cancelled; fi
         cleanup_command || fail '卸载子进程清理未确认，已保留记录。'
         purge_launching=0
         (( purge_cancelled == 0 )) || exit "$purge_cancelled"
