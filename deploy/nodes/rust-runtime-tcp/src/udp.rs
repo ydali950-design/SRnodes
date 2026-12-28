@@ -1,7 +1,7 @@
 use super::*;
 use jz_node_config::header::{HeaderError, UdpDatagram, MAX_DECODE_BUFFER};
 use jz_runtime_session::{MAX_ENCODED_OUTPUT, MAX_PLAINTEXT_OUTPUT};
-use jz_runtime_transport::{DatagramChannel, TCP_IDLE_TIMEOUT};
+use jz_runtime_transport::{DatagramChannel, UdpOutcome, UdpReason, UdpStage, TCP_IDLE_TIMEOUT};
 use tokio::io::AsyncWriteExt;
 
 pub(super) async fn drive<C: Codec>(
@@ -29,13 +29,34 @@ pub(super) async fn drive<C: Codec>(
         controls.flush(&mut output)?;
         if request.is_none() {
             request = next_frame(&mut frames)?;
+            if let Some(packet) = &request {
+                context.services.udp_diagnostics.record(
+                    UdpStage::Authenticated,
+                    UdpOutcome::Accepted,
+                    UdpReason::None,
+                    1,
+                    packet.payload.len() as u64,
+                );
+            }
         }
         if input_finished && request.is_none() && !frames.is_empty() {
             return Err(TransportError::Header);
         }
         if channel.is_none() && request.is_some() {
             context.ensure_active()?;
-            channel = Some(factory.open(context.clone())?);
+            channel = Some(factory.open(context.clone()).map_err(|error| {
+                let reason = UdpReason::from_error(&error);
+                context.services.udp_diagnostics.record(
+                    UdpStage::SessionQueue,
+                    reason.discarded(),
+                    reason,
+                    1,
+                    request
+                        .as_ref()
+                        .map_or(0, |packet| packet.payload.len() as u64),
+                );
+                error
+            })?);
             requests_closed = false;
         }
         // A factory's60s idle session is shorter than the TCP carrier lifetime.
@@ -111,8 +132,14 @@ pub(super) async fn drive<C: Codec>(
                             // A valid target datagram can exceed the carrier's
                             // u16 frame length after its source header is added.
                             // Drop only this response, before throttle or billing.
-                            Err(HeaderError::Limit) => false,
-                            Err(_) => return Err(TransportError::Header),
+                            Err(HeaderError::Limit) => {
+                                context.services.udp_diagnostics.record(UdpStage::CarrierEncode, UdpOutcome::Dropped, UdpReason::FrameTooLarge, 1, response.payload.len() as u64);
+                                false
+                            },
+                            Err(_) => {
+                                context.services.udp_diagnostics.record(UdpStage::CarrierEncode, UdpOutcome::Dropped, UdpReason::Header, 1, response.payload.len() as u64);
+                                return Err(TransportError::Header);
+                            },
                         }
                     }
                 }
@@ -127,7 +154,10 @@ pub(super) async fn drive<C: Codec>(
                 false
             }
             result = output.write(&mut client_write, Some(&context.account)), if !output.is_empty() => {
-                result?;
+                let size = result?;
+                // A stream write may cover only part of an encoded frame. Do
+                // not invent a successful UDP packet count from a short write.
+                context.services.udp_diagnostics.record(UdpStage::CarrierWrite, UdpOutcome::Accepted, UdpReason::None, 0, size as u64);
                 true
             }
         };

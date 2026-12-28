@@ -5,10 +5,13 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::time::Duration;
 
+use crate::record;
 use jz_node_config::header::TargetHeader;
-use jz_node_relay::UdpUpload;
+use jz_node_relay::{UdpSendErrorOrigin, UdpUpload};
 use jz_runtime_net::{RuntimeNetError, TcpLookup};
-use jz_runtime_transport::{SessionContext, TransportError, CONNECT_TIMEOUT};
+use jz_runtime_transport::{
+    SessionContext, TransportError, UdpOutcome, UdpReason, UdpStage, CONNECT_TIMEOUT,
+};
 use tokio::net::UdpSocket;
 use tokio::time::{timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
@@ -42,16 +45,34 @@ pub(super) async fn first(
     payload: &[u8],
     cancel: &CancellationToken,
     started: Instant,
+    sent: &mut bool,
 ) -> Result<(UdpUpload, SocketAddr), TransportError> {
     ensure_active(session, cancel)?;
-    let lookup = session.services.resolver.ordered_lookup(
-        &header.address,
-        header.port,
-        &session.view.cancel,
-    )?;
-    schedule(session, lookup, payload, cancel, started, |address| {
-        Box::pin(UdpSocket::bind(address))
-    })
+    let lookup = session
+        .services
+        .resolver
+        .ordered_lookup(&header.address, header.port, &session.view.cancel)
+        .map_err(|error| {
+            let error = TransportError::from(error);
+            record(
+                session,
+                UdpStage::TargetLookup,
+                UdpOutcome::Error,
+                UdpReason::from_error(&error),
+                0,
+                0,
+            );
+            error
+        })?;
+    schedule_observed(
+        session,
+        lookup,
+        payload,
+        cancel,
+        started,
+        |address| Box::pin(UdpSocket::bind(address)),
+        sent,
+    )
     .await
 }
 
@@ -101,13 +122,27 @@ impl BindFailure {
     }
 }
 
+#[cfg(test)]
 async fn schedule<'a>(
+    session: &SessionContext,
+    lookup: impl AddressLookup,
+    payload: &[u8],
+    cancel: &CancellationToken,
+    started: Instant,
+    bind: impl FnMut(SocketAddr) -> Bind<'a>,
+) -> Result<(UdpUpload, SocketAddr), TransportError> {
+    schedule_observed(session, lookup, payload, cancel, started, bind, &mut false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn schedule_observed<'a>(
     session: &SessionContext,
     mut lookup: impl AddressLookup,
     payload: &[u8],
     cancel: &CancellationToken,
     started: Instant,
     mut bind: impl FnMut(SocketAddr) -> Bind<'a>,
+    sent_first: &mut bool,
 ) -> Result<(UdpUpload, SocketAddr), TransportError> {
     let deadline = started + CONNECT_TIMEOUT;
     let preferred_deadline = started + FAMILY_BUDGET;
@@ -142,9 +177,25 @@ async fn schedule<'a>(
             Ok(Some(Err(RuntimeNetError::Cancelled))) => return Err(TransportError::Cancelled),
             Ok(Some(Err(error))) => {
                 last = error.into();
+                record(
+                    session,
+                    UdpStage::TargetLookup,
+                    UdpOutcome::Error,
+                    UdpReason::from_error(&last),
+                    0,
+                    0,
+                );
                 continue;
             }
             Err(_) => {
+                record(
+                    session,
+                    UdpStage::TargetLookup,
+                    UdpOutcome::Error,
+                    UdpReason::Timeout,
+                    0,
+                    0,
+                );
                 last = TransportError::Timeout;
                 continue;
             }
@@ -157,6 +208,14 @@ async fn schedule<'a>(
                 break;
             }
             if !session.allow_udp_target(target)? {
+                record(
+                    session,
+                    UdpStage::TargetAttempt,
+                    UdpOutcome::Error,
+                    UdpReason::Policy,
+                    0,
+                    0,
+                );
                 last = TransportError::Policy;
                 continue;
             }
@@ -170,6 +229,14 @@ async fn schedule<'a>(
             let socket = match bound {
                 Ok(Ok(socket)) => socket,
                 Ok(Err(error)) => {
+                    record(
+                        session,
+                        UdpStage::TargetBind,
+                        UdpOutcome::Error,
+                        UdpReason::Io(error.kind()),
+                        0,
+                        0,
+                    );
                     let failure = BindFailure::from_bind(error);
                     if !failure.can_retry_target {
                         return Err(failure.error.into());
@@ -178,12 +245,30 @@ async fn schedule<'a>(
                     continue;
                 }
                 // A timeout is not one of the explicitly allowed bind errors.
-                Err(_) => return Err(TransportError::Timeout),
+                Err(_) => {
+                    record(
+                        session,
+                        UdpStage::TargetBind,
+                        UdpOutcome::Error,
+                        UdpReason::Timeout,
+                        0,
+                        0,
+                    );
+                    return Err(TransportError::Timeout);
+                }
             };
             if Instant::now() >= family_deadline {
                 return Err(TransportError::Timeout);
             }
             if !session.allow_udp_target(target)? {
+                record(
+                    session,
+                    UdpStage::TargetAttempt,
+                    UdpOutcome::Error,
+                    UdpReason::Policy,
+                    0,
+                    0,
+                );
                 last = TransportError::Policy;
                 continue;
             }
@@ -192,6 +277,43 @@ async fn schedule<'a>(
             ensure_active(session, cancel)?;
             let sent =
                 timeout_at(family_deadline, upload.send_to_classified(payload, target)).await;
+            match &sent {
+                Ok(Ok(size)) => {
+                    *sent_first = true;
+                    record(
+                        session,
+                        UdpStage::TargetSend,
+                        UdpOutcome::Accepted,
+                        UdpReason::None,
+                        1,
+                        *size,
+                    );
+                }
+                Ok(Err(error)) => {
+                    let stage = match error.origin() {
+                        UdpSendErrorOrigin::SocketSend => UdpStage::TargetAttempt,
+                        UdpSendErrorOrigin::SocketReadiness => UdpStage::TargetReadiness,
+                        UdpSendErrorOrigin::AccountOrState => UdpStage::TargetAccount,
+                        UdpSendErrorOrigin::WriteResult => UdpStage::TargetWriteResult,
+                    };
+                    record(
+                        session,
+                        stage,
+                        UdpOutcome::Error,
+                        UdpReason::Io(error.kind()),
+                        0,
+                        0,
+                    );
+                }
+                Err(_) => record(
+                    session,
+                    UdpStage::TargetAttempt,
+                    UdpOutcome::Error,
+                    UdpReason::Timeout,
+                    0,
+                    0,
+                ),
+            }
             ensure_active(session, cancel)?;
             match sent {
                 Ok(Ok(_)) => {

@@ -357,6 +357,9 @@ pub async fn run(
                     for summary in services.connect_diagnostics.take() {
                         eprintln!("{summary}");
                     }
+                    for summary in services.udp_diagnostics.take() {
+                        eprintln!("{summary}");
+                    }
                 },
                 _ = updates.tick(), if fetches.is_empty() => {
                     fetches.spawn(fetch(api.clone(), cancel.clone()));
@@ -381,6 +384,9 @@ pub async fn run(
     // Emit the remaining buckets even if no later connection produces an event.
     state.manager.flush_diagnostics();
     for summary in services.connect_diagnostics.take() {
+        eprintln!("{summary}");
+    }
+    for summary in services.udp_diagnostics.take() {
         eprintln!("{summary}");
     }
     while fetches.join_next().await.is_some() {}

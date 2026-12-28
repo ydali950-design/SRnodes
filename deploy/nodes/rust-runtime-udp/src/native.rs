@@ -8,20 +8,26 @@ use jz_node_config::header::{
 };
 use jz_runtime_transport::{
     DatagramChannel, DatagramFactory, ListenerView, Services, SessionContext, TransportError,
-    DATAGRAM_QUEUE, UDP_IDLE_TIMEOUT,
+    UdpOutcome, UdpReason, UdpStage, DATAGRAM_QUEUE, UDP_IDLE_TIMEOUT,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::{guarded, UdpFactory};
+use crate::{discard_queue, guarded, record, UdpFactory};
 
 struct Packet {
     session: SessionContext,
     plaintext: Vec<u8>,
     header: TargetHeader,
     header_size: usize,
+}
+
+impl Packet {
+    fn payload_len(&self) -> usize {
+        self.plaintext.len() - self.header_size
+    }
 }
 
 struct Peer {
@@ -98,10 +104,17 @@ pub async fn run_listener(
             received = socket.recv_from(&mut buffer) => {
                 let (length, transport_peer) = match received {
                     Ok(result) => result,
-                    Err(error) => break Err(error.into()),
+                    Err(error) => {
+                        services.udp_diagnostics.record(UdpStage::NativeReceive, UdpOutcome::Error, UdpReason::Io(error.kind()), 0, 0);
+                        break Err(error.into());
+                    },
                 };
+                services.udp_diagnostics.record(UdpStage::NativeReceive, UdpOutcome::Observed, UdpReason::None, 1, length as u64);
                 let view = views.borrow().clone();
-                if view.cancel.is_cancelled() { continue }
+                if view.cancel.is_cancelled() {
+                    services.udp_diagnostics.record(UdpStage::NativeReceive, UdpOutcome::Cancelled, UdpReason::Cancelled, 1, length as u64);
+                    continue;
+                }
                 let parsed = match services.proxy_protocol {
                     jz_runtime_transport::ProxyProtocolMode::Off => Ok((transport_peer, &buffer[..length])),
                     jz_runtime_transport::ProxyProtocolMode::Auto =>
@@ -111,19 +124,31 @@ pub async fn run_listener(
                 };
                 let (source_peer, wire) = match parsed {
                     Ok(value) => value,
-                    Err(_) => continue,
+                    Err(_) => {
+                        services.udp_diagnostics.record(UdpStage::NativeProxy, UdpOutcome::Dropped, UdpReason::ProxyInvalid, 1, length as u64);
+                        continue;
+                    },
                 };
                 let peer = (transport_peer, source_peer);
                 let mut packet = match decode(view.clone(), services.clone(), source_peer, wire) {
                     Ok(packet) => packet,
-                    Err(_) => continue,
+                    Err(error) => {
+                        let reason = UdpReason::from_error(&error);
+                        services.udp_diagnostics.record(UdpStage::NativeDecode, reason.discarded(), reason, 1, wire.len() as u64);
+                        continue;
+                    },
                 };
+                record(&packet.session, UdpStage::Authenticated, UdpOutcome::Accepted, UdpReason::None, 1, packet.payload_len());
                 if let Some(entry) = peers.get(&peer) {
                     if entry.generation == view.security.generation() && !entry.requests.is_closed() {
                         // Full ingress queues drop this datagram without
                         // delaying reads for another peer or account.
                         match entry.requests.try_send(packet) {
-                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
+                            Ok(()) => continue,
+                            Err(mpsc::error::TrySendError::Full(packet)) => {
+                                record(&packet.session, UdpStage::NativeIngress, UdpOutcome::Dropped, UdpReason::QueueFull, 1, packet.payload_len());
+                                continue;
+                            },
                             Err(mpsc::error::TrySendError::Closed(unqueued)) => packet = unqueued,
                         }
                     }
@@ -132,7 +157,11 @@ pub async fn run_listener(
                 peers.remove(&peer);
                 let channel = match factory.open(packet.session.clone()) {
                     Ok(channel) => channel,
-                    Err(_) => continue,
+                    Err(error) => {
+                        let reason = UdpReason::from_error(&error);
+                        record(&packet.session, UdpStage::SessionQueue, reason.discarded(), reason, 1, packet.payload_len());
+                        continue;
+                    },
                 };
                 let (sender, receiver) = mpsc::channel(DATAGRAM_QUEUE);
                 let task_cancel = children.child_token();
@@ -152,11 +181,18 @@ pub async fn run_listener(
                 };
                 let task = services.tasks.track_future(view.tasks.track_future(task));
                 if view.cancel.is_cancelled() {
+                    record(&packet.session, UdpStage::NativeIngress, UdpOutcome::Cancelled, UdpReason::Cancelled, 1, packet.payload_len());
                     drop(task);
                     continue;
                 }
                 tasks.spawn(task);
-                let _ = sender.try_send(packet);
+                if let Err(error) = sender.try_send(packet) {
+                    let (packet, reason) = match error {
+                        mpsc::error::TrySendError::Full(packet) => (packet, UdpReason::QueueFull),
+                        mpsc::error::TrySendError::Closed(packet) => (packet, UdpReason::QueueClosed),
+                    };
+                    record(&packet.session, UdpStage::NativeIngress, reason.discarded(), reason, 1, packet.payload_len());
+                }
                 peers.insert(peer, Peer {
                     generation: view.security.generation(),
                     requests: sender,
@@ -215,16 +251,18 @@ async fn peer_worker(
     mut packets: mpsc::Receiver<Packet>,
     cancel: CancellationToken,
 ) {
-    loop {
+    let ended = loop {
         tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = session.view.cancel.cancelled() => break,
+            _ = cancel.cancelled() => break UdpReason::Cancelled,
+            _ = session.view.cancel.cancelled() => break UdpReason::Cancelled,
             packet = packets.recv() => {
-                let Some(mut packet) = packet else { break };
+                let Some(mut packet) = packet else { break UdpReason::QueueClosed };
                 // Every received packet carries the exact published immutable
                 // view used to authenticate it. Refresh never resets replay state.
-                if guarded(&packet.session, &cancel,
-                    packet.session.audit(&packet.plaintext)).await.is_err() {
+                if let Err(error) = guarded(&packet.session, &cancel,
+                    packet.session.audit(&packet.plaintext)).await {
+                    let reason = UdpReason::from_error(&error);
+                    record(&packet.session, UdpStage::NativeAudit, reason.discarded(), reason, 1, packet.payload_len());
                     continue;
                 }
                 if !same_account(&session, &packet.session) {
@@ -233,13 +271,25 @@ async fn peer_worker(
                     // its responses cannot be sent through the new account.
                     channel.cancel.cancel();
                     let drained = guarded(&packet.session, &cancel, async {
-                        while channel.responses.recv().await.is_some() {}
+                        while let Some(response) = channel.responses.recv().await {
+                            if let Ok(response) = response {
+                                record(&session, UdpStage::ResponseQueue, UdpOutcome::Cancelled, UdpReason::Cancelled, 1, response.payload.len());
+                            }
+                        }
                         Ok(())
                     }).await;
-                    if drained.is_err() { break }
+                    if let Err(error) = drained {
+                        let reason = UdpReason::from_error(&error);
+                        record(&packet.session, UdpStage::SessionQueue, reason.discarded(), reason, 1, packet.payload_len());
+                        break reason;
+                    }
                     channel = match factory.open(packet.session.clone()) {
                         Ok(channel) => channel,
-                        Err(_) => break,
+                        Err(error) => {
+                            let reason = UdpReason::from_error(&error);
+                            record(&packet.session, UdpStage::SessionQueue, reason.discarded(), reason, 1, packet.payload_len());
+                            break reason;
+                        },
                     };
                 }
                 session = packet.session;
@@ -248,36 +298,93 @@ async fn peer_worker(
                     header: packet.header,
                     payload: packet.plaintext,
                 };
-                if let Err(mpsc::error::TrySendError::Closed(_)) =
-                    channel.requests.try_send(datagram)
-                {
-                    break;
+                match channel.requests.try_send(datagram) {
+                    Ok(()) => {},
+                    Err(mpsc::error::TrySendError::Full(datagram)) => {
+                        record(&session, UdpStage::SessionQueue, UdpOutcome::Dropped, UdpReason::QueueFull, 1, datagram.payload.len());
+                    },
+                    Err(mpsc::error::TrySendError::Closed(datagram)) => {
+                        record(&session, UdpStage::SessionQueue, UdpOutcome::Dropped, UdpReason::QueueClosed, 1, datagram.payload.len());
+                        break UdpReason::QueueClosed;
+                    },
                 }
             },
             response = channel.responses.recv() => {
-                let Some(response) = response else { break };
-                let Ok(response) = response else { continue };
-                if session.ensure_active().is_err() { break }
+                let Some(response) = response else { break UdpReason::QueueClosed };
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        record(&session, UdpStage::ResponseQueue, UdpOutcome::Error, UdpReason::from_error(&error), 0, 0);
+                        continue;
+                    },
+                };
+                if let Err(error) = session.ensure_active() {
+                    let reason = UdpReason::from_error(&error);
+                    record(&session, UdpStage::ResponseQueue, reason.discarded(), reason, 1, response.payload.len());
+                    break reason;
+                }
                 let plain = match encode_udp_response(response.source, &response.payload) {
                     Ok(plain) => plain,
-                    Err(_) => continue,
+                    Err(_) => {
+                        record(&session, UdpStage::NativeEncode, UdpOutcome::Dropped, UdpReason::Encode, 1, response.payload.len());
+                        continue;
+                    },
                 };
                 let wire = match session.view.security.encode_udp(&plain) {
                     Ok(wire) => wire,
-                    Err(_) => continue,
+                    Err(_) => {
+                        record(&session, UdpStage::NativeEncode, UdpOutcome::Dropped, UdpReason::Encode, 1, response.payload.len());
+                        continue;
+                    },
                 };
                 // This is the only downstream accounting boundary for native
                 // UDP: exactly one full encoded response, even if send fails.
+                let mut wrote = false;
                 let sent = guarded(&session, &cancel, async {
-                    tokio::time::timeout(UDP_IDLE_TIMEOUT,
+                    let sent = tokio::time::timeout(UDP_IDLE_TIMEOUT,
                         session.account.send_encoded_datagram(&return_path.socket, &wire, return_path.transport_peer))
                         .await.map_err(|_| TransportError::Timeout)?
-                        .map_err(TransportError::from)
+                        .map_err(TransportError::from)?;
+                    wrote = true;
+                    record(&session, UdpStage::NativeSend, UdpOutcome::Accepted, UdpReason::None, 1, sent);
+                    Ok(sent)
                 }).await;
-                if matches!(sent, Err(TransportError::Cancelled)) { break }
+                if let Err(error) = &sent {
+                    let reason = UdpReason::from_error(error);
+                    record(&session, UdpStage::NativeSend, if wrote { reason.failed() } else { reason.discarded() }, reason, u64::from(!wrote), if wrote { 0 } else { wire.len() });
+                }
+                if matches!(sent, Err(TransportError::Cancelled)) { break UdpReason::Cancelled }
             },
         }
-    }
+    };
+    record(
+        &session,
+        UdpStage::NativePeerEnd,
+        ended.ended(),
+        ended,
+        0,
+        0,
+    );
+    discard_queue(
+        &session,
+        &mut packets,
+        UdpStage::NativeIngress,
+        ended,
+        Packet::payload_len,
+    );
     channel.cancel.cancel();
+    channel.responses.close();
+    while let Ok(response) = channel.responses.try_recv() {
+        if let Ok(response) = response {
+            record(
+                &session,
+                UdpStage::ResponseQueue,
+                ended.discarded(),
+                ended,
+                1,
+                response.payload.len(),
+            );
+        }
+    }
     // Closing the channel cancels the doubly tracked session and all targets.
 }

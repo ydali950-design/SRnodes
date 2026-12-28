@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::{diagnostic_lines, diagnostic_totals};
 use std::net::SocketAddr;
 
 fn key(address: SocketAddr) -> AssociationKey {
@@ -168,6 +169,11 @@ async fn pending_target_queue_and_slot_are_bounded_before_dns_worker_runs() {
     assert_eq!(associations.len(), 1);
     assert_eq!(tasks.len(), 1);
     assert_eq!(fixture.services.udp_slots.available_permits(), 0);
+    let lines = diagnostic_lines(&fixture);
+    assert_eq!(
+        diagnostic_totals(&lines, "target_queue", "dropped", Some("queue_full")),
+        (1, 6)
+    );
     cancel.cancel();
     while let Some(result) = tasks.join_next().await {
         remove_finished(&mut associations, result.unwrap());
@@ -175,6 +181,14 @@ async fn pending_target_queue_and_slot_are_bounded_before_dns_worker_runs() {
     assert!(associations.is_empty());
     assert_eq!(fixture.services.udp_slots.available_permits(), 1);
     assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().u, 0);
+    let lines = diagnostic_lines(&fixture);
+    let first = diagnostic_totals(&lines, "target_select", "cancelled", Some("cancelled"));
+    let queued = diagnostic_totals(&lines, "target_queue", "cancelled", Some("cancelled"));
+    assert_eq!(
+        (first.0 + queued.0, first.1 + queued.1),
+        (DATAGRAM_QUEUE as u128, (DATAGRAM_QUEUE * 6) as u128)
+    );
+    assert!(lines.iter().all(|line| !line.contains("outcome=dropped")));
     fixture.finish().await;
 }
 
@@ -244,6 +258,19 @@ async fn failed_established_send_drops_its_queue_without_migration_or_replay() {
     assert!(associations.is_empty());
     assert_eq!(fixture.services.udp_slots.available_permits(), 1);
     assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().u, 6);
+    let lines = diagnostic_lines(&fixture);
+    assert_eq!(
+        diagnostic_totals(&lines, "target_send", "accepted", Some("none")),
+        (1, 6)
+    );
+    assert_eq!(
+        diagnostic_totals(&lines, "target_send", "dropped", None),
+        (1, MAX_UDP_FRAME as u128)
+    );
+    assert_eq!(
+        diagnostic_totals(&lines, "target_queue", "dropped", None),
+        (1, b"queued-after-failure".len() as u128)
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(100), target.recv_from(&mut buffer))
             .await
@@ -291,5 +318,161 @@ async fn cancelled_dispatch_does_not_register_a_late_association() {
     assert!(fixture.view.tasks.is_empty());
     assert!(fixture.services.tasks.is_empty());
     assert_eq!(fixture.services.udp_slots.available_permits(), 1);
+    let lines = diagnostic_lines(&fixture);
+    assert_eq!(
+        diagnostic_totals(&lines, "target_queue", "cancelled", Some("cancelled")),
+        (1, 5)
+    );
+    assert!(lines.iter().all(|line| !line.contains("outcome=dropped")));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn failed_first_send_counts_one_drop_and_the_unprocessed_queue_separately() {
+    use crate::tests::Fixture;
+    use jz_node_config::header::ConnectType;
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+
+    let fixture = Fixture::new(false, 1);
+    let session = fixture.session(7);
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let children = cancel.child_token();
+    let (responses, _receiver) = mpsc::channel(DATAGRAM_QUEUE);
+    let (activity, _activity_rx) = watch::channel(Instant::now());
+    let mut associations = BTreeMap::new();
+    let mut tasks = JoinSet::new();
+    for payload in [vec![0x5a; MAX_UDP_FRAME], b"queued".to_vec()] {
+        route_request(
+            &session,
+            &cancel,
+            &children,
+            UdpDatagram {
+                header: TargetHeader {
+                    address: TargetAddress::Ip(address.ip()),
+                    port: address.port(),
+                    connect_type: ConnectType::Tcp,
+                },
+                payload,
+            },
+            &responses,
+            &activity,
+            &mut associations,
+            &mut tasks,
+        )
+        .unwrap();
+    }
+    let finished = tokio::time::timeout(Duration::from_secs(5), tasks.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    remove_finished(&mut associations, finished);
+    assert!(associations.is_empty());
+    let lines = diagnostic_lines(&fixture);
+    assert_eq!(
+        diagnostic_totals(&lines, "target_send", "accepted", None),
+        (0, 0)
+    );
+    assert_eq!(
+        diagnostic_totals(&lines, "target_select", "dropped", None),
+        (1, MAX_UDP_FRAME as u128)
+    );
+    assert_eq!(
+        diagnostic_totals(&lines, "target_attempt", "error", None),
+        (0, 0)
+    );
+    assert!(lines
+        .iter()
+        .any(|line| line.contains("stage=target_attempt outcome=error reason=io_")));
+    assert_eq!(
+        diagnostic_totals(&lines, "target_queue", "dropped", None),
+        (1, 6)
+    );
+    assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().u, 0);
+    let mut buffer = [0; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), target.recv_from(&mut buffer))
+            .await
+            .is_err()
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn full_response_queue_counts_one_datagram_without_ending_the_association() {
+    use crate::tests::Fixture;
+    use jz_node_config::header::ConnectType;
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+
+    let fixture = Fixture::new(false, 1);
+    let session = fixture.session(7);
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let children = cancel.child_token();
+    let (responses, mut receiver) = mpsc::channel(1);
+    let (activity, _activity_rx) = watch::channel(Instant::now());
+    let mut associations = BTreeMap::new();
+    let mut tasks = JoinSet::new();
+    route_request(
+        &session,
+        &cancel,
+        &children,
+        UdpDatagram {
+            header: TargetHeader {
+                address: TargetAddress::Ip(address.ip()),
+                port: address.port(),
+                connect_type: ConnectType::Tcp,
+            },
+            payload: b"query".to_vec(),
+        },
+        &responses,
+        &activity,
+        &mut associations,
+        &mut tasks,
+    )
+    .unwrap();
+    let mut buffer = [0; 64];
+    let (_, origin) = tokio::time::timeout(Duration::from_secs(5), target.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(responses
+        .try_send(Ok(DatagramResponse {
+            source: address,
+            payload: b"occupied".to_vec()
+        }))
+        .is_ok());
+    target.send_to(b"overflow", origin).await.unwrap();
+    let mut lines = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            lines.extend(diagnostic_lines(&fixture));
+            if diagnostic_totals(&lines, "response_queue", "dropped", Some("queue_full")) == (1, 8)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(receiver.recv().await.unwrap().unwrap().payload, b"occupied");
+    target.send_to(b"later", origin).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.payload, b"later");
+    assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().d, 0);
+    cancel.cancel();
+    while let Some(result) = tasks.join_next().await {
+        remove_finished(&mut associations, result.unwrap());
+    }
     fixture.finish().await;
 }

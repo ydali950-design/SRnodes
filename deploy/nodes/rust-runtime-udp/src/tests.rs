@@ -170,6 +170,40 @@ async fn no_packet(socket: &UdpSocket) {
     );
 }
 
+pub(crate) fn diagnostic_lines(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .services
+        .udp_diagnostics
+        .take()
+        .into_iter()
+        .map(|row| row.to_string())
+        .collect()
+}
+
+pub(crate) fn diagnostic_totals(
+    lines: &[String],
+    stage: &str,
+    outcome: &str,
+    reason: Option<&str>,
+) -> (u128, u128) {
+    lines.iter().fold((0, 0), |total, line| {
+        let fields: std::collections::BTreeMap<_, _> = line
+            .split_whitespace()
+            .map(|part| part.split_once('=').unwrap())
+            .collect();
+        if fields["stage"] != stage
+            || fields["outcome"] != outcome
+            || reason.is_some_and(|reason| fields["reason"] != reason)
+        {
+            return total;
+        }
+        (
+            total.0 + fields["packets"].parse::<u128>().unwrap(),
+            total.1 + fields["bytes"].parse::<u128>().unwrap(),
+        )
+    })
+}
+
 #[tokio::test]
 async fn factory_real_echo_bills_only_successful_target_upload() {
     let fixture = Fixture::new(false, 4);
@@ -192,6 +226,16 @@ async fn factory_real_echo_bills_only_successful_target_upload() {
     let events = fixture.services.events.capture().unwrap();
     assert_eq!(events.alive.len(), 1);
     assert_eq!(events.alive[0].user_id, 7);
+    let lines = diagnostic_lines(&fixture);
+    assert_eq!(
+        diagnostic_totals(&lines, "target_send", "accepted", Some("none")),
+        (1, 5)
+    );
+    assert_eq!(
+        diagnostic_totals(&lines, "target_receive", "observed", Some("none")),
+        (1, 9)
+    );
+    assert!(lines.iter().all(|line| !line.contains("outcome=dropped")));
     drop(channel);
     fixture.finish().await;
 }
@@ -212,6 +256,15 @@ async fn zero_length_udp_is_sent_and_returned_without_upload_charge() {
     assert!(response(&mut channel).await.payload.is_empty());
     assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().u, 0);
     assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().d, 0);
+    let lines = diagnostic_lines(&fixture);
+    assert_eq!(
+        diagnostic_totals(&lines, "target_send", "accepted", Some("none")),
+        (1, 0)
+    );
+    assert_eq!(
+        diagnostic_totals(&lines, "target_receive", "observed", Some("none")),
+        (1, 0)
+    );
     drop(channel);
     fixture.finish().await;
 }
@@ -237,6 +290,15 @@ async fn exact_target_source_filter_drops_other_port_without_downstream_billing(
     target.send_to(b"trusted", origin).await.unwrap();
     assert_eq!(response(&mut channel).await.payload, b"trusted");
     assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().d, 0);
+    let lines = diagnostic_lines(&fixture);
+    assert_eq!(
+        diagnostic_totals(&lines, "target_source", "dropped", Some("source_mismatch")),
+        (1, 8)
+    );
+    assert_eq!(
+        diagnostic_totals(&lines, "target_receive", "observed", Some("none")),
+        (1, 7)
+    );
     drop(channel);
     fixture.finish().await;
 }
@@ -750,6 +812,23 @@ async fn invalid_native_auth_padding_mode_and_zero_port_never_bill() {
     assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().d, 0);
     assert_eq!(fixture.services.udp_slots.available_permits(), 4);
     native.stop().await;
+    let lines = diagnostic_lines(&fixture);
+    assert_eq!(
+        diagnostic_totals(&lines, "native_receive", "observed", Some("none")).0,
+        4
+    );
+    assert_eq!(
+        diagnostic_totals(&lines, "native_decode", "dropped", None).0,
+        4
+    );
+    assert_eq!(
+        diagnostic_totals(&lines, "authenticated", "accepted", None),
+        (0, 0)
+    );
+    assert!(lines.iter().all(|line| line.contains("scope=node")
+        && !line.contains("user_id")
+        && !line.contains("127.0.0.1")
+        && !line.contains("fixture-password")));
     fixture.finish().await;
 }
 
