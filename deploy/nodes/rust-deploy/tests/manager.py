@@ -616,7 +616,7 @@ class Harness:
         self.check('menu_literal_tab_remains_invalid', '选项无效' in transcript)
         for choice, name in ((b'4\n', 'stop'), (b'5\n', 'restart'),
                              (b'11\n', 'uninstall_node'), (b'10\n', 'update'),
-                             (b'12\n', 'uninstall_manager')):
+                             (b'12\n', 'purge_all')):
             for answer, signal_name, expected in ((b'\x04', 'eof', 0), (b'\x03', 'ctrl_c', 130),
                                                   (None, 'parent_term', 143),
                                                   ('group_term', 'group_term', 143),
@@ -633,7 +633,7 @@ class Harness:
                            and self.state_value('901') == 'active' and self.state_value('902') == 'active'
                            and self.state_value('903') == 'running'
                            and not any(value in call for call in calls for value in
-                                       ('start', 'stop', 'restart', 'enable', 'disable', 'rename', 'curl', 'install')))
+                                       ('start', 'stop', 'restart', 'enable', 'disable', 'rename', 'rm', 'curl', 'install')))
 
     def run(self):
         self.setup()
@@ -673,7 +673,7 @@ class Harness:
             ('3', '启动节点'), ('4', '停止节点'), ('5', '重启节点'), ('6', '查看最近日志'),
             ('7', '新增独立程序节点'), ('8', '新增 Docker 节点'), ('9', '批量添加节点'),
             ('10', '更新程序'), ('11', '卸载当前节点（保留配置和日志）'),
-            ('12', '卸载 SR 管理命令（保留运行中的节点）'), ('0', '退出')])
+            ('12', '完整卸载所有节点和 SR'), ('0', '退出')])
         for name, environment in (('no_color', dict(self.env, NO_COLOR='1')),
                                   ('dumb_terminal', dict(self.env, TERM='dumb'))):
             transcript = self.menu([('请输入选项：', b'0\n')], env=environment)
@@ -880,7 +880,16 @@ class Harness:
         self.check('uninstalled_node_list', '已卸载，配置已保留' in self.execute(['列表']))
         self.execute(['卸载管理命令'], success=False)
         self.check('manager_uninstall_requires_confirmation', present(COMMAND))
-        self.menu([('请输入选项：', b'12\n'), ('[Y/n]（回车执行）：', b'\n')])
+        before_calls = len(self.calls.read_text().splitlines())
+        self.menu([('请输入选项：', b'12\n'), ('[Y/n]（回车执行）：', b'n\n'),
+                   ('请输入选项：', b'0\n')])
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
+        self.check('purge_menu_cancel_preserves_manager_and_nodes', present(COMMAND)
+                   and self.state_value('902') == 'active'
+                   and (CONFIG / '902/config.json').exists()
+                   and not any(value in call for call in calls for value in
+                               ('stop', 'disable', 'rename', 'rm', 'curl', 'install')))
+        self.execute(['卸载管理命令', '确认'])
         self.files.pop(COMMAND)
         self.check('manager_uninstall_preserves_nodes', not present(COMMAND) and not present(REGISTRY / 'managed')
                    and self.state_value('902') == 'active' and (CONFIG / '902/config.json').exists())
