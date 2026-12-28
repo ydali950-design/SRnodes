@@ -86,6 +86,15 @@ flock() {
     fi
     command flock "$@"
 }
+mv() {
+    command mv "$@" || return $?
+    if [[ ${SRNODES_TEST_UPDATE_REGISTER_HOLD-} == 1 && $# == 4 &&
+          $1 == -Tf && $2 == -- && $4 == /usr/local/bin/SR ]]; then
+        # Pause after publication without replacing the real registration traps.
+        python3 "$SRNODES_TEST_RECORDER" --register-probe "$BASHPID"
+        builtin printf '%s\n' unexpected > "${SRNODES_TEST_UPDATE_PROBE%.json}.continued"
+    fi
+}
 curl() {
     local argument limit destination url file duration api=0
     local -a expected=(--disable --fail --silent --show-error --location
@@ -152,7 +161,7 @@ curl() {
         cp -- "$SRNODES_TEST_ARCHIVE" "$destination"
     fi
 }
-export -f curl gh flock
+export -f curl gh flock mv
 exec /bin/bash "$@"
 '''
 
@@ -161,6 +170,9 @@ set +x
 set -eu
 if [[ $# == 1 && $1 == --supports-update-existing ]]; then
     [[ ${SRNODES_TEST_FAILURE-} != unsupported_update ]] || exit 1
+    if [[ ${SRNODES_TEST_UPDATE_CAPABILITY_HOLD-} == 1 ]]; then
+        exec python3 "$SRNODES_TEST_RECORDER" --capability-probe
+    fi
     printf '%s\\n' srnodes-update-existing-v1
     if [[ ${SRNODES_TEST_FAILURE-} == malformed_capability ]]; then printf '\\n'; fi
     exit 0
@@ -169,6 +181,30 @@ exec python3 "$SRNODES_TEST_RECORDER" "$@"
 '''
 
 RECORDER = '''import fcntl,hashlib,json,os,pathlib,signal,sys,time
+def process_identity(pid):
+    fields=(pathlib.Path('/proc')/str(pid)/'stat').read_text().split(') ',1)[1].split()
+    return {'pid':pid,'starttime':fields[19]}
+if sys.argv[1:]==['--capability-probe']:
+    probe=pathlib.Path(os.environ['SRNODES_TEST_UPDATE_PROBE'])
+    probe.write_text(json.dumps(process_identity(os.getpid())))
+    def cancelled(*_):
+        probe.with_suffix('.cancelled').write_text('capability-stopped')
+        print('synthetic_capability_cancelled',file=sys.stderr,flush=True)
+        sys.exit(143)
+    signal.signal(signal.SIGTERM,cancelled)
+    signal.signal(signal.SIGINT,cancelled)
+    print('synthetic_capability_waiting',file=sys.stderr,flush=True)
+    time.sleep(10)
+    probe.with_suffix('.continued').write_text('unexpected')
+    sys.exit(0)
+if len(sys.argv)==3 and sys.argv[1]=='--register-probe':
+    probe=pathlib.Path(os.environ['SRNODES_TEST_UPDATE_PROBE'])
+    identity=process_identity(int(sys.argv[2]))
+    identity['helper']=process_identity(os.getpid())
+    probe.write_text(json.dumps(identity))
+    print('synthetic_update_registration_waiting',file=sys.stderr,flush=True)
+    time.sleep(1)
+    sys.exit(0)
 data=sys.stdin.buffer.read()
 lines=data.splitlines()
 key=lines[1] if len(lines)>1 else b''
@@ -653,6 +689,11 @@ def update_cases(output, command_prefix, base_env, result):
         {'name': 'update_parent_term', 'interrupt': 'parent_term', 'code': 143, 'visited': ['901', '902'],
          'failed': ['902'], 'pending': ['903']},
     ]
+    for kind, code in [('ctrl_c', 130), ('parent_term', 143)]:
+        cases.append({'name': 'update_capability_' + kind, 'interrupt': kind, 'code': code,
+                      'phase': 'capability', 'visited': [], 'pending': ['901', '902', '903']})
+        cases.append({'name': 'update_registration_' + kind, 'interrupt': kind, 'code': code,
+                      'phase': 'registration'})
     for case in cases:
         name = case['name']
         folder = output / name
@@ -685,12 +726,17 @@ def update_cases(output, command_prefix, base_env, result):
                        SRNODES_TEST_GH_CALL=str(folder / 'gh-called'),
                        SRNODES_TEST_UPDATE_EXITS=json.dumps(case.get('exits', {})),
                        SRNODES_TEST_UPDATE_REGISTER_FAIL='1' if case.get('register_fail') else '0',
-                       SRNODES_TEST_UPDATE_HOLD='902' if case.get('interrupt') else '',
+                       SRNODES_TEST_UPDATE_HOLD='902' if case.get('interrupt') and not case.get('phase') else '',
+                       SRNODES_TEST_UPDATE_CAPABILITY_HOLD='1' if case.get('phase') == 'capability' else '0',
+                       SRNODES_TEST_UPDATE_REGISTER_HOLD='1' if case.get('phase') == 'registration' else '0',
                        SRNODES_TEST_UPDATE_PROBE=str(folder / 'process.json'))
             command = [*command_prefix, '--update-all']
             if case.get('interrupt'):
+                marker = {'capability': 'synthetic_capability_waiting',
+                          'registration': 'synthetic_update_registration_waiting'}.get(
+                              case.get('phase'), 'synthetic_update_waiting')
                 completed = interactive_run(command, env, [], [],
-                    ('synthetic_update_waiting', case['interrupt']), check_terminal=True,
+                    (marker, case['interrupt']), check_terminal=True,
                     evidence=(folder, []))
             else:
                 completed = subprocess.run(command, input=b'', env=env, stdout=subprocess.PIPE,
@@ -715,9 +761,18 @@ def update_cases(output, command_prefix, base_env, result):
             require(all(identity(Path(path)) == old_identity and Path(path).read_bytes() == data
                         for path, (old_identity, data) in snapshots.items()), name + '_config_dns_managed_unchanged')
             success = case.get('code', 0) == 0
-            require((identity(MANAGER_COMMAND) != previous_manager[0]) == success, name + '_register_only_after_success')
-            require(MANAGER_COMMAND.read_bytes() == previous_manager[1]
-                    and (MANAGER_ROOT / 'managed').read_bytes() == previous_manager[2], name + '_manager_identity')
+            if case.get('phase') == 'registration':
+                # Atomic publication may already have happened. Require a valid
+                # resumable registration, not restoration of the previous inode.
+                check = subprocess.run(['/bin/bash', base_env['SRNODES_TEST_MANAGER'], '--check-register'],
+                                       input=b'', stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       timeout=10, check=False)
+                require(check.returncode == 0, name + '_registration_remains_resumable')
+                require(MANAGER_COMMAND.read_bytes() == previous_manager[1], name + '_registered_bytes_valid')
+            else:
+                require((identity(MANAGER_COMMAND) != previous_manager[0]) == success, name + '_register_only_after_success')
+                require(MANAGER_COMMAND.read_bytes() == previous_manager[1]
+                        and (MANAGER_ROOT / 'managed').read_bytes() == previous_manager[2], name + '_manager_identity')
             require(('全部节点处理及 SR 管理程序更新完成。'.encode() in transcript) == success,
                     name + '_completion_status')
             if variant == 'valid':
@@ -729,12 +784,16 @@ def update_cases(output, command_prefix, base_env, result):
             if case.get('interrupt'):
                 probe_path = folder / 'process.json'
                 probe = json.loads(probe_path.read_text())
-                process_path = Path('/proc') / str(probe['pid']) / 'stat'
-                if process_path.exists():
-                    fields = process_path.read_text().split(') ', 1)[1].split()
-                    require(fields[19] != probe['starttime'] or fields[0] == 'Z', name + '_child_stopped')
-                require(probe_path.with_suffix('.cancelled').read_text() == 'rollback-completed'
-                        and not probe_path.with_suffix('.continued').exists(), name + '_rollback_waited')
+                for process in [probe, *([probe['helper']] if 'helper' in probe else [])]:
+                    process_path = Path('/proc') / str(process['pid']) / 'stat'
+                    if process_path.exists():
+                        fields = process_path.read_text().split(') ', 1)[1].split()
+                        require(fields[19] != process['starttime'] or fields[0] == 'Z', name + '_child_stopped')
+                require(not probe_path.with_suffix('.continued').exists(), name + '_no_continuation_after_cancel')
+                if case.get('phase') != 'registration':
+                    expected_marker = 'capability-stopped' if case.get('phase') == 'capability' else 'rollback-completed'
+                    require(probe_path.with_suffix('.cancelled').read_text() == expected_marker,
+                            name + '_cancellation_waited')
             result['checks'].append({'name': name, 'status': 'passed', 'exit_code': completed.returncode})
         finally:
             require(identity(root) == root_identity and not root.is_symlink(), 'update_fixture_root_changed')
