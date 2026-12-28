@@ -828,7 +828,7 @@ async fn real_udp_receive_requires_authentication_and_retirement_wakes_pending_r
 }
 
 #[tokio::test]
-async fn client_download_retries_keep_old_count_boundary_and_stop_on_revocation() {
+async fn client_download_counts_successful_prefix_and_stops_on_revocation() {
     timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap())
@@ -848,16 +848,24 @@ async fn client_download_retries_keep_old_count_boundary_and_stop_on_revocation(
         output.bind_authenticated(&session).unwrap();
         assert!(output.bind_authenticated(&session).is_err());
         assert_eq!(meter.snapshot().unwrap().d, 0);
-        // One full encoded target response is charged before its first write.
-        session.record_encoded_download(10).unwrap();
-        output.write_all(b"0123").await.unwrap();
-        assert_eq!(book.retire(&meter).unwrap().data, vec![row(17, 0, 10)]);
-        assert!(output.write_all(b"456789").await.is_err());
+        // A later failure cannot count the unsent suffix of a TCP response.
+        let mut offset = 0;
+        while offset < 4 {
+            offset += poll_fn(|cx| Pin::new(&mut output).poll_write_target(cx, &b"0123"[offset..]))
+                .await
+                .unwrap();
+        }
+        assert_eq!(book.retire(&meter).unwrap().data, vec![row(17, 0, 4)]);
+        assert!(
+            poll_fn(|cx| Pin::new(&mut output).poll_write_target(cx, b"456789"))
+                .await
+                .is_err()
+        );
         output.shutdown().await.unwrap();
         let mut received = Vec::new();
         client.read_to_end(&mut received).await.unwrap();
         assert_eq!(received, b"0123");
-        assert_eq!(meter.snapshot().unwrap().d, 10);
+        assert_eq!(meter.snapshot().unwrap().d, 4);
     })
     .await
     .expect("bounded client download revocation fixture");

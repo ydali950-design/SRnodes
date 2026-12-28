@@ -1143,3 +1143,47 @@ mod diagnostic_tests;
 
 #[path = "fast_path_tests.rs"]
 mod fast_path_tests;
+
+#[tokio::test]
+async fn ordinary_tcp_download_queue_counts_target_socket_bytes_not_controls() {
+    bounded(async {
+        let (mut registry, context) = setup();
+        let (mut client, server) = pair().await;
+        let (_, write) = server.into_split();
+        let mut writer = TcpDownload::handshake(write);
+        writer.bind_authenticated(&context.account).unwrap();
+        let diagnostics = &context.services.tcp_diagnostics;
+        diagnostics.start();
+        let trace = diagnostics.begin();
+        let mut writer = tcp_diagnostic::Writer::new(
+            writer,
+            trace.probe(),
+            jz_runtime_transport::TcpWriteSide::Client,
+        );
+        let mut queue = Queue::default();
+        queue.push(b"CTRL".to_vec(), false).unwrap();
+        queue.push(b"target".to_vec(), true).unwrap();
+        queue.push(b"ACK".to_vec(), false).unwrap();
+        while !queue.is_empty() {
+            queue.write_download(&mut writer).await.unwrap();
+        }
+        let mut received = [0; 13];
+        client.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"CTRLtargetACK");
+        assert_eq!(context.user.meter.snapshot().unwrap().d, 6);
+        registry.retire_all().unwrap();
+        queue.push(b"late".to_vec(), true).unwrap();
+        assert!(queue.write_download(&mut writer).await.is_err());
+        assert_eq!(queue.remaining(), 4);
+        assert_eq!(context.user.meter.snapshot().unwrap().d, 6);
+        writer.shutdown().await.unwrap();
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+        trace.finish(&Ok(()));
+        let lines = diagnostics.take();
+        assert!(lines
+            .iter()
+            .any(|line| line.starts_with("event=tcp_session ")
+                && line.contains("client_write_bytes=13 ")));
+    })
+    .await;
+}

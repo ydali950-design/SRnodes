@@ -182,3 +182,40 @@ async fn rate_future_first_ready_has_no_pending_time_and_cancel_does_not_recreat
     assert_eq!(value(&lines, "download_rate_pending_ms"), 325);
     assert_eq!(value(&lines, "download_gate_ms"), 200);
 }
+
+impl crate::queue::TargetWrite for PartialWriter {
+    fn poll_write_target(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write(cx, bytes)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn target_download_diagnostics_survive_cancel_and_record_only_success() {
+    let diagnostics = TcpDiagnostics::default();
+    diagnostics.start();
+    let trace = diagnostics.begin();
+    let gate = Arc::new(Mutex::new(Gate::default()));
+    let mut writer = Writer::new(
+        PartialWriter(gate.clone()),
+        trace.probe(),
+        TcpWriteSide::Client,
+    );
+    let mut queue = Queue::default();
+    queue.push(vec![1; 9], true).unwrap();
+    poll_pending_then_cancel(queue::advance_download(&mut queue, &mut writer, false)).await;
+    tokio::time::advance(Duration::from_millis(125)).await;
+    poll_pending_then_cancel(queue::advance_download(&mut queue, &mut writer, false)).await;
+    gate.lock().unwrap().ready = true;
+    assert_eq!(queue.write_download(&mut writer).await.unwrap(), 3);
+    gate.lock().unwrap().fail = true;
+    assert!(queue.write_download(&mut writer).await.is_err());
+    assert_eq!(queue.remaining(), 6);
+    trace.finish(&Ok(()));
+    let lines = diagnostics.take();
+    assert_eq!(value(&lines, "client_write_pending_ms"), 125);
+    assert_eq!(value(&lines, "client_write_bytes"), 3);
+}

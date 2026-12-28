@@ -18,7 +18,7 @@ pub async fn run_connection(
 
 一个状态机独占 codec。`receive` 产生的控制字节已经编码，直接进入同一下行 FIFO；目标响应经过 `encode_target` 后按生成顺序进入该 FIFO。每个队列最多 32 块、256 KiB。TCP 和 UDP-over-TCP 下行均预留 128 KiB 和一个块槽给控制回复，必要时另保留最多 128 KiB 的待 FIFO 控制尾部；该尾部排入前停止新的目标编码，客户端纯上行读取与解码不等待下行空间。两个方向分别推进读、限速、写和半关闭，避免客户端先发完请求再读响应时形成反向背压互锁。写操作使用取消安全的单次 `write` 和持久游标，短写只继续未写尾部，不重新编码或重放。
 
-上行由 `TcpUpload` 统计实际写入目标的成功字节。下行块第一次尝试客户端写入前调用一次 `record_encoded_download`，计入整段编码长度；Pending、短写、后续轮询不重计。控制回复不计流量。
+上行由 `TcpUpload` 统计实际写入目标的成功字节。普通 TCP 下行通过 `TcpDownload::poll_write_target` 统计客户端 socket 实际成功写入的编码后字节；Pending、失败、非空零写和取消不累计未写部分，短写只累计返回的成功前缀。容量裁剪、账户有效性检查、一次 socket poll 和累计位于同一账户短锁内，撤销后不能发送或记入新代账户。控制回复不计流量。UDP-over-TCP 继续使用原 `record_encoded_download` 首次尝试前整块累计路径，本轮未修改 UDP 口径。
 
 上行限速使用客户端读到的 wire 长度；TCP 下行使用目标原始载荷长度，UDP-over-TCP 下行使用包含长度、frag、地址和端口的完整明文帧长度，均与流量记账分开。read 前未确认 UID 的块只记 listener 限速，不向后来确认的用户补债。后续多用户块同时受 listener 和用户限制。限速 future 保存在状态中，不因另一个方向就绪而重新创建；等待用户限速时不会反复增加 listener 债务。
 
@@ -75,3 +75,5 @@ cargo test --manifest-path deploy/nodes/rust-runtime-tcp/Cargo.toml --locked --o
 ```
 
 Windows 全目标编译和 Clippy 覆盖测试源码。Linux 交叉检查被本机缺少 `x86_64-linux-gnu-gcc` 阻断，错误来自 TLS 依赖 aws-lc-sys；不能写作 Linux 编译或运行通过。多地址真实黑洞超时、Mihomo 完整握手/重放/身份组合、真实 DNS/ACL 和长期负载仍由主任务验收。
+
+普通 TCP 成功字节计费新增测试覆盖 Pending/取消、短写后失败或撤销、计数容量裁剪、并发退役、控制/目标 FIFO、真实 socket 与诊断字节。仅完成本地格式与静态审查；运行结果由授权远端测试取得。

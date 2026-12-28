@@ -16,26 +16,14 @@ struct DownloadBinding {
     cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
-/// One concrete client write half. Before binding it can carry only the
-/// caller's protocol handshake replies. After binding every socket write poll
-/// shares the account retirement gate. Encoding/billing remains once per whole
-/// target response, outside short-write retries.
-pub struct TcpDownload {
-    socket: OwnedWriteHalf,
+#[derive(Default)]
+struct DownloadState {
     binding: Option<DownloadBinding>,
     closed: bool,
 }
 
-impl TcpDownload {
-    pub fn handshake(socket: OwnedWriteHalf) -> Self {
-        Self {
-            socket,
-            binding: None,
-            closed: false,
-        }
-    }
-
-    pub fn bind_authenticated(&mut self, account: &AuthenticatedAccount) -> io::Result<()> {
+impl DownloadState {
+    fn bind(&mut self, account: &AuthenticatedAccount) -> io::Result<()> {
         if self.closed || self.binding.is_some() {
             return Err(fixed_io(
                 io::ErrorKind::PermissionDenied,
@@ -49,43 +37,50 @@ impl TcpDownload {
         });
         Ok(())
     }
-}
 
-impl AsyncWrite for TcpDownload {
-    fn poll_write(
-        self: Pin<&mut Self>,
+    // The closure directly polls the raw socket once, never another account-
+    // guarded writer. No mutex or socket context survives this synchronous poll.
+    fn poll(
+        &mut self,
         cx: &mut Context<'_>,
         bytes: &[u8],
+        target: bool,
+        write: impl FnOnce(&[u8]) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if this.closed {
+        if self.closed {
             return Poll::Ready(Err(fixed_io(
                 io::ErrorKind::BrokenPipe,
                 "relay_download_closed",
             )));
         }
-        let result = if let Some(binding) = &mut this.binding {
+        let result = if let Some(binding) = &mut self.binding {
             if binding.cancelled.as_mut().poll(cx).is_ready() {
-                this.closed = true;
+                self.closed = true;
                 return Poll::Ready(Err(fixed_io(
                     io::ErrorKind::PermissionDenied,
                     "relay_account_revoked",
                 )));
             }
-            binding
-                .account
-                .meter()
-                .poll_authorized("relay_client_write_failed", || {
-                    Pin::new(&mut this.socket).poll_write(cx, bytes)
-                })
+            if target {
+                binding.account.meter().poll_download(bytes, write)
+            } else {
+                binding
+                    .account
+                    .meter()
+                    .poll_authorized("relay_client_write_failed", || write(bytes))
+            }
+        } else if target {
+            return Poll::Ready(Err(fixed_io(
+                io::ErrorKind::PermissionDenied,
+                "relay_download_not_authenticated",
+            )));
         } else {
-            Pin::new(&mut this.socket)
-                .poll_write(cx, bytes)
+            write(bytes)
                 .map_err(|error| fixed_io(error.kind(), "relay_client_handshake_write_failed"))
         };
         match result {
             Poll::Ready(Ok(0)) if !bytes.is_empty() => {
-                this.closed = true;
+                self.closed = true;
                 Poll::Ready(Err(fixed_io(
                     io::ErrorKind::WriteZero,
                     "relay_client_write_zero",
@@ -96,12 +91,62 @@ impl AsyncWrite for TcpDownload {
                     error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) {
-                    this.closed = true;
+                    self.closed = true;
                 }
                 Poll::Ready(Err(error))
             }
             other => other,
         }
+    }
+}
+
+/// One concrete client write half. AsyncWrite carries handshake/control or
+/// already-counted legacy UDP carrier data. Ordinary TCP target responses use
+/// poll_write_target, which counts only the socket's successful encoded bytes.
+pub struct TcpDownload {
+    socket: OwnedWriteHalf,
+    state: DownloadState,
+}
+
+impl TcpDownload {
+    pub fn handshake(socket: OwnedWriteHalf) -> Self {
+        Self {
+            socket,
+            state: DownloadState::default(),
+        }
+    }
+
+    pub fn bind_authenticated(&mut self, account: &AuthenticatedAccount) -> io::Result<()> {
+        self.state.bind(account)
+    }
+
+    /// Ordinary TCP target data only; unbound writers cannot use this entry.
+    /// The immutable bound account owns every successful byte, including a
+    /// short prefix before later cancellation, failure or retirement.
+    pub fn poll_write_target(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let mut socket_context = Context::from_waker(cx.waker());
+        this.state.poll(cx, bytes, true, |allowed| {
+            Pin::new(&mut this.socket).poll_write(&mut socket_context, allowed)
+        })
+    }
+}
+
+impl AsyncWrite for TcpDownload {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let mut socket_context = Context::from_waker(cx.waker());
+        this.state.poll(cx, bytes, false, |allowed| {
+            Pin::new(&mut this.socket).poll_write(&mut socket_context, allowed)
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -112,12 +157,16 @@ impl AsyncWrite for TcpDownload {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.closed = true;
+        this.state.closed = true;
         Pin::new(&mut this.socket)
             .poll_shutdown(cx)
             .map_err(|error| fixed_io(error.kind(), "relay_client_shutdown_failed"))
     }
 }
+
+#[cfg(test)]
+#[path = "download_tests.rs"]
+mod tests;
 
 impl AuthenticatedAccount {
     /// Account revocation is checked inside each target connection poll; a

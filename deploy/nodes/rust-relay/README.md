@@ -58,11 +58,13 @@ book通过 `&mut self` 串行处理开户、采样、退役；它的Drop会撤�
 
 ## 下行与数值边界
 
-`AuthenticatedAccount::record_encoded_download(length)` 保留原目标回包的下行口径：TCP为protocol→cipher→obfs完整编码后，UDP为地址头→auth→cipher完整目标响应后，**第一次向客户端发送前计一次**。旧tcprelay.py:1316–1354的握手/auth/obfs sendback没有add_transfer_d，继续保持不计费。客户端短写、排队重试不能再次调用。此方法不自动知道调用方是否重复提交相同编码，完整relay必须将调用放在目标响应编码一次的边界。
+普通 TCP 使用 `TcpDownload::poll_write_target`：按客户端真实 socket 成功返回的编码后字节数累计下行；Pending、失败及非空零写不计，短写后撤销只保留已成功前缀。计数剩余容量在同一账户短锁内先裁剪提交长度，再执行一次非阻塞 socket poll，最后累计实际成功 n；不会预扣，也不会在发送后才发现计数溢出。此入口只接受已绑定账户，握手和控制写使用原 AsyncWrite 路径且不计费。
+
+`AuthenticatedAccount::record_encoded_download(length)` 仅供保留原边界的 UDP 与 UDP-over-TCP 目标响应：**第一次向客户端发送前计一次**。旧tcprelay.py:1316–1354的握手/auth/obfs sendback没有add_transfer_d，继续保持不计费。客户端短写、排队重试不能再次调用。此方法不自动知道调用方是否重复提交相同编码，完整relay必须将调用放在目标响应编码一次的边界。
 
 `send_encoded_datagram` 在独立可写等待之前计入完整编码一次；共享监听socket的各次发送有自己的撤销与就绪等待者。每次 `try_send_to` 仍经过账户短锁，`WouldBlock` 不重复计费；等待中撤销或发送失败不回退旧下行计费边界。
 
-u/d各自不超过signed BIGINT最大值。TCP上传先把提交socket的切片限制到剩余计数容量，避免成功写出后才无法记录；UDP容量不足则在socket调用前拒绝整包。下行同样在累加前检查容量。失败没有截断为另一个账户，也不饱和吞掉已发送流量。
+u/d各自不超过signed BIGINT最大值。普通TCP上传及目标下行先把提交socket的切片限制到剩余计数容量，避免成功写出后才无法记录；UDP容量不足则在socket调用前拒绝整包。下行同样在累加前检查容量。失败没有截断为另一个账户，也不饱和吞掉已发送流量。
 
 ## 来源与验证
 

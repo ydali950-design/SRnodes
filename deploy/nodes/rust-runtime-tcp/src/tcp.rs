@@ -114,7 +114,7 @@ pub(super) async fn drive<C: Codec>(
                 encode_download(codec, &target_buffer[..download_size], &mut output, context)?;
                 false
             }
-            result = queue::advance(&mut output, &mut client_write, Some(&context.account), shutdown_download), if !download_closed => {
+            result = queue::advance_download(&mut output, &mut client_write, shutdown_download), if !download_closed => {
                 match result? { Some(_) => true, None => { download_closed = true; false } }
             }
         };

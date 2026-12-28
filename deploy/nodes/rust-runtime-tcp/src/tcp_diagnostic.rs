@@ -43,6 +43,23 @@ impl<W> Writer<W> {
     }
 }
 
+impl<W: crate::queue::TargetWrite + Unpin> crate::queue::TargetWrite for Writer<W> {
+    fn poll_write_target(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write_target(cx, bytes);
+        match &result {
+            Poll::Pending => self.probe.write_pending(self.side),
+            Poll::Ready(result) => self
+                .probe
+                .write_ready(self.side, result.as_ref().copied().unwrap_or(0)),
+        }
+        result
+    }
+}
+
 impl<W: AsyncWrite + Unpin> AsyncWrite for Writer<W> {
     fn poll_write(
         mut self: Pin<&mut Self>,

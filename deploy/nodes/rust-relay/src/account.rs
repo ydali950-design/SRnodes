@@ -107,8 +107,9 @@ impl AuthenticatedAccount {
         })
     }
 
-    /// Record a complete encoded TARGET response once before its first client
-    /// write. Handshake/auth/obfs/control replies remain unbilled. The session
+    /// Legacy UDP/UDP-over-TCP boundary: record one complete encoded TARGET
+    /// response before its first client write. Ordinary TCP uses successful
+    /// socket bytes instead. Handshake/auth/obfs/control replies remain unbilled. The session
     /// can be created before target connection and survives TCP upload half-close;
     /// account retirement revokes this permission.
     pub fn record_encoded_download(&self, length: usize) -> io::Result<()> {
@@ -239,6 +240,56 @@ impl AccountMeter {
             }
             Poll::Ready(Ok(_)) => Poll::Ready(Err(UploadFailure::InvalidCount)),
             Poll::Ready(Err(error)) => Poll::Ready(Err(UploadFailure::TargetIo(error.kind()))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// One TCP target-response socket poll and its successful-byte count share
+    /// the retirement lock. Capacity limits the offered prefix before I/O;
+    /// Pending and failures never reserve or add downstream traffic.
+    pub(crate) fn poll_download(
+        &self,
+        input: &[u8],
+        write: impl FnOnce(&[u8]) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let mut counters = match self.counters() {
+            Ok(counters) => counters,
+            Err(_) => {
+                return Poll::Ready(Err(fixed_io(
+                    io::ErrorKind::Other,
+                    "relay_account_lock_poisoned",
+                )))
+            }
+        };
+        if !counters.active {
+            return Poll::Ready(Err(fixed_io(
+                io::ErrorKind::PermissionDenied,
+                "relay_account_revoked",
+            )));
+        }
+        if input.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let remaining = usize::try_from(MAX_COUNTER - counters.d).unwrap_or(usize::MAX);
+        if remaining == 0 {
+            return Poll::Ready(Err(fixed_io(
+                io::ErrorKind::Other,
+                "relay_counter_exhausted",
+            )));
+        }
+        let offered = &input[..input.len().min(remaining)];
+        match write(offered) {
+            Poll::Ready(Ok(n)) if n <= offered.len() => {
+                counters.d += n as u64;
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Ok(_)) => Poll::Ready(Err(fixed_io(
+                io::ErrorKind::InvalidData,
+                "relay_socket_count_invalid",
+            ))),
+            Poll::Ready(Err(error)) => {
+                Poll::Ready(Err(fixed_io(error.kind(), "relay_client_write_failed")))
+            }
             Poll::Pending => Poll::Pending,
         }
     }
@@ -595,3 +646,7 @@ mod boundary_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "download_account_tests.rs"]
+mod download_account_tests;
