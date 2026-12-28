@@ -9,7 +9,7 @@
 
 现有依据：managed 为五行 `jznode-rust-managed-v1`、节点 ID、站点摘要、部署模式、配置摘要；卸载凭据为四行 `srnodes-uninstalled-v1`、节点 ID、部署模式、配置摘要。普通安装默认启动并启用；Docker 默认 `unless-stopped`。新入口必须独立保留原状态。
 
-实现与测试脚本已完成；Bash 语法、Python AST、`git diff --check` 已通过。未执行本机安装器、程序或验收脚本，尚不能声称真实后端验收通过。
+实现与测试脚本已完成；Bash 语法、Python AST、`git diff --check` 已通过。远端隔离环境中真实 systemd 23项、真实 Docker 30项全部通过，均确认夹具清理完成；未在本机执行安装器、程序或验收脚本。最终代码、证据摘要和验收边界见仓库根目录 `VALIDATION.md`。
 
 远端仅在独立、全新 Linux amd64/root 环境运行，命令参数与同目录 `run.py` 一致：
 
@@ -26,6 +26,6 @@ python3 ABS/tests/update_existing.py --mode docker --bundle ABS_VERIFIED_BUNDLE 
 
 范围限制：不代表线上网络、断电/SIGKILL、主机/daemon 重启、多节点并发验收。接口仅传 managed SHA，无法区分同内容同身份的人工重装代次；后台身份在持有 deploy.lock 时重新读取并用于本次操作，不沿用列举时的 PID/容器 ID。取消用例确认实际故障切换后发送 SIGTERM 并等待进程完成回滚，没有用 SIGKILL 充当取消验收。
 
-下一步：主任务集成后在上述远端隔离环境执行两种模式，记录 result.json；失败时先看 failed_stage 与同目录脱敏日志。
+两种模式已生成最终 `result.json`。Docker 首轮因测试环境仅 chroot 导致 daemon 的 OCI 挂载路径不可用而失败；改为独立 mount/PID/net 命名空间内的 pivot_root 后，最终30项通过。未修改产品检查来放宽该失败。
 
-审查修正：systemd 的 FragmentPath/DropInPaths/SubState，以及卸载确认四项属性，全部先保存输出并确认查询退出码，再判断值；Docker 名称、身份、版本标签和重启策略查询采用同样处理。新增运行节点 FragmentPath/DropInPaths/SubState 空输出失败注入，必须保留当前链接 inode、PID、运行/启用状态和配置；已卸载状态注入四项查询失败必须退出1，不能误报20。该追加用例仍只做本机静态检查，等待远端执行。
+审查修正：systemd 的 FragmentPath/DropInPaths/SubState，以及卸载确认四项属性，全部先保存输出并确认查询退出码，再判断值；Docker 名称、身份、版本标签和重启策略查询采用同样处理。新增运行节点 FragmentPath/DropInPaths/SubState 空输出失败注入，必须保留当前链接 inode、PID、运行/启用状态和配置；已卸载状态注入四项查询失败必须退出1，不能误报20。追加用例已包含在远端最终23项 program 验收中并通过。
