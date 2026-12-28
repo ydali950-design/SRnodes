@@ -129,7 +129,7 @@ registration_check() {
         [[ $matched == 1 ]] || fail '存在未完成的其他版本注册，请先检查管理凭据。'
     fi
 }
-register_command() (
+register_command() {
     registration_check
     if ! present "$registry"; then mkdir -m 700 -- "$registry" || fail '管理凭据目录创建失败。'; fi
     if ! present "$registry/register.lock"; then
@@ -168,7 +168,7 @@ register_command() (
     staged=
     write_record "$new_sha"
     note 'SR 中文管理命令已安装，输入 SR 即可打开菜单。'
-)
+}
 if [[ $# == 1 && $1 == --check-register ]]; then registration_check; exit 0; fi
 if [[ $# == 1 && $1 == --register ]]; then register_command; exit $?; fi
 
