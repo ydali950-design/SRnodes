@@ -44,8 +44,8 @@ pub(super) async fn drive<C: Codec>(
         }
         if channel.is_none() && request.is_some() {
             context.ensure_active()?;
-            channel = Some(factory.open(context.clone()).map_err(|error| {
-                let reason = UdpReason::from_error(&error);
+            channel = Some(factory.open(context.clone()).inspect_err(|error| {
+                let reason = UdpReason::from_error(error);
                 context.services.udp_diagnostics.record(
                     UdpStage::SessionQueue,
                     reason.discarded(),
@@ -55,7 +55,6 @@ pub(super) async fn drive<C: Codec>(
                         .as_ref()
                         .map_or(0, |packet| packet.payload.len() as u64),
                 );
-                error
             })?);
             requests_closed = false;
         }

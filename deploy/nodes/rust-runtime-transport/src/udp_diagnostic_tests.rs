@@ -124,10 +124,7 @@ fn categories_are_bounded_and_overflow_is_never_labelled_as_a_specific_drop() {
 
 #[test]
 fn fixed_labels_do_not_expose_original_errors_or_claim_delivery() {
-    let error = TransportError::from(std::io::Error::new(
-        ErrorKind::Other,
-        "private-fixture-token-and-endpoint",
-    ));
+    let error = TransportError::from(std::io::Error::other("private-fixture-token-and-endpoint"));
     let diagnostics = UdpDiagnostics::default();
     diagnostics.record(
         UdpStage::TargetSend,
