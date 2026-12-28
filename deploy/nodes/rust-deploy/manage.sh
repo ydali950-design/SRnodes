@@ -578,10 +578,11 @@ try:
             if sha(config_dir / 'config.json') != config_hash: reject()
             collect(config_dir)
             node_dir = program / number
-            if mode == 'program' and node_dir.exists():
+            if mode == 'program' and os.path.lexists(node_dir):
+                if not stat.S_ISDIR(identity(node_dir).st_mode): reject()
                 if set(child.name for child in node_dir.iterdir()) - {'current', 'releases'}: reject()
                 releases = node_dir / 'releases'
-                if releases.exists():
+                if os.path.lexists(releases):
                     if not stat.S_ISDIR(identity(releases).st_mode): reject()
                     for release in releases.iterdir():
                         if not re.fullmatch('[0-9a-f]{64}', release.name): reject()
@@ -591,7 +592,7 @@ try:
                         if sha(release / 'jz-node') != release.name: reject()
                 collect(node_dir)
             runtime = Path('/run/jznode-rust') / number
-            if runtime.exists():
+            if os.path.lexists(runtime):
                 ancestry(runtime)
                 if stat.S_IMODE(identity(runtime).st_mode) != 0o700: reject()
                 lock = runtime / 'control.lock'
