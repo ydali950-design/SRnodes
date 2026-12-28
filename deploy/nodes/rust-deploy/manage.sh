@@ -486,8 +486,7 @@ uninstall_manager() (
 # contents or credentials are copied into it. Missing objects are accepted only
 # when resuming this exact receipt; replaced objects are never deleted.
 purge_files() {
-    local result
-    python3 - "$1" "$2" <<'PY' &
+    purge_execute 60s python3 - "$1" "$2" <<'PY'
 import hashlib, json, os, re, stat, sys
 from pathlib import Path
 
@@ -652,15 +651,10 @@ try:
 except (OSError, ValueError, TypeError, KeyError, UnicodeError):
     sys.exit(1)
 PY
-    purge_child=$!
-    if wait "$purge_child"; then result=0; else result=$?; fi
-    purge_child=
-    return "$result"
 }
 
 purge_all() {
     command -v python3 >/dev/null || fail '完整卸载需要 python3，用于严格读取配置和核验文件边界。'
-    command -v setsid >/dev/null || fail '完整卸载需要 setsid，用于隔离并取消本次子进程。'
     set +m
     registration_check
     private_file "$registry/register.lock" || fail '管理注册锁缺失或不安全。'
@@ -679,7 +673,7 @@ purge_all() {
     private_dir "$base" || fail '节点管理目录不安全。'
     if ! present "$base/deploy.lock"; then (set -o noclobber; : > "$base/deploy.lock") || fail '节点锁创建失败。'; fi
     lock_node
-    local receipt=$registry/purge retired=$registry/purge-complete stage= stage_inode= started=0 completed=0 docker_available=0 purge_child=
+    local receipt=$registry/purge retired=$registry/purge-complete stage= stage_inode= started=0 completed=0 docker_available=0 purge_cancelled=0 purge_launching=0
     local directory id item name value full_id extra node_mode node_site node_config has_unit
     local current_id current_name current_site current_node current_runtime current_traffic current_image
     local -a records=() backup_lines=() node_ids=() runtime_fds=()
@@ -695,45 +689,216 @@ purge_all() {
             rmdir -- "$stage" 2>/dev/null || :
         fi
         if [[ $completed == 0 && $started == 1 ]]; then
-            note '完整卸载未完成，SR 管理入口和卸载记录已保留；部分节点可能已经停止或删除。'
-            note '修复上述错误后，重新执行 SR 完整卸载 确认 继续；不会自动恢复已删除内容。'
+            note '完整卸载未完成，SR 管理入口和卸载记录已保留；部分节点可能已经停止或删除。' >&3
+            note '修复上述错误后，重新执行 SR 完整卸载 确认 继续；不会自动恢复已删除内容。' >&3
         fi
         exit "$code"
     }
     trap finish_purge EXIT
+    local purge_active=$registry/purge-active purge_owner_pid=$BASHPID purge_owner_start
+    local -a owner_fields=()
+    IFS= read -r value < "/proc/$purge_owner_pid/stat" || fail '无法读取卸载进程身份。'
+    value=${value##*) }
+    read -r -a owner_fields <<< "$value"
+    [[ ${#owner_fields[@]} -gt 19 && ${owner_fields[19]} =~ ^[0-9]+$ ]] || fail '卸载进程身份格式无效。'
+    purge_owner_start=${owner_fields[19]}
+    command_directory() {
+        local -a command_record=()
+        private_file "$purge_active" || return 1
+        mapfile -t command_record < "$purge_active" || return 1
+        [[ ${#command_record[@]} == 2 && ${command_record[0]} =~ ^\.purge-command\.[a-zA-Z0-9]{8}$ &&
+           ${command_record[1]} =~ ^[0-9]+:[0-9]+$ ]] || return 1
+        command_dir=$registry/${command_record[0]}
+        private_dir "$command_dir" && [[ $(inode "$command_dir") == "${command_record[1]}" ]]
+    }
+    mark_command_cancelled() {
+        local command_dir
+        present "$purge_active" || return 0
+        command_directory || return 1
+        if ! present "$command_dir/cancel"; then
+            (set -o noclobber; : > "$command_dir/cancel") || return 1
+        fi
+        private_file "$command_dir/cancel"
+    }
+    cleanup_command() {
+        local command_dir path
+        present "$purge_active" || return 0
+        command_directory || return 1
+        private_file "$command_dir/done" || return 1
+        for path in "$command_dir"/*; do
+            case ${path##*/} in ready|go|cancel|done) private_file "$path" || return 1 ;; *) return 1 ;; esac
+        done
+        rm -- "$purge_active" || return 1
+        for path in ready go cancel done; do
+            if present "$command_dir/$path"; then rm -- "$command_dir/$path" || return 1; fi
+        done
+        rmdir -- "$command_dir"
+    }
     cancel_purge() {
-        local result=$1
+        local result=$1 command_dir deadline
+        purge_cancelled=$result
+        mark_command_cancelled || fail '无法确认本次子进程取消通道，已保留卸载记录。'
+        # Before publication the worker cannot run a command. The launch path
+        # observes this flag and cancels its handshake instead of starting work.
+        [[ $purge_launching == 0 ]] || return 0
         trap '' INT TERM
-        # Always use job references, including the launch window before $!
-        # has been assigned. No saved PID is used to signal another process.
-        builtin kill -TERM -- '%python3' 2>/dev/null || :
-        builtin kill -TERM -- '%setsid' 2>/dev/null || :
-        wait 2>/dev/null || :
+        if present "$purge_active"; then
+            command_directory || fail '本次取消通道身份已变化。'
+            deadline=$((SECONDS + 7))
+            while ! private_file "$command_dir/done"; do
+                (( SECONDS < deadline )) || fail '子进程取消未在期限内确认，已保留记录，请检查。'
+                sleep 0.02
+            done
+            cleanup_command || :
+        fi
         exit "$result"
     }
     trap 'cancel_purge 130' INT
     trap 'cancel_purge 143' TERM
-    purge_bounded() {
-        local result
-        # The supervisor is the leader of a new session. GNU timeout forwards
-        # cancellation to its own command group; the session group also covers
-        # shell-function wrappers used by controlled fault-injection tests.
-        setsid /bin/bash -c '
-            cancel() {
-                trap "" INT TERM
-                builtin kill -TERM -- "%timeout" 2>/dev/null || :
-                builtin kill -TERM -- -$$ 2>/dev/null || :
-                wait 2>/dev/null || :
-                exit "$1"
-            }
-            trap "cancel 130" INT
-            trap "cancel 143" TERM
-            timeout --kill-after=2s "$@" </dev/null &
-            if wait "$!"; then exit 0; else exit "$?"; fi
-        ' srnodes-purge "$@" &
-        if wait "$!"; then result=0; else result=$?; fi
+    if present "$purge_active"; then
+        cleanup_command || fail '存在尚未完成的卸载子进程记录，未开始新操作。'
+    fi
+    purge_execute() {
+        local command_dir command_inode command_pid result command_deadline
+        local -a ready=()
+        purge_launching=1
+        command_dir=$(mktemp -d "$registry/.purge-command.XXXXXXXX") || fail '卸载子进程目录创建失败。'
+        command_inode=$(inode "$command_dir") || fail '卸载子进程目录身份读取失败。'
+        builtin printf '%s\n' "${command_dir##*/}" "$command_inode" > "$command_dir/active" || fail '卸载子进程记录写入失败。'
+        ! present "$purge_active" || fail '已有卸载子进程记录。'
+        mv -T -- "$command_dir/active" "$purge_active" || fail '卸载子进程记录发布失败。'
+        if (( purge_cancelled != 0 )); then mark_command_cancelled || fail '取消记录写入失败。'; fi
+        # FD4 preserves a Python file-operation script supplied on stdin. The
+        # supervisor code itself uses stdin; ordinary backend calls use /dev/null.
+        python3 - "$command_dir" "$purge_owner_pid" "$purge_owner_start" "$@" 4<&0 <<'SUPERVISOR' &
+import json, os, re, signal, subprocess, sys, time
+from pathlib import Path
+
+root = Path(sys.argv[1])
+owner_pid, owner_start = int(sys.argv[2]), sys.argv[3]
+budget, *command = sys.argv[4:]
+cancelled = 0
+child = None
+group_cleaned = False
+status = None
+code = 1
+
+def stat_fields(pid):
+    return (Path('/proc') / str(pid) / 'stat').read_text().rpartition(') ')[2].split()
+def owner_alive():
+    try:
+        fields = stat_fields(owner_pid)
+        return fields[19] == owner_start and fields[0] != 'Z'
+    except (OSError, IndexError):
+        return False
+
+def cancelled_now():
+    return cancelled or (root / 'cancel').exists() or not owner_alive()
+def request_cancel(signum, frame):
+    global cancelled
+    cancelled = 128 + signum
+
+def publish(name, value):
+    temporary = root / (name + '.tmp')
+    with temporary.open('x') as stream:
+        stream.write(value)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.rename(root / name)
+
+def session_alive():
+    # The unreaped session leader reserves its identity until group cleanup
+    # finishes. Ignore zombies: they cannot execute or retain listening sockets.
+    for path in Path('/proc').iterdir():
+        if not path.name.isdecimal(): continue
+        try:
+            fields = stat_fields(path.name)
+            if int(fields[3]) == child.pid and fields[0] != 'Z': return True
+        except (OSError, ValueError, IndexError):
+            continue
+    return False
+
+def terminate_group():
+    global group_cleaned
+    if child is None or group_cleaned: return
+    try: os.killpg(child.pid, signal.SIGTERM)
+    except ProcessLookupError: pass
+    deadline = time.monotonic() + 1.5
+    while session_alive() and time.monotonic() < deadline: time.sleep(0.01)
+    if session_alive():
+        try: os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+    deadline = time.monotonic() + 2
+    while session_alive() and time.monotonic() < deadline: time.sleep(0.01)
+    if session_alive(): raise RuntimeError('command group still alive')
+    # waitid(WNOWAIT) above deliberately did not reap the leader early.
+    child.wait(timeout=1)
+    group_cleaned = True
+
+try:
+    if not re.fullmatch(r'[1-9][0-9]*s', budget) or not command:
+        raise ValueError('invalid command budget')
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, request_cancel)
+    publish('ready', str(os.getpid()) + '\n' + stat_fields(os.getpid())[19] + '\n')
+    while not (root / 'go').exists() and not cancelled_now(): time.sleep(0.01)
+    if cancelled_now():
+        code = cancelled or 143
+    else:
+        child = subprocess.Popen(['/bin/bash', '-c',
+            'timeout --foreground --kill-after=2s "$@"', 'srnodes-purge', budget, *command],
+            stdin=4, start_new_session=True, close_fds=True)
+        deadline = time.monotonic() + int(budget[:-1]) + 3
+        while True:
+            if cancelled_now():
+                code = cancelled or 143
+                break
+            status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if status is not None:
+                code = status.si_status if status.si_code == os.CLD_EXITED else 128 + status.si_status
+                break
+            if time.monotonic() >= deadline:
+                code = 124
+                break
+            time.sleep(0.01)
+        terminate_group()
+    publish('done', str(code) + '\n')
+except BaseException:
+    try: terminate_group()
+    except BaseException: pass
+    # A missing done receipt means cleanup was not proven. The parent keeps
+    # the active record rather than claiming cancellation succeeded.
+    sys.exit(1)
+sys.exit(code)
+SUPERVISOR
+        command_pid=$!
+        command_deadline=$((SECONDS + 7))
+        while ! private_file "$command_dir/ready"; do
+            (( SECONDS < command_deadline )) || fail '卸载子进程握手超时，已保留记录。'
+            sleep 0.01
+        done
+        mapfile -t ready < "$command_dir/ready" || fail '卸载子进程握手读取失败。'
+        [[ ${#ready[@]} == 2 && ${ready[0]} == "$command_pid" && ${ready[1]} =~ ^[0-9]+$ ]] || fail '卸载子进程握手身份无效。'
+        if (( purge_cancelled != 0 )); then mark_command_cancelled || fail '取消记录写入失败。'
+        else (set -o noclobber; : > "$command_dir/go") || fail '卸载子进程放行失败。'; fi
+        if wait "$command_pid"; then result=0; else result=$?; fi
+        # wait may be interrupted by a catchable signal; cancellation is a
+        # control-file request, and the supervisor proves completion via done.
+        if (( purge_cancelled != 0 )); then
+            command_deadline=$((SECONDS + 7))
+            while ! private_file "$command_dir/done"; do
+                (( SECONDS < command_deadline )) || fail '卸载子进程取消尚未完成。'
+                sleep 0.02
+            done
+            wait "$command_pid" 2>/dev/null || :
+            result=$purge_cancelled
+        fi
+        cleanup_command || fail '卸载子进程清理未确认，已保留记录。'
+        purge_launching=0
+        (( purge_cancelled == 0 )) || exit "$purge_cancelled"
         return "$result"
     }
+    purge_bounded() { purge_execute "$@" </dev/null; }
     cleanup_completed() {
         local path
         private_dir "$retired" || fail '已完成卸载记录目录不安全。'
