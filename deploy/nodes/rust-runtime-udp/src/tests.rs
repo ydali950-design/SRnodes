@@ -205,6 +205,52 @@ pub(crate) fn diagnostic_totals(
 }
 
 #[tokio::test]
+async fn queue_diagnostics_do_not_wait_for_or_include_a_late_reserved_send() {
+    use jz_runtime_transport::{UdpReason, UdpStage};
+    use tokio::sync::mpsc;
+
+    let fixture = Fixture::new(false, 1);
+    let session = fixture.session(7);
+    let (sender, mut receiver) = mpsc::channel(2);
+    assert!(sender.try_send(b"observed".to_vec()).is_ok());
+    let permit = sender.reserve().await.unwrap();
+
+    // The permit stays in this stack frame until after the synchronous drain.
+    // Waiting for it would prevent this test from reaching permit.send below.
+    crate::discard_queue(
+        &session,
+        &mut receiver,
+        UdpStage::SessionQueue,
+        UdpReason::Cancelled,
+        Vec::len,
+    );
+    assert!(receiver.is_closed());
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        sender.try_send(b"new".to_vec()),
+        Err(mpsc::error::TrySendError::Closed(_))
+    ));
+    let lines = diagnostic_lines(&fixture);
+    assert_eq!(
+        diagnostic_totals(&lines, "session_queue", "cancelled", Some("cancelled")),
+        (1, 8)
+    );
+
+    // Tokio permits acquired before close remain usable. This receive is only
+    // test evidence: the production closing worker does not resume processing.
+    permit.send(b"late".to_vec());
+    assert_eq!(receiver.try_recv().unwrap(), b"late");
+    assert!(diagnostic_lines(&fixture).is_empty());
+    assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().u, 0);
+    assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().d, 0);
+    drop(receiver);
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn factory_real_echo_bills_only_successful_target_upload() {
     let fixture = Fixture::new(false, 4);
     let target = socket().await;

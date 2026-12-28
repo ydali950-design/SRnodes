@@ -592,3 +592,44 @@ async fn local_cancel_after_retryable_failure_stops_before_the_next_bind() {
     assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().u, 0);
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn first_send_observation_survives_guard_cancellation_after_write() {
+    use crate::tests::{diagnostic_lines, diagnostic_totals};
+
+    let fixture = Fixture::new(false, 1);
+    let target = socket().await;
+    let address = target.local_addr().unwrap();
+    let session = fixture.session(7);
+    let mut sent = false;
+    let result = session
+        .guard(async {
+            let selected = schedule_observed(
+                &session,
+                TcpLookup::from_addresses(vec![address]),
+                b"once",
+                &session.view.cancel,
+                Instant::now(),
+                |local| Box::pin(UdpSocket::bind(local)),
+                &mut sent,
+            )
+            .await?;
+            // Gate cancellation after the real send reports success, before the
+            // outer guard's final lifecycle check. No timing race is required.
+            session.view.cancel.cancel();
+            Ok(selected)
+        })
+        .await;
+    assert!(matches!(result, Err(TransportError::Cancelled)));
+    assert!(sent);
+    assert_eq!(receive(&target).await.0, b"once");
+    no_packet(&target).await;
+    let lines = diagnostic_lines(&fixture);
+    assert_eq!(
+        diagnostic_totals(&lines, "target_send", "accepted", Some("none")),
+        (1, 4)
+    );
+    assert!(lines.iter().all(|line| !line.contains("outcome=dropped")));
+    assert_eq!(fixture.view.accounts[&7].meter.snapshot().unwrap().u, 4);
+    fixture.finish().await;
+}

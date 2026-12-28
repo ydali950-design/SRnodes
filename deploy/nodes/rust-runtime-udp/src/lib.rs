@@ -37,9 +37,11 @@ fn record(
         .record(stage, outcome, reason, packets, bytes as u64);
 }
 
-// Close before draining: producers can no longer add to a terminating worker.
-// Only already-owned, unprocessed datagrams are counted, not a failed packet
-// that was removed earlier or a packet successfully sent before cancellation.
+// Close rejects new reservations, but a previously acquired Permit can still
+// send after close. Count only datagrams observed by this immediate try_recv
+// drain; do not wait for outstanding permits or replay late arrivals. This is
+// not a complete count of all datagrams discarded during cancellation. It also
+// excludes a failed packet already removed, or one sent before cancellation.
 fn discard_queue<T>(
     session: &SessionContext,
     queue: &mut mpsc::Receiver<T>,
