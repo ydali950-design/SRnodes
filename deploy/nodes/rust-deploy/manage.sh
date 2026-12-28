@@ -678,7 +678,7 @@ purge_all() {
     private_dir "$base" || fail '节点管理目录不安全。'
     if ! present "$base/deploy.lock"; then (set -o noclobber; : > "$base/deploy.lock") || fail '节点锁创建失败。'; fi
     lock_node
-    local receipt=$registry/purge retired=$registry/purge-complete stage= started=0 completed=0 docker_available=0 purge_child=
+    local receipt=$registry/purge retired=$registry/purge-complete stage= stage_inode= started=0 completed=0 docker_available=0 purge_child=
     local directory id item name value full_id extra node_mode node_site node_config has_unit
     local current_id current_name current_site current_node current_runtime current_traffic current_image
     local -a records=() backup_lines=() node_ids=() runtime_fds=()
@@ -686,7 +686,7 @@ purge_all() {
     finish_purge() {
         local code=$?
         trap - EXIT INT TERM
-        if [[ -n $stage && -d $stage && ! -L $stage ]]; then
+        if [[ -n $stage && -d $stage && ! -L $stage && $(inode "$stage") == "$stage_inode" ]]; then
             # A failed preflight contains only fixed-name inventory files.
             for item in nodes containers images files.json; do
                 if private_file "$stage/$item"; then rm -- "$stage/$item" || :; fi
@@ -785,6 +785,7 @@ purge_all() {
     }
     if ! present "$receipt"; then
         stage=$(mktemp -d "$registry/.purge.XXXXXXXX") || fail '卸载预检目录创建失败。'
+        stage_inode=$(inode "$stage") || fail '卸载预检目录身份读取失败。'
         for item in nodes containers images; do (set -o noclobber; : > "$stage/$item") || fail '卸载清单创建失败。'; done
         shopt -s nullglob dotglob
         for directory in "$base"/*; do
@@ -869,7 +870,7 @@ purge_all() {
         known_containers[$full_id]=1
     done < "$receipt/containers"
     check_container_set() {
-        local listing found_id found_name expected_name
+        local listing found_id found_name require_empty=${1:-0}
         if [[ $docker_available == 0 ]]; then
             [[ ! -s $receipt/containers ]] || fail '清理容器需要本地 Docker。'
             return 0
@@ -880,6 +881,7 @@ purge_all() {
             [[ $found_id =~ ^[0-9a-f]{64}$ ]] || fail '容器列表身份无效。'
             for id in "${!known_sites[@]}"; do
                 if [[ $found_name == "jznode-$id" || $found_name == "jznode-$id-backup-"* ]]; then
+                    [[ $require_empty == 0 ]] || fail '节点容器仍存在或被重新创建，卸载未完成。'
                     [[ -v known_containers[$found_id] ]] || fail '出现新的同名节点容器，拒绝继续卸载。'
                 fi
             done
@@ -888,6 +890,7 @@ purge_all() {
             listing=$(purge_bounded 5s "${docker_cmd[@]}" container ls --all --quiet --no-trunc --filter "label=io.jznode.site-sha256=${known_sites[$id]}" --filter "label=io.jznode.node-id=$id") || fail '关联容器集合读取失败。'
             while IFS= read -r found_id; do
                 [[ -n $found_id ]] || continue
+                [[ $require_empty == 0 ]] || fail '关联容器仍存在或被重新创建，卸载未完成。'
                 [[ $found_id =~ ^[0-9a-f]{64}$ && -v known_containers[$found_id] ]] || fail '出现未登记的关联容器，拒绝继续卸载。'
             done <<< "$listing"
         done
@@ -896,6 +899,13 @@ purge_all() {
     # No backend is restarted on failure: this operation intentionally deletes
     # everything. Its receipt remains until all cleanup has succeeded.
     while IFS='|' read -r id node_mode node_site node_config has_unit; do
+        if [[ $node_mode == program && $has_unit == 0 ]]; then
+            ! present "/etc/systemd/system/jznode-rust-$id.service" || fail '原已卸载节点出现新服务定义，拒绝删除其文件。'
+            if purge_bounded 5s systemctl cat "jznode-rust-$id.service" >/dev/null; then fail '原已卸载节点出现同名服务。'
+            else [[ $? == 1 ]] || fail '原已卸载节点的服务状态核验失败。'; fi
+            value=$(purge_bounded 5s systemctl show --property=ActiveState --value "jznode-rust-$id.service") || fail '原已卸载节点状态读取失败。'
+            [[ $value == inactive || $value == failed ]] || fail '原已卸载节点存在活动服务。'
+        fi
         if [[ $has_unit == 1 ]]; then
             if present "/etc/systemd/system/jznode-rust-$id.service"; then
                 value=$(purge_bounded 5s systemctl show --property=FragmentPath --value "jznode-rust-$id.service") || fail '服务定义路径读取失败。'
@@ -946,7 +956,7 @@ purge_all() {
             if container_present "$full_id"; then fail '容器仍存在，清理未完成。'; fi
         fi
     done < "$receipt/containers"
-    check_container_set
+    check_container_set 1
     while IFS= read -r current_image; do
         [[ $current_image =~ ^sha256:[0-9a-f]{64}$ ]] || fail '镜像卸载记录无效。'
         value=$(purge_bounded 5s "${docker_cmd[@]}" image ls --quiet --no-trunc) || fail '镜像列表读取失败。'
@@ -966,6 +976,7 @@ purge_all() {
     done < "$receipt/images"
     purge_files delete "$receipt" || fail '节点文件清理失败；已完成部分不会回滚，剩余文件保留供重试。'
     if command -v systemctl >/dev/null; then purge_bounded 10s systemctl daemon-reload >/dev/null || fail '服务定义刷新失败。'; fi
+    check_container_set 1
     # Empty shared roots contain no business data; never recurse through them.
     for directory in /opt/jznode-rust/nodes /opt/jznode-rust; do
         if present "$directory"; then private_dir "$directory" || fail '程序根目录权限发生变化。'; rmdir -- "$directory" 2>/dev/null || :; fi
