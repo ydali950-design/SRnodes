@@ -1140,7 +1140,7 @@ def run_round(binary, client, output, preference, udp_client):
             for stream in reservation:
                 stream.close()
         launch_runtime(fixture, "runtime")
-        fixture.start_client("sequential", fixture.rows[0])
+        fixture.start_client("sequential", fixture.rows[0], require_running=True)
         fixture.check("outbound_preference_configuration_exact",
                       json.loads(fixture.config.read_bytes())["OUTBOUND_PREFERENCE"] == preference,
                       preference=preference)

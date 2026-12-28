@@ -1,10 +1,60 @@
-"""Pure parsing checks; no application, process, or network is started here."""
+"""Parsing/private-marker checks; no application, process, or network is started here."""
 import json
+import os
+from pathlib import Path
+import shlex
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from run import Failure
+from run import Failure, MIHOMO_RUNNING_MARKER, mihomo_post_up_command, mihomo_running_marker
 from sequential_fallback import product_connect_evidence, product_send_evidence, udp_client_response
+
+
+class MihomoRunningBarrier(unittest.TestCase):
+    def test_post_up_shell_retains_one_literal_path(self):
+        for path in ("/private/running.marker", "/private/a b/'quote'/$()/`cmd`/running.marker",
+                     "/private/line\nbreak/running.marker"):
+            with self.subTest(path=path):
+                self.assertEqual(shlex.split(mihomo_post_up_command(path)),
+                                 ["printf", "%s\\n", "srnodes-mihomo-running-v1", ">", path])
+
+    def test_only_complete_marker_is_ready_and_descriptor_position_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "running.marker"
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                for data in (b"", MIHOMO_RUNNING_MARKER[:-1], MIHOMO_RUNNING_MARKER + b"x",
+                             b"wrong\n", MIHOMO_RUNNING_MARKER):
+                    os.ftruncate(fd, 0)
+                    os.pwrite(fd, data, 0)
+                    os.lseek(fd, 1, os.SEEK_SET)
+                    self.assertEqual(mihomo_running_marker(fd, path), data == MIHOMO_RUNNING_MARKER)
+                    self.assertEqual(os.lseek(fd, 0, os.SEEK_CUR), 1)
+            finally:
+                os.close(fd)
+
+    def test_replacement_symlink_and_public_mode_cannot_establish_readiness(self):
+        for replacement in ("regular", "symlink", "permissions"):
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "running.marker"
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd, MIHOMO_RUNNING_MARKER)
+                    if replacement == "permissions":
+                        path.chmod(0o644)
+                    else:
+                        original = Path(folder) / "original.marker"
+                        path.rename(original)
+                        if replacement == "symlink":
+                            path.symlink_to(original)
+                        else:
+                            path.write_bytes(MIHOMO_RUNNING_MARKER)
+                            path.chmod(0o600)
+                    with self.assertRaises(Failure):
+                        mihomo_running_marker(fd, path)
+                finally:
+                    os.close(fd)
 
 
 class ProductTraceParsing(unittest.TestCase):

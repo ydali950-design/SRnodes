@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -28,6 +29,7 @@ import urllib.parse
 NODE_ID = 901
 USER_IDS = (1101, 1102)
 USER_AGENT = "JZ-Speed-Cloud-Node/0.1.0"
+MIHOMO_RUNNING_MARKER = b"srnodes-mihomo-running-v1\n"
 HEALTH_FIELDS = {
     "ready", "listeners", "users", "config_revision", "last_sync_age_seconds",
     "active_connections", "shutting_down",
@@ -50,6 +52,21 @@ def private_write(path, data):
     fd = os.open(path, flags, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
+
+
+def mihomo_post_up_command(path):
+    # Mihomo v1.19.34 ExecShell uses sh -c on Linux and waits for completion.
+    return "printf '%s\\n' 'srnodes-mihomo-running-v1' > " + shlex.quote(str(path))
+
+
+def mihomo_running_marker(fd, path):
+    opened = os.fstat(fd)
+    current = path.lstat()
+    require(stat.S_ISREG(current.st_mode)
+            and stat.S_IMODE(current.st_mode) == 0o600
+            and (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino),
+            "client_running_marker_identity")
+    return os.pread(fd, len(MIHOMO_RUNNING_MARKER) + 1, 0) == MIHOMO_RUNNING_MARKER
 
 
 def json_bytes(value):
@@ -575,7 +592,7 @@ class Fixture:
             proxy["protocol-param"] = str(logical["id"]) + ":" + logical["passwd"]
         return proxy
 
-    def start_client(self, name, logical, carrier=None):
+    def start_client(self, name, logical, carrier=None, *, require_running=False):
         previous = self.client_info.get(name)
         if previous:
             self.stop(previous["process"], seconds=8)
@@ -592,20 +609,46 @@ class Fixture:
         self.command(stem + "-validate", [str(self.client), "-t", "-d", str(folder), "-f", str(config)])
         for reserved in reservation:
             reserved.close()
-        process = self.spawn(stem, [str(self.client), "-d", str(folder), "-f", str(config)])
-        info = {"process": process, "port": socks_port, "uid": logical["id"]}
-        self.client_info[name] = info
+        args = [str(self.client), "-d", str(folder), "-f", str(config)]
+        marker = folder / "running.marker"
+        marker_fd = None
+        marker_identity = None
+        try:
+            if require_running:
+                marker_fd = os.open(marker, os.O_RDONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                    0o600)
+                marker_identity = os.fstat(marker_fd)
+                args.extend(["-post-up", mihomo_post_up_command(marker)])
+            process = self.spawn(stem, args)
+            info = {"process": process, "port": socks_port, "uid": logical["id"]}
+            self.client_info[name] = info
 
-        def listening():
-            if process.poll() is not None:
-                raise Failure("client_exited")
-            try:
-                with socket.create_connection(("127.0.0.1", socks_port), timeout=0.2):
-                    return True
-            except OSError:
-                return False
-        self.wait(listening, stem + "_socks", seconds=10)
-        return info
+            def listening():
+                if process.poll() is not None:
+                    raise Failure("client_exited")
+                if require_running and not mihomo_running_marker(marker_fd, marker):
+                    return False
+                try:
+                    with socket.create_connection(("127.0.0.1", socks_port), timeout=0.2):
+                        return True
+                except OSError:
+                    return False
+            self.wait(listening, stem + "_socks", seconds=10)
+            if require_running:
+                self.record("client_running_barrier", post_up_verified=True, listener_verified=True)
+            return info
+        finally:
+            if marker_fd is not None:
+                os.close(marker_fd)
+            if marker_identity is not None:
+                try:
+                    current = marker.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if ((current.st_dev, current.st_ino)
+                            == (marker_identity.st_dev, marker_identity.st_ino)):
+                        marker.unlink()
 
     def tcp(self, name, payload, keep=False, wait_for_target=True):
         info = self.client_info[name]

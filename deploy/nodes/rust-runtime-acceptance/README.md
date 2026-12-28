@@ -174,7 +174,9 @@ python3 deploy/nodes/rust-runtime-acceptance/diagnose.py \
 
 ## 按目标串行地址族回退验收
 
-独立脚本 `sequential_fallback.py` 复用现有 `Fixture` 的私有TLS账户API、精确流量上报和清理流程。TCP使用真实Mihomo，域名UDP使用 [udp_domain_client.rs](../rust-runtime-udp/examples/udp_domain_client.rs) 的普通模式认证测试工具，不修改旧夹具或生产模块。两轮分别明确配置 `OUTBOUND_PREFERENCE="ipv4"` 和 `"ipv6"`，每轮单独启动节点、客户端与测试服务，固定在只有lo、无外部路由的Linux隔离环境。脚本不下载文件、不访问真实站点、不更改宿主DNS、路由或sysctl。
+独立脚本 `sequential_fallback.py` 复用现有 `Fixture` 的私有TLS账户API、精确流量上报和清理流程。TCP使用真实Mihomo，域名UDP使用 [udp_domain_client.rs](../rust-runtime-udp/examples/udp_domain_client.rs) 的普通模式认证测试工具，不修改生产模块。两轮分别明确配置 `OUTBOUND_PREFERENCE="ipv4"` 和 `"ipv6"`，每轮单独启动节点、客户端与测试服务，固定在只有lo、无外部路由的Linux隔离环境。脚本不下载文件、不访问真实站点、不更改宿主DNS、路由或sysctl。
+
+仅本脚本启用 `Fixture.start_client(require_running=True)`；原调用默认行为不变。Mihomo的TCP端口开始监听并不等于配置已进入Running。本脚本在原10秒等待预算内同时要求进程存活、`-post-up` 写入的固定标记完整且监听可用，然后才发起第一条业务请求，不重放请求。标记预建于0700私有目录，权限0600，读取时核对原inode和精确内容；shell命令仅含固定文本和经 `shlex.quote` 处理的私有路径，FD及原标记在成功/失败路径均清理。[v1.19.34 main.go](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/main.go) 明确在 `hub.Parse` 返回后执行post-up，[cmd.ExecShell](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/common/cmd/cmd.go) 在Linux使用 `sh -c` 并同步等待。该屏障证明业务启动阶段完成，不证明Go的信号通知通道已注册；真实清理退出0仍单独验证。此前一次未留下精确阶段的EOF未复现，不能据此将其根因认定为启动窗口。`tcp_echo` 的固定阶段记录用于故障取证，有少量记录开销，不属于无扰动性能基准。
 
 Mihomo v1.19.34 的SSR UDP路径先在客户端解析域名，再向上游编码IP地址；初次实际验收已命中该客户端DNS失败，节点没有收到域名查询或目标包，不能算节点回退失败，也不能通过启用客户端DNS把IP测试当作原始域名测试。该失败记录保留。本脚本结果明确标注 `tcp=mihomo`、`udp=rust_authenticated_fixture`，不宣称Mihomo域名UDP互操作。既有IP型UDP互操作由 `run.py`、`proxy_multi.py` 和 `proxy_auto.py` 单独覆盖，不能被本脚本替代。
 
@@ -207,4 +209,4 @@ Rust UDP工具的首行只通过stdin管道传入 `server_port/method/password/p
 
 总结果为输出目录的 `sequential.json`，每轮另有 `result.json` 和 `events.jsonl`。`passed`表示全部请求项都有证据；`passed_with_limitations`表示所有已覆盖断言通过，但存在明确的 `not_covered` 项，两者退出码均为0，后者不得写成完整验收通过。任意已识别断言失败、故障未命中或清理失败退出1。结果仅描述受控loopback故障，不是公网网络根因结论或性能基准。
 
-实施记录：已读取并沿用精确夹具接口，独立脚本及33项纯解析回归源码已完成。TCP connect/close格式、strace受控SIGINT返回值、节点/Mihomo正常清理返回值及Rust UDP的MSG_NOSIGNAL格式已由主任务真实Linux进程取证；这些是新增断言的依据，不等同本脚本完整运行通过。开发机仅执行AST静态解析与 `git diff --check`；未导入脚本、启动程序、创建socket或运行测试。下一步由主任务在授权Linux隔离环境执行上述命令并核对实际产品trace，实际结果须另记，不能将本段当作通过证明。
+实施记录：已读取并沿用精确夹具接口，独立脚本及36项解析/私有标记回归源码已完成。TCP connect/close格式、strace受控SIGINT返回值、节点/Mihomo正常清理返回值及Rust UDP的MSG_NOSIGNAL格式已由主任务真实Linux进程取证；这些是新增断言的依据，不等同本脚本完整运行通过。开发机仅执行AST静态解析与 `git diff --check`；未导入脚本、启动程序、创建socket或运行测试。下一步由主任务在授权Linux隔离环境执行上述命令并核对实际产品trace，实际结果须另记，不能将本段当作通过证明。
