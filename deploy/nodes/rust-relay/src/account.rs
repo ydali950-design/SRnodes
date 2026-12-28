@@ -294,6 +294,79 @@ impl AccountMeter {
         }
     }
 
+    pub(crate) fn poll_upload_vectored(
+        &self,
+        input: &[io::IoSlice<'_>],
+        write: impl FnOnce(&[io::IoSlice<'_>]) -> Poll<io::Result<usize>>,
+    ) -> Poll<Result<usize, UploadFailure>> {
+        self.poll_tcp_vectored(input, false, write)
+    }
+
+    pub(crate) fn poll_download_vectored(
+        &self,
+        input: &[io::IoSlice<'_>],
+        write: impl FnOnce(&[io::IoSlice<'_>]) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_tcp_vectored(input, true, write).map(|result| {
+            result.map_err(|error| match error {
+                UploadFailure::TargetIo(kind) => fixed_io(kind, "relay_client_write_failed"),
+                other => other.into_io(),
+            })
+        })
+    }
+
+    // TCP-only scatter/gather. Slice metadata stays on the stack and the
+    // offered prefix is bounded before the ONE raw socket poll under this lock.
+    fn poll_tcp_vectored(
+        &self,
+        input: &[io::IoSlice<'_>],
+        download: bool,
+        write: impl FnOnce(&[io::IoSlice<'_>]) -> Poll<io::Result<usize>>,
+    ) -> Poll<Result<usize, UploadFailure>> {
+        let mut counters = match self.counters() {
+            Ok(counters) => counters,
+            Err(_) => return Poll::Ready(Err(UploadFailure::LockPoisoned)),
+        };
+        if !counters.active {
+            return Poll::Ready(Err(UploadFailure::Revoked));
+        }
+        if input.iter().all(|bytes| bytes.is_empty()) {
+            return Poll::Ready(Ok(0));
+        }
+        let counter = if download {
+            &mut counters.d
+        } else {
+            &mut counters.u
+        };
+        let remaining = usize::try_from(MAX_COUNTER - *counter).unwrap_or(usize::MAX);
+        if remaining == 0 {
+            return Poll::Ready(Err(UploadFailure::CounterExhausted));
+        }
+        let mut offered: [io::IoSlice<'_>; 32] = std::array::from_fn(|_| io::IoSlice::new(&[]));
+        let (mut count, mut length) = (0, 0);
+        for bytes in input {
+            if bytes.is_empty() {
+                continue;
+            }
+            let size = bytes.len().min(remaining - length);
+            offered[count] = io::IoSlice::new(&bytes[..size]);
+            count += 1;
+            length += size;
+            if count == offered.len() || length == remaining {
+                break;
+            }
+        }
+        match write(&offered[..count]) {
+            Poll::Ready(Ok(n)) if n <= length => {
+                *counter += n as u64;
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Ok(_)) => Poll::Ready(Err(UploadFailure::InvalidCount)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(UploadFailure::TargetIo(error.kind()))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
     /// One synchronous nonblocking operation, protected by the same retirement
     /// gate as TCP polls. It cannot register or replace a task's socket Waker.
     pub(crate) fn try_authorized<T>(

@@ -213,3 +213,84 @@ fn pending_cancellation_keeps_prefix_wakes_and_never_bills_the_new_generation() 
     assert_eq!(old.snapshot().unwrap().d, 4);
     assert_eq!(current.snapshot().unwrap().d, 0);
 }
+
+#[test]
+fn vectored_download_capacity_pending_short_write_and_controls_use_exact_prefix() {
+    let (_book, meter, mut state) = setup();
+    let input = [
+        io::IoSlice::new(b""),
+        io::IoSlice::new(b"ab"),
+        io::IoSlice::new(b"cdef"),
+    ];
+    let mut cx = Context::from_waker(Waker::noop());
+    meter.seed_counters(0, i64::MAX as u64 - 3);
+    for _ in 0..3 {
+        assert!(state
+            .poll_vectored(&mut cx, &input, true, |offered| {
+                assert_eq!(offered.len(), 2);
+                assert_eq!(&*offered[0], b"ab");
+                assert_eq!(&*offered[1], b"c");
+                Poll::Pending
+            })
+            .is_pending());
+    }
+    assert_eq!(meter.snapshot().unwrap().d, i64::MAX as u64 - 3);
+    assert_eq!(
+        ready(state.poll_vectored(&mut cx, &input, true, |_| Poll::Ready(Ok(3)))).unwrap(),
+        3
+    );
+    assert_eq!(meter.snapshot().unwrap().d, i64::MAX as u64);
+    // Unbilled control bytes still use the account gate, but no traffic capacity.
+    assert_eq!(
+        ready(state.poll_vectored(&mut cx, &input, false, |_| Poll::Ready(Ok(6)))).unwrap(),
+        6
+    );
+    assert_eq!(meter.snapshot().unwrap().d, i64::MAX as u64);
+    assert!(
+        ready(state.poll_vectored(&mut cx, &input, true, |_| panic!("exhausted socket"))).is_err()
+    );
+}
+
+#[test]
+fn vectored_download_pending_waker_revocation_and_old_generation_are_preserved() {
+    let (mut book, meter, mut state) = setup();
+    let input = [io::IoSlice::new(b"ab"), io::IoSlice::new(b"cdef")];
+    let wake = Arc::new(WakeCount::default());
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(
+        ready(state.poll_vectored(&mut cx, &input, true, |_| Poll::Ready(Ok(3)))).unwrap(),
+        3
+    );
+    assert!(state
+        .poll_vectored(&mut cx, &input, true, |_| Poll::Pending)
+        .is_pending());
+    assert_eq!(book.retire(&meter).unwrap().data[0].d, 3);
+    assert!(wake.0.load(Ordering::SeqCst) > 0);
+    let current = book.open_account(9001, 17).unwrap();
+    assert!(
+        ready(state.poll_vectored(&mut cx, &input, true, |_| panic!("revoked socket"))).is_err()
+    );
+    assert_eq!(meter.snapshot().unwrap().d, 3);
+    assert_eq!(current.snapshot().unwrap().d, 0);
+}
+
+#[test]
+fn vectored_download_error_zero_invalid_and_unbound_never_bill() {
+    let input = [io::IoSlice::new(b"ab"), io::IoSlice::new(b"cdef")];
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(ready(
+        DownloadState::default().poll_vectored(&mut cx, &input, true, |_| panic!("unbound socket"))
+    )
+    .is_err());
+    for result in [Ok(0), Ok(7), Err(io::ErrorKind::BrokenPipe.into())] {
+        let (_book, meter, mut state) = setup();
+        assert!(
+            ready(state.poll_vectored(&mut cx, &input, true, |_| Poll::Ready(result))).is_err()
+        );
+        assert_eq!(meter.snapshot().unwrap().d, 0);
+        assert!(
+            ready(state.poll_vectored(&mut cx, &input, true, |_| panic!("closed socket"))).is_err()
+        );
+    }
+}

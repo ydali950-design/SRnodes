@@ -90,7 +90,46 @@ impl UploadState {
             )));
         }
         match binding.meter.poll_upload(bytes, datagram, write) {
-            Poll::Ready(result) => Poll::Ready(self.finish_write(bytes, datagram, result)),
+            Poll::Ready(result) => Poll::Ready(self.finish_write(bytes.len(), datagram, result)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_vectored(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: &[io::IoSlice<'_>],
+        write: impl FnOnce(&[io::IoSlice<'_>]) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if self.closed {
+            return Poll::Ready(Err(fixed_io(
+                io::ErrorKind::BrokenPipe,
+                "relay_upload_closed",
+            )));
+        }
+        let Some(binding) = self.binding.as_mut() else {
+            return Poll::Ready(Err(fixed_io(
+                io::ErrorKind::PermissionDenied,
+                "relay_upload_not_authenticated",
+            )));
+        };
+        if binding.cancelled.as_mut().poll(cx).is_ready() {
+            self.closed = true;
+            return Poll::Ready(Err(fixed_io(
+                io::ErrorKind::PermissionDenied,
+                "relay_account_revoked",
+            )));
+        }
+        match binding.meter.poll_upload_vectored(bytes, write) {
+            Poll::Ready(result) => {
+                // TCP only needs empty/nonempty here; actual n was bounded and
+                // counted by the meter under the raw socket poll's lock.
+                Poll::Ready(self.finish_write(
+                    usize::from(bytes.iter().any(|bytes| !bytes.is_empty())),
+                    false,
+                    result,
+                ))
+            }
             Poll::Pending => Poll::Pending,
         }
     }
@@ -102,26 +141,26 @@ impl UploadState {
     ) -> io::Result<usize> {
         let meter = self.receive_meter()?;
         match meter.poll_upload(bytes, true, |allowed| Poll::Ready(write(allowed))) {
-            Poll::Ready(result) => self.finish_write(bytes, true, result),
+            Poll::Ready(result) => self.finish_write(bytes.len(), true, result),
             Poll::Pending => unreachable!("synchronous datagram operation cannot be pending"),
         }
     }
 
     fn finish_write(
         &mut self,
-        bytes: &[u8],
+        length: usize,
         datagram: bool,
         result: Result<usize, UploadFailure>,
     ) -> io::Result<usize> {
         match result {
-            Ok(0) if !bytes.is_empty() => {
+            Ok(0) if length != 0 => {
                 self.closed = true;
                 Err(fixed_io(
                     io::ErrorKind::WriteZero,
                     "relay_target_write_zero",
                 ))
             }
-            Ok(n) if datagram && n != bytes.len() => {
+            Ok(n) if datagram && n != length => {
                 // The actual n has been charged exactly once. A datagram tail
                 // is never automatically emitted as a second UDP message.
                 self.closed = true;
@@ -176,6 +215,22 @@ impl AsyncWrite for TcpUpload {
         this.state.poll(cx, buf, false, |allowed| {
             Pin::new(&mut this.socket).poll_write(&mut socket_context, allowed)
         })
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let mut socket_context = Context::from_waker(cx.waker());
+        this.state.poll_vectored(cx, bytes, |allowed| {
+            Pin::new(&mut this.socket).poll_write_vectored(&mut socket_context, allowed)
+        })
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -307,3 +362,7 @@ impl UdpUpload {
 #[cfg(test)]
 #[path = "udp_concurrency_tests.rs"]
 mod concurrency_tests;
+
+#[cfg(test)]
+#[path = "upload_vectored_tests.rs"]
+mod vectored_tests;

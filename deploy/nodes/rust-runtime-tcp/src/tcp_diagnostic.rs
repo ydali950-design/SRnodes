@@ -41,6 +41,14 @@ impl<W> Writer<W> {
     pub fn new(inner: W, probe: TcpProbe, side: TcpWriteSide) -> Self {
         Self { inner, probe, side }
     }
+    fn observe(&self, result: &Poll<io::Result<usize>>) {
+        match result {
+            Poll::Pending => self.probe.write_pending(self.side),
+            Poll::Ready(result) => self
+                .probe
+                .write_ready(self.side, result.as_ref().copied().unwrap_or(0)),
+        }
+    }
 }
 
 impl<W: crate::queue::TargetWrite + Unpin> crate::queue::TargetWrite for Writer<W> {
@@ -50,13 +58,20 @@ impl<W: crate::queue::TargetWrite + Unpin> crate::queue::TargetWrite for Writer<
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.inner).poll_write_target(cx, bytes);
-        match &result {
-            Poll::Pending => self.probe.write_pending(self.side),
-            Poll::Ready(result) => self
-                .probe
-                .write_ready(self.side, result.as_ref().copied().unwrap_or(0)),
-        }
+        self.observe(&result);
         result
+    }
+    fn poll_write_target_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write_target_vectored(cx, bytes);
+        self.observe(&result);
+        result
+    }
+    fn is_target_write_vectored(&self) -> bool {
+        self.inner.is_target_write_vectored()
     }
 }
 
@@ -67,13 +82,20 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Writer<W> {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.inner).poll_write(cx, bytes);
-        match &result {
-            Poll::Pending => self.probe.write_pending(self.side),
-            Poll::Ready(result) => self
-                .probe
-                .write_ready(self.side, result.as_ref().copied().unwrap_or(0)),
-        }
+        self.observe(&result);
         result
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bytes);
+        self.observe(&result);
+        result
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)

@@ -77,3 +77,5 @@ cargo test --manifest-path deploy/nodes/rust-runtime-tcp/Cargo.toml --locked --o
 Windows 全目标编译和 Clippy 覆盖测试源码。Linux 交叉检查被本机缺少 `x86_64-linux-gnu-gcc` 阻断，错误来自 TLS 依赖 aws-lc-sys；不能写作 Linux 编译或运行通过。多地址真实黑洞超时、Mihomo 完整握手/重放/身份组合、真实 DNS/ACL 和长期负载仍由主任务验收。
 
 普通 TCP 成功字节计费新增测试覆盖 Pending/取消、短写后失败或撤销、计数容量裁剪、并发退役、控制/目标 FIFO、真实 socket 与诊断字节。仅完成本地格式与静态审查；运行结果由授权远端测试取得。
+
+普通 TCP 队列只合并相邻且计费类别相同的块，每次最多32片、128KiB，不跨控制/目标边界；仅用栈上切片元数据，不复制载荷、不等待凑批、不循环排空。写入成功后按返回 n 跨块推进游标，立即回到双向调度；Pending/失败/取消保留原游标。单块或不支持 vectored 的 writer 使用 scalar，诊断包装完整透传两种入口。旧 UDP-over-TCP 队列路径不参与本次聚合。确定性调用数测试要求32个1KiB块合并为1次、32个8KiB块受128KiB上限分为2次，并验证完整字节/FIFO/短写取消；这些是测试writer调用数，不代表公网提速或真实系统调用计数。

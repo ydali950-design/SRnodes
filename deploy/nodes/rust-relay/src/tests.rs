@@ -954,3 +954,39 @@ async fn one_udp_association_can_receive_while_its_send_is_pending() {
     .await
     .expect("bounded full duplex UDP fixture");
 }
+
+#[tokio::test]
+async fn legacy_udp_carrier_download_retries_keep_old_count_boundary_and_stop_on_revocation() {
+    timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (_read, write) = server.into_split();
+        let mut output = TcpDownload::handshake(write);
+        output.write_all(b"hello").await.unwrap();
+        let mut handshake = [0; 5];
+        client.read_exact(&mut handshake).await.unwrap();
+        assert_eq!(&handshake, b"hello");
+
+        let mut book = TrafficBook::new(1).unwrap();
+        let meter = book.open_account(9001, 17).unwrap();
+        let session = authenticated(&meter);
+        output.bind_authenticated(&session).unwrap();
+        assert!(output.bind_authenticated(&session).is_err());
+        assert_eq!(meter.snapshot().unwrap().d, 0);
+        // One full encoded target response is charged before its first write.
+        session.record_encoded_download(10).unwrap();
+        output.write_all(b"0123").await.unwrap();
+        assert_eq!(book.retire(&meter).unwrap().data, vec![row(17, 0, 10)]);
+        assert!(output.write_all(b"456789").await.is_err());
+        output.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"0123");
+        assert_eq!(meter.snapshot().unwrap().d, 10);
+    })
+    .await
+    .expect("bounded client download revocation fixture");
+}

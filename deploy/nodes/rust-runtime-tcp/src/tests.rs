@@ -1161,8 +1161,10 @@ async fn ordinary_tcp_download_queue_counts_target_socket_bytes_not_controls() {
             jz_runtime_transport::TcpWriteSide::Client,
         );
         let mut queue = Queue::default();
-        queue.push(b"CTRL".to_vec(), false).unwrap();
-        queue.push(b"target".to_vec(), true).unwrap();
+        queue.push(b"CT".to_vec(), false).unwrap();
+        queue.push(b"RL".to_vec(), false).unwrap();
+        queue.push(b"tar".to_vec(), true).unwrap();
+        queue.push(b"get".to_vec(), true).unwrap();
         queue.push(b"ACK".to_vec(), false).unwrap();
         while !queue.is_empty() {
             queue.write_download(&mut writer).await.unwrap();

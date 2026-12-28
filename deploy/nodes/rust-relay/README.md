@@ -93,3 +93,7 @@ cargo test --manifest-path deploy/nodes/rust-relay/Cargo.toml --locked --offline
 ## UDP首包结果来源的验证范围
 
 新增8项测试源码，覆盖精确同步errno白名单、相同ErrorKind但无系统错误码、其他系统错误码、就绪错误、未认证/撤销/计数容量、空包及普通成功后的回退关闭、短写/零写/非法返回、WouldBlock，以及真实回环socket上旧/新发送接口共享成功历史。合成系统调用返回只用于确定性验证分类与计费边界，不等同于真实路由故障。这8项已包含在本轮授权远端 Linux 隔离环境的 relay 48项测试中，全部通过。本机仅执行静态检查；此处的分类与计费验证不能替代生产路由、跨平台或长期负载验收。
+
+## 普通 TCP 有界聚合写入
+
+`TcpUpload`、`TcpDownload` 支持 vectored socket 写入，普通 TCP 目标下行使用显式 `poll_write_target_vectored`。上传及目标下行都在绑定账户短锁内先裁剪剩余累计容量，再调用一次实际 socket poll，只累计成功返回 n。最多32片提交给计量 socket；空片不制造流量，不支持将用户态缓存接入这个计费边界。AsyncWrite 的客户端控制/旧UDP载体入口仍不额外计费。没有新增配置或改变站点字段。
