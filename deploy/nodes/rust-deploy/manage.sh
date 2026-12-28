@@ -61,7 +61,7 @@ bounded() {
     if [[ $readonly_query == 1 ]]; then timeout_options+=(--foreground); fi
     timeout "${timeout_options[@]}" --kill-after=2s "$budget" "$@" </dev/null
 }
-manager_version=v0.1.5
+manager_version=v0.1.6
 paint() {
     if [[ -t 1 && -n ${TERM-} && ${TERM-} != dumb && ! -v NO_COLOR ]]; then
         builtin printf '\033[%sm%s\033[0m\n' "$1" "$2"
@@ -80,7 +80,7 @@ usage() {
     note '  SR 卸载节点 节点ID 确认   卸载指定节点，保留配置、版本和日志'
     note '  SR 卸载管理命令 确认     仅移除 SR 命令，保留所有节点'
     note '  SR --help          显示帮助'
-    note '菜单10更新程序：已选择节点时同步更新该节点，未选择节点时仅更新管理程序。'
+    note '菜单10更新程序：已选择节点时更新该节点，未选择节点时更新全部已安装节点；成功后更新管理程序。'
 }
 [[ $# == 1 && $1 == --help ]] && { usage; exit 0; }
 [[ ${BASH_VERSINFO[0]} -gt 4 || ( ${BASH_VERSINFO[0]} == 4 && ${BASH_VERSINFO[1]} -ge 3 ) ]] || fail '需要 Bash 4.3 或更新版本。'
@@ -641,7 +641,7 @@ download_deploy_worker() {
     local requested_mode=$1 requested_node=${2-} requested_action=${3-} stage stage_inode script code
     local deploy_pid= cancelled=0
     [[ $requested_mode == program || $requested_mode == docker ]] || fail '部署模式无效。'
-    [[ -z $requested_action || ( ( $requested_action == batch || $requested_action == manager ) && -z $requested_node ) ]] || fail '部署操作无效。'
+    [[ -z $requested_action || ( ( $requested_action == batch || $requested_action == all ) && -z $requested_node ) ]] || fail '部署操作无效。'
     [[ -z $requested_node ]] || valid_id "$requested_node" || fail '节点 ID 无效。'
     command -v curl >/dev/null || fail '缺少 curl，无法下载部署入口。'
     safe_chain /root || fail 'root 私有目录权限不安全。'
@@ -684,9 +684,9 @@ download_deploy_worker() {
         arguments+=(--node-id "$requested_node")
     elif [[ $requested_action == batch ]]; then
         arguments+=(--batch-add)
-    elif [[ $requested_action == manager ]]; then
+    elif [[ $requested_action == all ]]; then
         registration_check
-        arguments=(--install-manager)
+        arguments=(--update-all)
     fi
     (( cancelled == 0 )) || exit "$cancelled"
     if run_deploy_child /bin/bash "$script" "${arguments[@]}" 2>&3; then code=0; else code=$?; fi
@@ -694,11 +694,11 @@ download_deploy_worker() {
     if [[ $code != 0 ]]; then
         case $requested_action in
             batch) fail '批量添加未全部完成，请查看上方结果。' ;;
-            manager) fail '管理脚本更新未完成，请查看上方原因。' ;;
+            all) fail '全部节点与管理脚本更新未完成，请查看上方结果。' ;;
             *) fail '节点安装或更新未完成，请查看上方原因。' ;;
         esac
     fi
-    if [[ $requested_action == manager || -n $requested_node ]]; then registration_check; fi
+    if [[ $requested_action == all || -n $requested_node ]]; then registration_check; fi
     # Exit inside the function so EXIT cleanup can still read its local state.
     exit 0
 }
@@ -722,6 +722,121 @@ menu_deploy() {
     [[ $code != 130 && $code != 143 ]] || exit "$code"
     return "$code"
 }
+
+update_all_bundle() {
+    local bundle=$1 file actual capability record directory id index code=0
+    local child= cancelled=0 summary_enabled=0
+    local -a update_ids=() update_modes=() update_digests=() succeeded=() failed=() skipped=() pending=()
+    local -A checksums=() completed=()
+    # Only the checked bootstrap's sibling bundle can be consumed. Reject
+    # symlinks, hardlinks and writable ancestors before executing any file.
+    [[ $bundle == "$(dirname -- "$source_path")/jznode-rust-bundle" ]] &&
+        private_dir "$(dirname -- "$source_path")" && safe_file "$source_path" && private_dir "$bundle" \
+        || fail '批量更新安装包路径或权限不安全。'
+    for file in jz-node ca-certificates.crt SHA256SUMS install.sh configured-install.sh Dockerfile .dockerignore README.md BUILD.md; do
+        safe_file "$bundle/$file" || fail '批量更新安装包文件不安全或缺失。'
+    done
+    while IFS= read -r record || [[ -n $record ]]; do
+        [[ $record =~ ^([0-9a-f]{64})\ \ (jz-node|ca-certificates.crt|install.sh|Dockerfile|\.dockerignore)$ ]] \
+            || fail '批量更新安装包校验清单无效。'
+        file=${BASH_REMATCH[2]}
+        [[ ! -v checksums[$file] ]] || fail '批量更新安装包校验清单重复。'
+        checksums[$file]=${BASH_REMATCH[1]}
+    done < "$bundle/SHA256SUMS"
+    [[ ${#checksums[@]} == 5 ]] || fail '批量更新安装包校验清单不完整。'
+    for file in "${!checksums[@]}"; do
+        actual=$(digest "$bundle/$file") || fail '批量更新安装包摘要读取失败。'
+        [[ $actual == "${checksums[$file]}" ]] || fail '批量更新安装包校验失败。'
+    done
+    update_summary() {
+        local label item
+        local -a values=()
+        pending=()
+        for item in "${update_ids[@]}"; do [[ -v completed[$item] ]] || pending+=("$item"); done
+        note '========== 批量更新结果 =========='
+        for label in 成功 失败 跳过 未执行; do
+            case $label in
+                成功) values=("${succeeded[@]}") ;; 失败) values=("${failed[@]}") ;;
+                跳过) values=("${skipped[@]}") ;; 未执行) values=("${pending[@]}") ;;
+            esac
+            builtin printf '%s（%s）：' "$label" "${#values[@]}"
+            if (( ${#values[@]} )); then builtin printf ' %s' "${values[@]}"; note ''; else note '无'; fi
+        done
+    }
+    finish_update() {
+        local result=$?
+        trap - EXIT
+        if [[ $summary_enabled == 1 ]]; then update_summary; fi
+        exit "$result"
+    }
+    trap finish_update EXIT
+    trap 'cancelled=130; [[ -z $child ]] || kill -TERM "$child" 2>/dev/null || :' INT
+    trap 'cancelled=143; [[ -z $child ]] || kill -TERM "$child" 2>/dev/null || :' TERM
+    run_update_child() {
+        (( cancelled == 0 )) || exit "$cancelled"
+        "$@" </dev/null &
+        child=$!
+        if (( cancelled != 0 )); then kill -TERM "$child" 2>/dev/null || :; fi
+        if wait "$child"; then code=0; else code=$?; fi
+        if (( cancelled != 0 )); then
+            trap '' INT TERM
+            wait "$child" 2>/dev/null || :
+            code=$cancelled
+        fi
+        child=
+        return "$code"
+    }
+    if present "$base"; then
+        lock_node
+        for directory in "$base"/*; do
+            present "$directory/managed" || continue
+            id=${directory##*/}
+            valid_id "$id" || fail '受管节点目录 ID 无效，未执行更新。'
+            update_ids+=("$id")
+        done
+        summary_enabled=1
+        for id in "${update_ids[@]}"; do
+            if record=$(read_node "$id"; actual=$(digest "$base/$id/managed") || fail '节点管理摘要读取失败。'; builtin printf '%s|%s' "$mode" "$actual") &&
+                [[ $record =~ ^(program|docker)\|[0-9a-f]{64}$ ]]; then
+                update_modes+=("${record%%|*}"); update_digests+=("${record#*|}")
+            else
+                failed+=("$id"); completed[$id]=1
+                fail "节点 $id 的配置或管理身份校验失败，未执行任何节点更新。"
+            fi
+        done
+        # The installer acquires this same lock and checks the exact snapshot.
+        exec {node_lock_fd}>&-
+    fi
+    summary_enabled=1
+    (( cancelled == 0 )) || exit "$cancelled"
+    if (( ${#update_ids[@]} == 0 )); then note '没有已安装的受管节点，本次仅更新 SR 管理程序。'; exit 0; fi
+    # Query before changing any node. Old release installers must never receive
+    # the new update flag or silently reinstall stopped nodes.
+    capability=$(mktemp "$(dirname -- "$source_path")/.update-capability.XXXXXXXX") || fail '更新能力检查暂存失败。'
+    if run_update_child /bin/bash "$bundle/install.sh" --supports-update-existing > "$capability" 2>&3; then code=0; else code=$?; fi
+    if ! cmp -s "$capability" <(builtin printf '%s\n' srnodes-update-existing-v1); then code=1; fi
+    rm -- "$capability" || fail '更新能力检查清理失败。'
+    (( cancelled == 0 )) || exit "$cancelled"
+    [[ $code == 0 ]] \
+        || fail '安装包不支持保留节点状态的批量更新，尚未修改节点；请等待支持此功能的官方发布版。'
+    for index in "${!update_ids[@]}"; do
+        id=${update_ids[index]}
+        (( cancelled == 0 )) || exit "$cancelled"
+        note "正在更新节点 $id（$((index + 1))/${#update_ids[@]}）……"
+        if run_update_child /bin/bash "$bundle/install.sh" "${update_modes[index]}" --node-id "$id" \
+            --update-existing "${update_digests[index]}" 2>&3; then code=0; else code=$?; fi
+        completed[$id]=1
+        case $code in
+            0) succeeded+=("$id") ;;
+            20) skipped+=("$id") ;;
+            *) failed+=("$id"); note '更新已停止，后续节点未执行；已成功节点保留更新结果。'; exit "$code" ;;
+        esac
+        (( cancelled == 0 )) || exit "$cancelled"
+    done
+    exit 0
+}
+
+if [[ $# == 2 && $1 == --update-all-bundle ]]; then update_all_bundle "$2"; fi
 if [[ $# == 2 && ( $1 == --menu-snapshot || $1 == --node-details ) ]]; then
     # These internal branches only read managed state. Ignoring TERM keeps the
     # whole query subtree alive until GNU timeout's final KILL if any descendant
@@ -856,8 +971,10 @@ while true; do
                 note "本次更新节点 $selected 和 SR 管理程序。"
                 note '更新后会启动当前节点并启用自启动；配置保留，其他节点不变。'
             else
-                selected_mode=program; update_action=manager
-                note '当前未选择节点，本次仅更新 SR 管理程序；所有节点保持不变。'
+                selected_mode=program; update_action=all
+                note '当前未选择节点，本次更新全部已安装的受管节点，最后更新 SR 管理程序。'
+                note '保留各节点的运行/停止、自启动或重启策略以及配置；已卸载节点跳过。'
+                note '任何节点失败或取消立即停止后续更新；已成功节点不回滚。'
             fi
             note '目标版本：官方当前发布版（由官方部署入口提供）。'
             menu_confirm '是否开始更新？' || { note '操作已取消。'; continue; }

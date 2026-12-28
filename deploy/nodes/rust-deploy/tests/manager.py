@@ -160,7 +160,7 @@ if args[0]=='install':
         print('synthetic_batch_waiting',flush=True)
         time.sleep(1)
         state['installer_continued']=True
-    if (args[1:]==['--install-manager'] or
+    if (args[1:]==['--update-all'] or
         (len(args)==4 and args[1] in ('program','docker') and args[2]=='--node-id')):
         script=os.environ['SR_MANAGER_NEXT_SCRIPT']
         for action in ('--check-register','--register'):
@@ -663,7 +663,7 @@ class Harness:
         self.patch_state(enabled_failure=False)
         transcript = self.menu([('请输入选项：', b'0\n')])
         self.check('grouped_colored_menu_and_overview',
-                   all(label in transcript for label in ('管理脚本 v0.1.5', '安装与更新', '卸载与退出',
+                   all(label in transcript for label in ('管理脚本 v0.1.6', '安装与更新', '卸载与退出',
                                                          '10. 更新程序', '[自启：是]',
                                                          '/etc/jznode-rust/901/config.json'))
                    and '13.' not in transcript and '\x1b[1;36m' in transcript)
@@ -825,10 +825,11 @@ class Harness:
         before_calls = len(self.calls.read_text().splitlines())
         transcript = self.menu([('请输入选项：', b'10\n'), ('[Y/n]（回车执行）：', b'\n')])
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
-        self.check('manager_update_only_updates_script_and_exits_old_menu',
-                   self.state_value('installer_args') == ['--install-manager']
+        self.check('unselected_update_uses_all_nodes_entry_and_exits_old_menu',
+                   self.state_value('installer_args') == ['--update-all']
                    and '程序更新完成。请重新输入 SR' in transcript
-                   and '当前未选择节点，本次仅更新 SR 管理程序' in transcript
+                   and '当前未选择节点，本次更新全部已安装的受管节点' in transcript
+                   and '保留各节点的运行/停止、自启动或重启策略以及配置' in transcript
                    and all((CONFIG / node / 'config.json').read_bytes() == data
                            for node, data in configs_before.items())
                    and self.state_value('901') == 'active' and self.state_value('902') == 'active'

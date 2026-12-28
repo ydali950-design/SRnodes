@@ -75,6 +75,10 @@ gh() {
     return 89
 }
 flock() {
+    if [[ ${SRNODES_TEST_UPDATE_REGISTER_FAIL-} == 1 && $# == 2 && $1 == -n &&
+          $(readlink -- "/proc/$BASHPID/fd/$2") == /usr/local/lib/srnodes-manager/register.lock ]]; then
+        return 1
+    fi
     if [[ ${SRNODES_TEST_REGISTER_WAIT-} == 1 && $# == 2 && $1 == -n &&
           $(readlink -- "/proc/$BASHPID/fd/$2") == /usr/local/lib/srnodes-manager/register.lock ]]; then
         builtin printf '%s\n' synthetic_registration_waiting >&3
@@ -155,10 +159,16 @@ exec /bin/bash "$@"
 INSTALLER = b'''#!/bin/bash
 set +x
 set -eu
+if [[ $# == 1 && $1 == --supports-update-existing ]]; then
+    [[ ${SRNODES_TEST_FAILURE-} != unsupported_update ]] || exit 1
+    printf '%s\\n' srnodes-update-existing-v1
+    if [[ ${SRNODES_TEST_FAILURE-} == malformed_capability ]]; then printf '\\n'; fi
+    exit 0
+fi
 exec python3 "$SRNODES_TEST_RECORDER" "$@"
 '''
 
-RECORDER = '''import hashlib,json,os,pathlib,signal,sys,time
+RECORDER = '''import fcntl,hashlib,json,os,pathlib,signal,sys,time
 data=sys.stdin.buffer.read()
 lines=data.splitlines()
 key=lines[1] if len(lines)>1 else b''
@@ -166,7 +176,32 @@ record={'args':sys.argv[1:],'stdin_sha256':hashlib.sha256(data).hexdigest(),
         'credential_in_environment':bool(key) and any(key in value.encode() for value in os.environ.values()),
         'credential_in_arguments':bool(key) and any(key in value.encode() for value in sys.argv)}
 target=pathlib.Path(os.environ['SRNODES_TEST_RESULT'])
-if '--create-only' in sys.argv:
+if '--update-existing' in sys.argv:
+    assert len(sys.argv)==6 and sys.argv[2]=='--node-id' and sys.argv[4]=='--update-existing'
+    node=sys.argv[3]
+    lock=open('/etc/jznode-rust/deploy.lock','a')
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    managed=pathlib.Path('/etc/jznode-rust')/node/'managed'
+    assert hashlib.sha256(managed.read_bytes()).hexdigest()==sys.argv[5]
+    assert managed.read_text().splitlines()[3]==sys.argv[1]
+    record['node']=node
+    with target.open('a') as stream:
+        stream.write(json.dumps(record)+'\\n')
+    if os.environ.get('SRNODES_TEST_UPDATE_HOLD')==node:
+        process=pathlib.Path('/proc/self/stat').read_text().split(') ',1)[1].split()
+        probe=pathlib.Path(os.environ['SRNODES_TEST_UPDATE_PROBE'])
+        probe.write_text(json.dumps({'pid':os.getpid(),'starttime':process[19]}))
+        def cancelled(*_):
+            probe.with_suffix('.cancelled').write_text('rollback-completed')
+            print('synthetic_update_cancelled',file=sys.stderr,flush=True)
+            sys.exit(143)
+        signal.signal(signal.SIGTERM,cancelled)
+        signal.signal(signal.SIGINT,cancelled)
+        print('synthetic_update_waiting',file=sys.stderr,flush=True)
+        time.sleep(10)
+        probe.with_suffix('.continued').write_text('unexpected')
+    code=json.loads(os.environ.get('SRNODES_TEST_UPDATE_EXITS','{}')).get(node,0)
+elif '--create-only' in sys.argv:
     node=lines[2].decode()
     record['node']=node
     with target.open('a') as stream:
@@ -377,12 +412,16 @@ def interactive_run(command, env, inputs, prompts=None, interrupt=None, raw_inpu
 
 
 def build_archive(path, variant):
+    bodies = {name: INSTALLER if name == "install.sh" else b"synthetic bootstrap fixture\n" for name in FILES}
+    bodies["SHA256SUMS"] = ''.join(hashlib.sha256(bodies[name]).hexdigest() + '  ' + name + '\n'
+                                    for name in ('jz-node', 'ca-certificates.crt', 'install.sh',
+                                                 'Dockerfile', '.dockerignore')).encode()
     with tarfile.open(path, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
         folder = tarfile.TarInfo("jznode-rust-bundle/")
         folder.type, folder.mode = tarfile.DIRTYPE, 0o700
         archive.addfile(folder)
         for name in FILES:
-            body = INSTALLER if name == "install.sh" else b"synthetic bootstrap fixture\n"
+            body = bodies[name]
             item = tarfile.TarInfo("jznode-rust-bundle/" + name)
             item.mode, item.size = 0o600, len(body)
             if name == "install.sh" and variant in ("symlink", "hardlink"):
@@ -588,6 +627,120 @@ def batch_cases(output, command_prefix, base_env, key, result):
         result["checks"].append({"name": name, "status": "passed", "exit_code": completed.returncode})
 
 
+def update_cases(output, command_prefix, base_env, result):
+    root = Path('/etc/jznode-rust')
+    require(not root.exists() and not root.is_symlink(), 'update_fixture_requires_fresh_config_root')
+    cases = [
+        {'name': 'update_mixed_three'},
+        {'name': 'update_no_nodes', 'ids': []},
+        {'name': 'update_no_nodes_old_package', 'ids': [], 'variant': 'unsupported_update'},
+        {'name': 'update_uninstalled_skip', 'exits': {'902': 20}, 'skipped': ['902']},
+        {'name': 'update_middle_failure', 'exits': {'902': 42}, 'code': 42,
+         'visited': ['901', '902'], 'failed': ['902'], 'pending': ['903']},
+        {'name': 'update_first_failure', 'exits': {'901': 1}, 'code': 1,
+         'visited': ['901'], 'failed': ['901'], 'pending': ['902', '903']},
+        {'name': 'update_invalid_managed', 'invalid': 'managed', 'code': 1, 'visited': [],
+         'failed': ['902'], 'pending': ['901', '903']},
+        {'name': 'update_changed_config', 'invalid': 'config.json', 'code': 1, 'visited': [],
+         'failed': ['902'], 'pending': ['901', '903']},
+        {'name': 'update_old_release_rejected', 'variant': 'unsupported_update', 'code': 1, 'visited': []},
+        {'name': 'update_capability_extra_output_rejected', 'variant': 'malformed_capability',
+         'code': 1, 'visited': []},
+        {'name': 'update_download_failure', 'variant': 'download', 'code': 1, 'visited': []},
+        {'name': 'update_registration_failure', 'register_fail': True, 'code': 1},
+        {'name': 'update_ctrl_c', 'interrupt': 'ctrl_c', 'code': 130, 'visited': ['901', '902'],
+         'failed': ['902'], 'pending': ['903']},
+        {'name': 'update_parent_term', 'interrupt': 'parent_term', 'code': 143, 'visited': ['901', '902'],
+         'failed': ['902'], 'pending': ['903']},
+    ]
+    for case in cases:
+        name = case['name']
+        folder = output / name
+        folder.mkdir(mode=0o700)
+        archive, record, downloads = folder / ARCHIVE, folder / 'invocations.jsonl', folder / 'downloads.txt'
+        variant = case.get('variant', 'valid')
+        build_archive(archive, variant)
+        ids = case.get('ids', ['901', '902', '903'])
+        root.mkdir(mode=0o700)
+        root_identity = identity(root)
+        try:
+            (root / 'deploy.lock').write_text('')
+            snapshots = {}
+            for node in ids:
+                directory = root / node
+                directory.mkdir(mode=0o700)
+                config = directory / 'config.json'
+                config.write_text('synthetic-private-config-' + node)
+                (directory / 'DNS.toml').write_text('synthetic-private-dns-' + node)
+                (directory / 'managed').write_text('\n'.join(['jznode-rust-managed-v1', node, 'a' * 64,
+                    'docker' if node == '903' else 'program', hashlib.sha256(config.read_bytes()).hexdigest()]) + '\n')
+            if case.get('invalid'):
+                (root / '902' / case['invalid']).write_text('synthetic-invalid-identity')
+            for path in root.glob('*/*'):
+                snapshots[str(path)] = (identity(path), path.read_bytes())
+            previous_manager = (identity(MANAGER_COMMAND), MANAGER_COMMAND.read_bytes(),
+                                (MANAGER_ROOT / 'managed').read_bytes())
+            env = dict(base_env, SRNODES_TEST_ARCHIVE=str(archive), SRNODES_TEST_RESULT=str(record),
+                       SRNODES_TEST_FAILURE=variant, SRNODES_TEST_DOWNLOADS=str(downloads),
+                       SRNODES_TEST_GH_CALL=str(folder / 'gh-called'),
+                       SRNODES_TEST_UPDATE_EXITS=json.dumps(case.get('exits', {})),
+                       SRNODES_TEST_UPDATE_REGISTER_FAIL='1' if case.get('register_fail') else '0',
+                       SRNODES_TEST_UPDATE_HOLD='902' if case.get('interrupt') else '',
+                       SRNODES_TEST_UPDATE_PROBE=str(folder / 'process.json'))
+            command = [*command_prefix, '--update-all']
+            if case.get('interrupt'):
+                completed = interactive_run(command, env, [], [],
+                    ('synthetic_update_waiting', case['interrupt']), check_terminal=True,
+                    evidence=(folder, []))
+            else:
+                completed = subprocess.run(command, input=b'', env=env, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, timeout=45, check=False)
+            transcript = completed.stdout + completed.stderr
+            save_redacted_transcript(folder, transcript, [])
+            require(completed.returncode == case.get('code', 0), name + '_exit')
+            visited = case.get('visited', ids)
+            entries = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
+            require([entry['node'] for entry in entries] == visited, name + '_ordered_nodes')
+            for entry in entries:
+                node = entry['node']
+                require(entry['args'] == ['docker' if node == '903' else 'program', '--node-id', node,
+                         '--update-existing', hashlib.sha256((root / node / 'managed').read_bytes()).hexdigest()],
+                        name + '_exact_identity_and_preserve_state_flag')
+                require(entry['stdin_sha256'] == hashlib.sha256(b'').hexdigest()
+                        and not entry['credential_in_environment'] and not entry['credential_in_arguments'],
+                        name + '_no_credentials')
+            expected_downloads = ['manager_raw', ARCHIVE]
+            if variant != 'download': expected_downloads.append(ARCHIVE + '.sha256')
+            require(downloads.read_text().splitlines() == expected_downloads, name + '_one_bundle_download')
+            require(all(identity(Path(path)) == old_identity and Path(path).read_bytes() == data
+                        for path, (old_identity, data) in snapshots.items()), name + '_config_dns_managed_unchanged')
+            success = case.get('code', 0) == 0
+            require((identity(MANAGER_COMMAND) != previous_manager[0]) == success, name + '_register_only_after_success')
+            require(MANAGER_COMMAND.read_bytes() == previous_manager[1]
+                    and (MANAGER_ROOT / 'managed').read_bytes() == previous_manager[2], name + '_manager_identity')
+            require(('全部节点处理及 SR 管理程序更新完成。'.encode() in transcript) == success,
+                    name + '_completion_status')
+            if variant == 'valid':
+                skipped, failed, pending = case.get('skipped', []), case.get('failed', []), case.get('pending', [])
+                succeeded = [node for node in visited if node not in skipped + failed]
+                for label, values in [('成功', succeeded), ('失败', failed), ('跳过', skipped), ('未执行', pending)]:
+                    text = label + '（' + str(len(values)) + '）：' + (' ' + ' '.join(values) if values else '无')
+                    require(text.encode() in transcript, name + '_summary_' + label)
+            if case.get('interrupt'):
+                probe_path = folder / 'process.json'
+                probe = json.loads(probe_path.read_text())
+                process_path = Path('/proc') / str(probe['pid']) / 'stat'
+                if process_path.exists():
+                    fields = process_path.read_text().split(') ', 1)[1].split()
+                    require(fields[19] != probe['starttime'] or fields[0] == 'Z', name + '_child_stopped')
+                require(probe_path.with_suffix('.cancelled').read_text() == 'rollback-completed'
+                        and not probe_path.with_suffix('.continued').exists(), name + '_rollback_waited')
+            result['checks'].append({'name': name, 'status': 'passed', 'exit_code': completed.returncode})
+        finally:
+            require(identity(root) == root_identity and not root.is_symlink(), 'update_fixture_root_changed')
+            shutil.rmtree(root)
+
+
 def main():
     os.umask(0o077)
     output = None
@@ -768,6 +921,8 @@ def main():
             result["checks"].append({"name": name, "status": "passed", "exit_code": completed.returncode})
         batch_cases(output, ["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
                              "bootstrap-fixture", str(args.script)], env, key, result)
+        update_cases(output, ["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
+                             "bootstrap-fixture", str(args.script)], env, result)
         require(hashlib.sha256(args.script.read_bytes()).hexdigest() == source_digest, "source_changed")
         require(not (CACHE / "bootstrap-traversal-marker").exists(), "archive_traversal")
         result["status"] = "passed"
