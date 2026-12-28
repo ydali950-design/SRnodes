@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "tcp_rate_reuse_tests.rs"]
+mod rate_reuse_tests;
+
 #[tokio::test]
 async fn unlimited_choice_requires_every_applicable_direction_rate() {
     for multi_user in [false, true] {

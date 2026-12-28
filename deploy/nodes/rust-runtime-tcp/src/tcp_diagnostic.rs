@@ -1,5 +1,6 @@
 //! The writer object survives a cancelled select branch. A pending write span
 //! therefore begins at the first Pending poll and ends at its actual result.
+#[cfg(test)]
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -8,8 +9,10 @@ use std::task::{Context, Poll};
 use jz_runtime_transport::{TcpProbe, TcpWriteSide};
 use tokio::io::AsyncWrite;
 
+#[cfg(test)]
 use crate::{BlockFuture, TransportError};
 
+#[cfg(test)]
 pub(super) async fn rate(
     future: &mut Option<BlockFuture>,
     probe: &TcpProbe,

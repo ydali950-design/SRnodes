@@ -3,6 +3,9 @@ use jz_node_relay::TcpUpload;
 use jz_runtime_session::{MAX_ENCODED_OUTPUT, MAX_PLAINTEXT_OUTPUT};
 use jz_runtime_transport::{TcpProbe, TcpWriteSide, TCP_IDLE_TIMEOUT};
 
+#[path = "tcp_rate_wait.rs"]
+pub(super) mod rate_wait;
+
 pub(super) struct ClientInput {
     pub payload: Vec<u8>,
     /// The handshake's fixed-size read allocation becomes the relay buffer.
@@ -35,8 +38,13 @@ pub(super) async fn drive<C: Codec>(
     let mut target_buffer = vec![0; STREAM_BUFFER];
     let unlimited_upload = context.throttle_is_unlimited(true)?;
     let unlimited_download = context.throttle_is_unlimited(false)?;
-    let mut upload_rate = None;
-    let mut download_rate = None;
+    // A pending throttle borrows only the context. Its payload remains in this
+    // direction's read buffer, which cannot be read again until it completes.
+    let upload_rate = None;
+    let download_rate = None;
+    tokio::pin!(upload_rate, download_rate);
+    let mut upload_size = 0;
+    let mut download_size = 0;
     let mut controls = queue::Controls::default();
     let mut client_eof = false;
     let mut target_eof = false;
@@ -72,14 +80,15 @@ pub(super) async fn drive<C: Codec>(
                     receive_upload(codec, &client_buffer[..size], &mut upload, &mut output,
                         &mut controls, download_closed, context)?;
                 } else {
-                    upload_rate = Some(rate_block(context, client_buffer[..size].to_vec(), true));
+                    upload_size = size;
+                    upload_rate.set(Some(context.throttle(size, true)));
                 }
                 size > 0
             }
-            result = tcp_diagnostic::rate(&mut upload_rate, &probe, true), if upload_rate.is_some() => {
-                let bytes = result?;
-                upload_rate = None;
-                receive_upload(codec, &bytes, &mut upload, &mut output,
+            result = rate_wait::wait(upload_rate.as_mut(), &probe, true), if upload_rate.is_some() => {
+                result?;
+                upload_rate.set(None);
+                receive_upload(codec, &client_buffer[..upload_size], &mut upload, &mut output,
                     &mut controls, download_closed, context)?;
                 false
             }
@@ -92,14 +101,17 @@ pub(super) async fn drive<C: Codec>(
                 probe.target_read(size);
                 if size == 0 { target_eof = true; }
                 else if unlimited_download { encode_download(codec, &target_buffer[..size], &mut output, context)?; }
-                else { download_rate = Some(rate_block(context, target_buffer[..size].to_vec(), false)); }
+                else {
+                    download_size = size;
+                    download_rate.set(Some(context.throttle(size, false)));
+                }
                 size > 0
             }
-            result = tcp_diagnostic::rate(&mut download_rate, &probe, false), if download_rate.is_some()
+            result = rate_wait::wait(download_rate.as_mut(), &probe, false), if download_rate.is_some()
                 && controls.is_empty() && output.room_for_target(MAX_ENCODED_OUTPUT) => {
-                let bytes = result?;
-                download_rate = None;
-                encode_download(codec, &bytes, &mut output, context)?;
+                result?;
+                download_rate.set(None);
+                encode_download(codec, &target_buffer[..download_size], &mut output, context)?;
                 false
             }
             result = queue::advance(&mut output, &mut client_write, Some(&context.account), shutdown_download), if !download_closed => {
