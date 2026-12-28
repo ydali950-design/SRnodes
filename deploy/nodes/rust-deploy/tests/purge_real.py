@@ -36,6 +36,20 @@ def process_stopped(record):
         return True
 
 
+def process_evidence(record):
+    value = {"pid": record["pid"], "expected_starttime": record["starttime"],
+             "starttime": None, "state": None, "ppid": None, "pgrp": None,
+             "session": None, "present": False, "stopped": True}
+    try:
+        fields = (Path("/proc") / str(record["pid"]) / "stat").read_text().split(") ", 1)[1].split()
+    except FileNotFoundError:
+        return value
+    value.update(starttime=fields[19], state=fields[0], ppid=int(fields[1]),
+                 pgrp=int(fields[2]), session=int(fields[3]), present=True,
+                 stopped=fields[19] != record["starttime"] or fields[0] == "Z")
+    return value
+
+
 class Harness(retained.Harness):
     def __init__(self, args, deploy, proxy, module, isolation):
         self.manager_registry = None
@@ -283,13 +297,23 @@ while True:
             cancelled_at = time.monotonic()
             process.send_signal(signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=15)
+            observed = [process_evidence(record) for record in records]
+            self.result["parent_term_process_evidence"] = {
+                "parent_pid": process.pid, "parent_exit_code": process.returncode,
+                "seconds_after_signal": round(time.monotonic() - cancelled_at, 6),
+                "immediately_after_parent_exit": observed}
+            self.save()
             require(process.returncode == 143, "parent_term_exit_not_143")
             require(time.monotonic() - cancelled_at < 8, "parent_term_waited_for_blocked_command")
-            require(all(process_stopped(record) for record in records), "parent_term_left_uninstall_child_alive")
+            require(all(item["stopped"] for item in observed), "parent_term_left_uninstall_child_alive")
             self.unchanged(before, "parent_only_term_preserves_nodes_before_first_mutation")
             self.check("parent_only_term_reaches_and_reaps_all_recorded_processes", parent_only_signal=True,
                        actual_blocking_step_observed=True, recorded_processes=len(records), exit_code=143)
         finally:
+            evidence = self.result.setdefault("parent_term_process_evidence", {
+                "parent_pid": process.pid, "parent_exit_code": process.poll()})
+            evidence["before_test_cleanup"] = [process_evidence(record) for record in records]
+            self.save()
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
                 try:
