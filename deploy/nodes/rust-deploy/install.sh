@@ -149,10 +149,10 @@ container_identity() {
     "${docker_cmd[@]}" container inspect --format '{{.Id}}|{{index .Config.Labels "io.jznode.site-sha256"}}|{{index .Config.Labels "io.jznode.node-id"}}|{{if index .Config.Labels "io.jznode.runtime"}}{{index .Config.Labels "io.jznode.runtime"}}{{else}}absent{{end}}|{{if index .Config.Labels "io.jznode.traffic-mode"}}{{index .Config.Labels "io.jznode.traffic-mode"}}{{else}}absent{{end}}' "$1"
 }
 ours() {
-    local actual
+    local actual install_id
     actual=$(container_identity "$1") || return 1
-    [[ $actual == "$1|$site_sha|$node_id|rust-v1|absent" ]] &&
-        [[ $("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.install-id"}}' "$1") == "${transaction##*/}" ]]
+    install_id=$("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.install-id"}}' "$1") || return 1
+    [[ $actual == "$1|$site_sha|$node_id|rust-v1|absent" && $install_id == "${transaction##*/}" ]]
 }
 expected_unit() {
     builtin printf '%s\n' \
@@ -167,22 +167,41 @@ expected_unit() {
         'ReadWritePaths=/run/jznode-rust' 'StandardOutput=journal' 'StandardError=journal' \
         '[Install]' 'WantedBy=multi-user.target'
 }
+unit_definition_matches() {
+    local fragment drop_ins
+    fragment=$(systemctl show --property=FragmentPath --value "$unit") || return 1
+    drop_ins=$(systemctl show --property=DropInPaths --value "$unit") || return 1
+    [[ $fragment == "$unit_path" && -z $drop_ins ]]
+}
 program_identity_matches() {
-    safe_file "$unit_path" && [[ $(inode "$unit_path") == "$existing_unit_inode" ]] &&
-        cmp -s "$unit_path" <(expected_unit) &&
-        [[ $(systemctl show --property=FragmentPath --value "$unit") == "$unit_path" &&
-           -z $(systemctl show --property=DropInPaths --value "$unit") ]]
+    local actual_inode
+    safe_file "$unit_path" || return 1
+    actual_inode=$(inode "$unit_path") || return 1
+    [[ $actual_inode == "$existing_unit_inode" ]] && cmp -s "$unit_path" <(expected_unit) &&
+        unit_definition_matches
+}
+program_backend_absent() {
+    local fragment drop_ins state pid
+    fragment=$(systemctl show --property=FragmentPath --value "$unit") || return 1
+    drop_ins=$(systemctl show --property=DropInPaths --value "$unit") || return 1
+    state=$(systemctl show --property=ActiveState --value "$unit") || return 1
+    pid=$(systemctl show --property=MainPID --value "$unit") || return 1
+    [[ -z $fragment && -z $drop_ins && $state == inactive && $pid == 0 ]]
 }
 old_container_matches() {
-    [[ $(container_identity "$old_container") == "$old_container_identity" &&
-       $("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.install-id"}}' "$old_container") == "$old_install_id" ]]
+    local actual install_id
+    actual=$(container_identity "$old_container") || return 1
+    install_id=$("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.install-id"}}' "$old_container") || return 1
+    [[ $actual == "$old_container_identity" && $install_id == "$old_install_id" ]]
 }
 read_program_state() {
-    local state pid enabled_code=0
+    local state pid sub_state enabled_code=0
     state=$(systemctl show --property=ActiveState --value "$unit") || return 1
     pid=$(systemctl show --property=MainPID --value "$unit") || return 1
     case $state in
-        active) [[ $pid =~ ^[1-9][0-9]*$ && $(systemctl show --property=SubState --value "$unit") == running ]] || return 1 ;;
+        active)
+            sub_state=$(systemctl show --property=SubState --value "$unit") || return 1
+            [[ $pid =~ ^[1-9][0-9]*$ && $sub_state == running ]] || return 1 ;;
         inactive|failed) [[ $pid == 0 ]] || return 1 ;;
         *) return 1 ;;
     esac
@@ -382,7 +401,8 @@ if [[ $docker_available == 1 ]]; then
     while IFS= read -r matching_id; do
         [[ -n $matching_id ]] || continue
         [[ $matching_id =~ ^[0-9a-f]{64}$ ]] || fail 'Docker 节点身份列表无效。'
-        IFS='|' read -r matching_name matching_state matching_policy matching_site matching_node < <("${docker_cmd[@]}" container inspect --format '{{.Name}}|{{.State.Status}}|{{.HostConfig.RestartPolicy.Name}}|{{index .Config.Labels "io.jznode.site-sha256"}}|{{index .Config.Labels "io.jznode.node-id"}}' "$matching_id") || fail 'Docker 节点状态读取失败。'
+        matching_value=$("${docker_cmd[@]}" container inspect --format '{{.Name}}|{{.State.Status}}|{{.HostConfig.RestartPolicy.Name}}|{{index .Config.Labels "io.jznode.site-sha256"}}|{{index .Config.Labels "io.jznode.node-id"}}' "$matching_id") || fail 'Docker 节点状态读取失败。'
+        IFS='|' read -r matching_name matching_state matching_policy matching_site matching_node <<< "$matching_value" || fail 'Docker 节点状态读取失败。'
         [[ $matching_site == "$site_sha" && $matching_node == "$node_id" ]] || continue
         [[ $matching_name != "/$old_name" ]] || continue
         [[ ( $matching_state == exited || $matching_state == created ) && $matching_policy == no ]] || fail '同节点存在其他可运行容器，未停止任何容器。'
@@ -428,10 +448,7 @@ if [[ -n $update_existing ]]; then
         if ! present "$unit_path" && ! present "$node_dir/current"; then
             [[ $marked_uninstalled == 1 ]] || fail '已有程序后台缺失，拒绝重新安装。'
             systemctl cat "$unit" >/dev/null 2>&1 && fail '同名服务仍然存在，拒绝跳过。'
-            [[ -z $(systemctl show --property=FragmentPath --value "$unit") &&
-               -z $(systemctl show --property=DropInPaths --value "$unit") &&
-               $(systemctl show --property=ActiveState --value "$unit") == inactive &&
-               $(systemctl show --property=MainPID --value "$unit") == 0 ]] || fail '服务后台未确认消失，拒绝跳过。'
+            program_backend_absent || fail '服务后台未确认消失，拒绝跳过。'
             creation_skipped=1
             note '节点已卸载，已跳过批量更新。'
             exit 20
@@ -461,8 +478,9 @@ if [[ -n $update_existing ]]; then
         identity_value=$(container_identity "$old_name") || fail '已有容器身份读取失败。'
         IFS='|' read -r existing_container existing_site existing_node existing_runtime existing_traffic extra <<< "$identity_value"
         [[ $existing_container =~ ^[0-9a-f]{64}$ &&
-           $identity_value == "$existing_container|$site_sha|$node_id|rust-v1|absent" && -z $extra &&
-           $("${docker_cmd[@]}" container inspect --format '{{.Name}}' "$existing_container") == "/$old_name" ]] || fail '已有容器身份不匹配，未停止。'
+           $identity_value == "$existing_container|$site_sha|$node_id|rust-v1|absent" && -z $extra ]] || fail '已有容器身份不匹配，未停止。'
+        existing_name=$("${docker_cmd[@]}" container inspect --format '{{.Name}}' "$existing_container") || fail '已有容器名称读取失败。'
+        [[ $existing_name == "/$old_name" ]] || fail '已有容器名称不匹配，未停止。'
         existing_state=$("${docker_cmd[@]}" container inspect --format '{{.State.Status}}' "$existing_container") || fail '已有容器状态读取失败。'
         [[ $existing_state == running || $existing_state == exited || $existing_state == created ]] || fail '已有容器状态不允许安全更新。'
         existing_policy=$("${docker_cmd[@]}" container inspect --format '{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}|{{.HostConfig.AutoRemove}}' "$existing_container") || fail '已有容器重启策略读取失败。'
@@ -549,7 +567,7 @@ if [[ $mode == program ]]; then
     expected_unit > "$transaction/unit"
     if present "$unit_path"; then
         [[ $managed_exists == 1 && -n $old_target ]] && safe_file "$unit_path" && cmp -s "$unit_path" "$transaction/unit" || fail '已有服务定义不受管理或已修改。'
-        [[ $(systemctl show --property=FragmentPath --value "$unit") == "$unit_path" && -z $(systemctl show --property=DropInPaths --value "$unit") ]] || fail '服务包含未管理的覆盖定义。'
+        unit_definition_matches || fail '服务包含未管理的覆盖定义。'
         if [[ -n $update_existing ]]; then
             program_identity_matches && [[ $(inode "$node_dir/current") == "$existing_current_inode" ]] || fail '已有程序身份在预检期间变化。'
             initial_state=$existing_state
@@ -586,7 +604,7 @@ if [[ $mode == program ]]; then
     current_changed=1
     mv -Tf -- "$current_stage" "$node_dir/current"
     systemctl daemon-reload >/dev/null
-    [[ $(systemctl show --property=FragmentPath --value "$unit") == "$unit_path" && -z $(systemctl show --property=DropInPaths --value "$unit") ]] || fail '服务包含未管理的覆盖定义。'
+    unit_definition_matches || fail '服务包含未管理的覆盖定义。'
     if [[ -z $update_existing || $old_active == 1 ]]; then
         [[ -z $update_existing ]] || program_identity_matches || fail '服务身份发生变化，拒绝启动。'
         program_started=1
@@ -608,22 +626,27 @@ else
     image_id=$(< "$transaction/image-id")
     [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || fail '镜像身份无效。'
     if container_exists "$old_name"; then
-        IFS='|' read -r old_container old_site old_node old_runtime old_traffic < <(container_identity "$old_name")
+        identity_value=$(container_identity "$old_name") || fail '已有容器身份读取失败。'
+        IFS='|' read -r old_container old_site old_node old_runtime old_traffic <<< "$identity_value"
         [[ $old_container =~ ^[0-9a-f]{64}$ && $old_site == "$site_sha" && $old_node == "$node_id" ]] || fail '已有容器身份不匹配，未停止。'
-        old_state=$("${docker_cmd[@]}" container inspect --format '{{.State.Status}}' "$old_container")
+        old_state=$("${docker_cmd[@]}" container inspect --format '{{.State.Status}}' "$old_container") || fail '已有容器状态读取失败。'
         [[ $old_state == running || $old_state == exited || $old_state == created ]] || fail '已有容器状态不允许安全迁移。'
-        IFS='|' read -r policy_name policy_count auto_remove < <("${docker_cmd[@]}" container inspect --format '{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}|{{.HostConfig.AutoRemove}}' "$old_container")
+        policy_value=$("${docker_cmd[@]}" container inspect --format '{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}|{{.HostConfig.AutoRemove}}' "$old_container") || fail '已有容器重启策略读取失败。'
+        IFS='|' read -r policy_name policy_count auto_remove <<< "$policy_value"
         [[ $auto_remove == false && $policy_count =~ ^[0-9]+$ ]] || fail '已有容器重启策略不受支持。'
         if [[ -n $update_existing ]]; then
+            existing_name=$("${docker_cmd[@]}" container inspect --format '{{.Name}}' "$old_container") || fail '已有容器名称读取失败。'
             [[ $old_container == "$existing_container" && $old_state == "$existing_state" &&
                "$policy_name|$policy_count|$auto_remove" == "$existing_policy" &&
-               $("${docker_cmd[@]}" container inspect --format '{{.Name}}' "$old_container") == "/$old_name" ]] &&
+               $existing_name == "/$old_name" ]] &&
                 old_container_matches || fail '已有容器身份或状态在预检期间变化。'
         fi
         if [[ $old_runtime == rust-v1 && $old_traffic == absent ]]; then
             [[ $managed_exists == 1 ]] || fail '已有 Rust 容器缺少管理身份。'
-            if [[ ( -n $update_existing || ( $old_state == running && $policy_name == unless-stopped ) ) && $("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.binary-sha256"}}' "$old_container") == "$binary_sha" &&
-                $("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.ca-sha256"}}' "$old_container") == "${expected[ca-certificates.crt]}" ]] &&
+            installed_binary_sha=$("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.binary-sha256"}}' "$old_container") || fail '已有容器程序摘要读取失败。'
+            installed_ca_sha=$("${docker_cmd[@]}" container inspect --format '{{index .Config.Labels "io.jznode.ca-sha256"}}' "$old_container") || fail '已有容器证书摘要读取失败。'
+            if [[ ( -n $update_existing || ( $old_state == running && $policy_name == unless-stopped ) ) && $installed_binary_sha == "$binary_sha" &&
+                $installed_ca_sha == "${expected[ca-certificates.crt]}" ]] &&
                 docker_dns_mount_matches "$old_container" &&
                 { [[ -n $update_existing && $old_state != running ]] ||
                   timeout --kill-after=1s 3s "${docker_cmd[@]}" exec "$old_container" /usr/local/bin/jz-node health --config /etc/jznode-rust/config.json </dev/null >/dev/null; }; then
@@ -686,8 +709,9 @@ else
         wait_healthy || fail 'Rust 容器健康检查超时。'
     fi
     if [[ -n $update_existing ]]; then
-        ours "$new_container" && [[ $("${docker_cmd[@]}" container inspect --format '{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}|{{.HostConfig.AutoRemove}}' "$new_container") == "$existing_policy" ]] || fail '新容器重启策略复核失败。'
-        new_state=$("${docker_cmd[@]}" container inspect --format '{{.State.Status}}' "$new_container")
+        policy_value=$("${docker_cmd[@]}" container inspect --format '{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}|{{.HostConfig.AutoRemove}}' "$new_container") || fail '新容器重启策略读取失败。'
+        ours "$new_container" && [[ $policy_value == "$existing_policy" ]] || fail '新容器重启策略复核失败。'
+        new_state=$("${docker_cmd[@]}" container inspect --format '{{.State.Status}}' "$new_container") || fail '新容器状态读取失败。'
         if [[ $old_running == 1 ]]; then [[ $new_state == running ]] || fail '容器未保持运行状态。'
         else [[ $new_state == created ]] || fail '容器未保持停止状态。'; fi
     fi

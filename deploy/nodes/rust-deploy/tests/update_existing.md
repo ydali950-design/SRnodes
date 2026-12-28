@@ -27,3 +27,5 @@ python3 ABS/tests/update_existing.py --mode docker --bundle ABS_VERIFIED_BUNDLE 
 范围限制：不代表线上网络、断电/SIGKILL、主机/daemon 重启、多节点并发验收。接口仅传 managed SHA，无法区分同内容同身份的人工重装代次；后台身份在持有 deploy.lock 时重新读取并用于本次操作，不沿用列举时的 PID/容器 ID。取消用例确认实际故障切换后发送 SIGTERM 并等待进程完成回滚，没有用 SIGKILL 充当取消验收。
 
 下一步：主任务集成后在上述远端隔离环境执行两种模式，记录 result.json；失败时先看 failed_stage 与同目录脱敏日志。
+
+审查修正：systemd 的 FragmentPath/DropInPaths/SubState，以及卸载确认四项属性，全部先保存输出并确认查询退出码，再判断值；Docker 名称、身份、版本标签和重启策略查询采用同样处理。新增运行节点 FragmentPath/DropInPaths/SubState 空输出失败注入，必须保留当前链接 inode、PID、运行/启用状态和配置；已卸载状态注入四项查询失败必须退出1，不能误报20。该追加用例仍只做本机静态检查，等待远端执行。

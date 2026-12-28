@@ -61,6 +61,16 @@ class UpdateExistingHarness(deploy.Harness):
         key = "enabled" if self.args.mode == "program" else "policy"
         return before[key] == after[key] and before["running"] == after["running"]
 
+    def rejected_property_query(self, property_name, bundle=None):
+        key = "BASH_FUNC_systemctl%%"
+        deploy.require(key not in self.env, "property_fault_function_already_set")
+        self.env[key] = ('() { if [[ $1 == show && $2 == --property=' + property_name
+                         + ' ]]; then return 42; fi; command systemctl "$@"; }')
+        try:
+            self.update("reject_failed_" + property_name + "_query", bundle=bundle, expected=1)
+        finally:
+            self.env.pop(key)
+
     def revised_bundle(self):
         binary = self.output / "revised-node"
         deploy.private_write(binary, (self.bundle / "jz-node").read_bytes()
@@ -156,6 +166,11 @@ class UpdateExistingHarness(deploy.Harness):
             finally:
                 deploy.private_rewrite(deploy.UNIT_PATH, original)
             self.unchanged(before, "changed_unit_rejection_does_not_stop_service")
+            files = self.files()
+            for property_name in ("FragmentPath", "DropInPaths", "SubState"):
+                self.rejected_property_query(property_name, bundle=self.output / "revised-bundle")
+                self.unchanged(before, "failed_" + property_name + "_query_cannot_switch_or_restart")
+            self.check("failed_systemd_identity_queries_preserve_files", self.files() == files)
             return
         item = self.inspect(deploy.CONTAINER_NAME)
         self.dc("pause_owned_container", "pause", item["id"])
@@ -280,6 +295,9 @@ class UpdateExistingHarness(deploy.Harness):
             deploy.private_write(marker, marker_body.replace(b"\n901\n", b"\n902\n"))
             self.update("wrong_marker_identity_fails", expected=1)
             deploy.private_rewrite(marker, marker_body)
+            if self.args.mode == "program":
+                for property_name in ("FragmentPath", "DropInPaths", "ActiveState", "MainPID"):
+                    self.rejected_property_query(property_name, bundle=self.fault)
             start = self.fixture.mark()
             self.update("exact_uninstalled_identity_skips", bundle=self.fault, expected=20)
             self.check("uninstalled_update_does_not_contact_api_or_recreate_backend",
