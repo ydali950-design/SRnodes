@@ -17,7 +17,7 @@ cargo build --manifest-path deploy/nodes/rust-runtime/Cargo.toml \
 
 配置/CLI及双部署入口见[部署说明](../rust-deploy/README.md)。`configure`只接收三行stdin并创建私有文件；`identity`只输出节点ID与站点摘要；`health`输出聚合JSON、健康时退出0；`run`注册SIGINT/SIGTERM后启动唯一运行时。API地址、认证口令、节点口令及返回内容不进入错误日志。
 
-支持`aes-128-cfb`、`aes-192-cfb`、`aes-256-cfb`、`chacha20-ietf`，组合`auth_aes128_md5`或`auth_aes128_sha1`及`tls1.2_ticket_auth`，普通端口和Host/Protocol多用户模式，TCP、原生UDP及UDP-over-TCP。`auth_aes128_sha1`为当前源码新增，验证范围见仓库`VALIDATION.md`，既有发布包不会自动获得此能力。非空协议/混淆参数、其他算法、旧SS分支和中转节点尚不支持，明确拒绝加载；不能宣称替代旧后端的所有功能。
+支持`aes-128-cfb`、`aes-192-cfb`、`aes-256-cfb`、`chacha20-ietf`，组合`auth_aes128_md5`或`auth_aes128_sha1`及`tls1.2_ticket_auth`，普通端口和Host/Protocol多用户模式，TCP、原生UDP及UDP-over-TCP。`auth_aes128_sha1`从v0.1.8开始提供，验证范围见仓库`VALIDATION.md`，旧发布包不会自动获得此能力。非空协议/混淆参数、其他算法、旧SS分支和中转节点尚不支持，明确拒绝加载；不能宣称替代旧后端的所有功能。
 
 上传仅统计成功写往目标的字节；未认证数据不归属任何用户。下行按完整编码块首次尝试发送前计一次，部分写重试不重复计。普通流量上报不含序号、确认协议或持久队列，丢失HTTP响应不自动重放。
 
