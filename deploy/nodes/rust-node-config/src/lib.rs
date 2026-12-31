@@ -352,7 +352,7 @@ impl NodeSnapshot {
             {
                 return Err(ConfigError::UnsupportedCipher);
             }
-            if settings.protocol != "auth_aes128_md5" {
+            if !["auth_aes128_md5", "auth_aes128_sha1"].contains(&settings.protocol.as_str()) {
                 return Err(ConfigError::UnsupportedProtocol);
             }
             if settings.obfs != "tls1.2_ticket_auth" {

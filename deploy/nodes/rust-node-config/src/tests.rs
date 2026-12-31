@@ -166,19 +166,68 @@ fn logical_users_survive_carrier_only_filtering() {
 }
 
 #[test]
+fn ordinary_listeners_accept_exact_md5_and_sha1_protocols() {
+    for protocol in ["auth_aes128_md5", "auth_aes128_sha1"] {
+        let mut row = user(7, 30007, 0);
+        row["protocol"] = json!(protocol);
+        let snapshot = NodeSnapshot::from_api(&node(), &json!([row]), &template()).unwrap();
+        assert_eq!(snapshot.users().len(), 1);
+        assert_eq!(snapshot.users()[&7].settings.protocol, protocol);
+        assert_eq!(snapshot.listeners().len(), 1);
+        assert_eq!(snapshot.listeners()[0].source_user_id, Some(7));
+        assert_eq!(snapshot.listeners()[0].settings.protocol, protocol);
+        assert!(snapshot.validate_runtime_support().is_ok());
+    }
+}
+
+#[test]
 fn synthetic_carrier_is_not_a_billable_id_zero() {
-    let mut node = node();
-    node["mu_only"] = json!(2);
-    node["method"] =
-        json!("31000,synthetic-carrier,aes-256-cfb,auth_aes128_md5,tls1.2_ticket_auth");
-    let snapshot = NodeSnapshot::from_api(&node, &json!([user(7, 30007, 0)]), &template()).unwrap();
-    assert_eq!(snapshot.users().len(), 1);
-    assert!(!snapshot.users().contains_key(&0));
-    assert_eq!(snapshot.listeners().len(), 1);
-    assert_eq!(snapshot.listeners()[0].source_user_id, None);
-    assert_eq!(snapshot.listeners()[0].mode, MultiUserMode::Host);
-    assert_eq!(snapshot.listeners()[0].port, 31000);
-    assert!(snapshot.validate_runtime_support().is_ok());
+    for protocol in ["auth_aes128_md5", "auth_aes128_sha1"] {
+        let mut node = node();
+        node["mu_only"] = json!(2);
+        node["method"] = json!(format!(
+            "31000,synthetic-carrier,aes-256-cfb,{protocol},tls1.2_ticket_auth"
+        ));
+        let snapshot =
+            NodeSnapshot::from_api(&node, &json!([user(7, 30007, 0)]), &template()).unwrap();
+        assert_eq!(snapshot.users().len(), 1);
+        assert!(!snapshot.users().contains_key(&0));
+        assert_eq!(snapshot.listeners().len(), 1);
+        assert_eq!(snapshot.listeners()[0].source_user_id, None);
+        assert_eq!(snapshot.listeners()[0].mode, MultiUserMode::Host);
+        assert_eq!(snapshot.listeners()[0].port, 31000);
+        assert_eq!(snapshot.listeners()[0].settings.protocol, protocol);
+        assert!(snapshot.validate_runtime_support().is_ok());
+    }
+}
+
+#[test]
+fn unsupported_protocols_reject_ordinary_and_synthetic_listeners() {
+    for protocol in [
+        "unsupported-protocol",
+        "Auth_aes128_sha1",
+        "auth_aes128_sha1 ",
+    ] {
+        let mut row = user(7, 30007, 0);
+        row["protocol"] = json!(protocol);
+        let snapshot = NodeSnapshot::from_api(&node(), &json!([row]), &template()).unwrap();
+        assert_eq!(
+            snapshot.validate_runtime_support(),
+            Err(ConfigError::UnsupportedProtocol)
+        );
+
+        let mut node = node();
+        node["mu_only"] = json!(2);
+        node["method"] = json!(format!(
+            "31000,synthetic-carrier,aes-256-cfb,{protocol},tls1.2_ticket_auth"
+        ));
+        let snapshot =
+            NodeSnapshot::from_api(&node, &json!([user(7, 30007, 0)]), &template()).unwrap();
+        assert_eq!(
+            snapshot.validate_runtime_support(),
+            Err(ConfigError::UnsupportedProtocol)
+        );
+    }
 }
 
 #[test]
