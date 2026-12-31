@@ -67,6 +67,10 @@ sudo unshare --net /bin/bash -c '
 
 正常新建TCP连接在SOCKS请求前记录事件游标，等待相同UID的echo目标产生新 `target_accept` 事件后，再以一次 `sendall` 发送原有完整payload；不添加探针字节、不拆分payload、不重试连接。`tcp_target_barrier` 记录对应接入事件ID和原payload长度。错误密码、旧凭据负例显式使用 `wait_for_target=False`，立即发送并验证失败。该屏障只用于稳定验收，不证明即时大块发送的问题已经修复；即时发送诊断继续使用同一方法的 `wait_for_target=False` 路径。
 
+主验收 `run.py` 的全部Mihomo启动（包括凭据轮换、carrier恢复、错误凭据和合成carrier）显式使用已有 `require_running=True`：在原10秒预算内等待进程存活、`-post-up`固定标记完整且SOCKS监听可用，再发起业务连接，并记录 `client_running_barrier`。不增加重试，不延长等待预算；`Fixture.start_client` 默认值和其他专项入口行为保持。现有标记权限、inode、完整内容和shell参数边界单测位于 `test_sequential_fallback.MihomoRunningBarrier`。
+
+一次SHA1验收在carrier密码变更并恢复后的TCP目标接入等待中失败，之前24项检查通过。该轮只证明SOCKS监听已就绪，客户端日志仅有配置开始、完成和随后关闭，运行时保持四监听、两用户，未见该次目标接入证据。现有日志不足以确定根因；补齐Running前置条件不能将该失败归因为客户端启动窗口，也不将失败记录改为通过。
+
 API请求精确来源为 `rust-api/src/lib.rs`、`rust-api/src/reports.rs`、`rust-node-config/src/lib.rs`。当前品牌UA严格为 `JZ-Speed-Cloud-Node/0.1.0`。流量请求只允许 `data`，行只允许 `u/d/user_id`，不接受序号、ACK或可靠上报端点。
 
 Mihomo的参数名依照[官方SSR配置](https://wiki.metacubex.one/en/config/proxies/ssr/)。MU主机名按现有服务端逻辑：MD5(`id + password + method + obfs + protocol`)的前5个十六进制字符，加十进制id和 `.fixture.test`。

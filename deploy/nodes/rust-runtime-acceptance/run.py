@@ -963,7 +963,7 @@ def synthetic_carrier(f):
     f.wait(lambda: all(f.port_closed(row["port"]) for row in f.rows),
            "synthetic_carrier_only_listener")
     # profile() derives mu_host from the logical account, not the carrier.
-    f.start_client("synthetic", f.rows[0], carrier)
+    f.start_client("synthetic", f.rows[0], carrier, require_running=True)
     payload = b"synthetic-carrier-tcp-" * 4096
     datagram = b"synthetic-carrier-udp-" * 31
     stream = f.tcp("synthetic", payload, keep=True)
@@ -1014,10 +1014,10 @@ def execute(f):
     f.check("runtime_ready_two_users_four_listeners", snapshot=snapshot)
     connection_diagnostics(f)
     f.phase = "client_startup"
-    f.start_client("chacha", f.rows[0])
-    f.start_client("aes256", f.rows[1])
-    f.start_client("host", f.rows[0], f.rows[2])
-    f.start_client("protocol", f.rows[1], f.rows[3])
+    f.start_client("chacha", f.rows[0], require_running=True)
+    f.start_client("aes256", f.rows[1], require_running=True)
+    f.start_client("host", f.rows[0], f.rows[2], require_running=True)
+    f.start_client("protocol", f.rows[1], f.rows[3], require_running=True)
 
     f.phase = "stable_interoperability"
     for name in ("chacha", "aes256", "host", "protocol"):
@@ -1042,7 +1042,7 @@ def execute(f):
     before_u, before_d, before_target = f.traffic_total(), f.traffic_total("d"), f.target_total()
     wrong = copy.deepcopy(f.rows[0])
     wrong["passwd"] = f.secret()
-    f.start_client("wrong", wrong)
+    f.start_client("wrong", wrong, require_running=True)
     rejected_tcp = rejected_udp = False
     try:
         f.tcp("wrong", b"must-not-reach-target", wait_for_target=False)
@@ -1111,7 +1111,8 @@ def execute(f):
         if action == "change":
             f.rows = restricted
         f.restore()
-        f.start_client(client_name, f.rows[0 if index == 2 else 1], f.rows[index])
+        f.start_client(client_name, f.rows[0 if index == 2 else 1], f.rows[index],
+                       require_running=True)
         f.tcp(client_name, b"carrier-restored-after-complete-pull")
         f.udp(client_name, b"carrier-restored-udp")
 
@@ -1144,8 +1145,8 @@ def execute(f):
     except (OSError, EOFError, Failure):
         old_rejected = True
     old_rejected = old_rejected and f.target_total() == old_target_before
-    f.start_client("chacha", f.rows[0])
-    f.start_client("host", f.rows[0], f.rows[2])
+    f.start_client("chacha", f.rows[0], require_running=True)
+    f.start_client("host", f.rows[0], f.rows[2], require_running=True)
     f.tcp("chacha", b"new-credential-works")
     f.udp("chacha", b"new-credential-udp")
     f.tcp("host", b"new-logical-credential-on-host")
