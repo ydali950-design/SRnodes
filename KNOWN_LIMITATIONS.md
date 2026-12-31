@@ -27,7 +27,7 @@ v0.1.2复用已验收的f445f485程序，内部版本字符串仍为0.1.1，准�
 - 旧版连接摘要耗时包含许可排队，外层target_connect可能含重叠DNS阶段；当时abandoned包含竞速落选和取消，不能直接解释成远端失败。当前已不进行地址族竞争拨号，取消仍不能等同远端失败。
 - DNS.toml修改后需重启对应实例；不支持热重载。Docker自定义DNS查询、IPv6 DNS/端到端成功及DNS TCP回退尚未完成相应实测。
 
-- 支持 aes-128-cfb、aes-192-cfb、aes-256-cfb、chacha20-ietf，组合 auth_aes128_md5 与 tls1.2_ticket_auth；普通端口、Host/Protocol 多用户、TCP、原生 UDP 和 UDP-over-TCP。其他算法、非空协议/混淆参数、旧 SS 分支和中转节点不支持。
+- 当前源码支持 aes-128-cfb、aes-192-cfb、aes-256-cfb、chacha20-ietf，组合 auth_aes128_md5 或 auth_aes128_sha1 与 tls1.2_ticket_auth；普通端口、Host/Protocol 多用户、TCP、原生 UDP 和 UDP-over-TCP。auth_aes128_sha1 为本轮新增，不包含于上述既有发布包。其他算法、非空协议/混淆参数、旧 SS 分支和中转节点不支持。
 - 即时发送大包仍观察到失败。100次AES专项85成功；另一轮40次AES28成功。异常样本在固定旧参考与Rust接收链中均被拒绝，但生成异常输入的具体原因尚未确定，未宣布问题修复。稳定功能路径的通过不能覆盖这个结果。
 - 尚未完成真实旧 Python/SQLite 状态迁移、legacy 专用失败回滚、主机或Docker daemon重启、掉电/SIGKILL、同一API origin双节点、删除/重装/升级其中一节点时另一节点保留、IPv6端到端、ARM64、真实生产网络和各平台客户端App全链路验收。
 - 普通上报失败不自动重放，丢失响应情况下不承诺零丢失或幂等计费。

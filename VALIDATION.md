@@ -2,6 +2,43 @@
 
 功能和故障测试在授权Linux测试机的隔离环境中执行，网络仅回环，使用合成API、用户和凭据，不向正式站点上报。线上观察使用正常业务流量，与隔离验收分开记录。原始私有诊断文件及测试环境地址不上传本仓库。
 
+## auth_aes128_sha1 支持（尚未发布）
+
+运行时源码提交 `92f665e`，最终验收夹具提交 `d841e4d`。精确支持 `auth_aes128_md5` 和 `auth_aes128_sha1`，配置、普通监听、Host/Protocol多用户、账户刷新、TCP和UDP均传递监听所选协议。保留原MD5构造接口，外层密码派生保持原行为；只按固定上游协议切换用户摘要、认证校验和认证头salt。账户协议变更仍要求替换监听并撤销旧账户计量句柄。
+
+| 本轮远端隔离验证 | 结果 |
+|---|---:|
+| 配置模块 | 28项通过 |
+| cipher/auth/session/core/transport/TCP/UDP/daemon/runtime | 275项通过，0失败，1项原有忽略 |
+| 上述10个相关crate的fmt、all-targets Clippy拒绝警告 | 通过 |
+| 协议参数契约、既有Mihomo启动屏障单测 | 5+3项通过 |
+| 固定旧源码参考：两种协议的认证帧及ChaCha20整链TCP/UDP | 四组通过 |
+| 真实Mihomo：auth_aes128_sha1 | 38项通过 |
+| 真实Mihomo：auth_aes128_md5 | 38项通过 |
+| Linux amd64 musl静态构建、固定10成员安装包 | 通过 |
+
+两套真实客户端矩阵均验证普通和多用户TCP/UDP、错误凭据不计给其他用户、入口与用户撤销、凭据轮换、后台API故障、上报不重放、取消后不复活，以及 `mu_only=2` 合成Host入口的连接、逻辑用户上传精确计费和恢复撤销。每轮记录10次客户端Running屏障，全部子进程退出0，清理错误为空。独立参考源码10文件摘要匹配固定清单；并非仅用自实现客户端对测。会话单测另覆盖四种cipher与三种身份模式的SHA1组合。
+
+首轮SHA1验收在前24项通过后，于修改carrier密码并恢复后的目标接入等待失败，错误为 `timeout_tcp_target_accept`，发生在业务payload发送之前。原夹具只等待SOCKS监听，缺少Mihomo Running前置条件。最终主验收显式沿用已有 `-post-up` 屏障，在原10秒预算内检查进程、私有标记和监听；没有增加重试、放宽断言或修改产品二进制。新夹具下两协议均通过，但首轮日志不足以确定失败根因，失败记录保留，不能把它改写为已证明的产品修复。
+
+程序SHA256为 `c38e8198ce9de702b651b1f90e2989e111051df1e35fe9cdfa4247582e6bcb10`；安装包SHA256为 `20df32e7b3e3dc63401a2ef718ea20123794ebd86dd7c7b5e92f667405913b4d`。程序内部版本仍为0.1.1，以源码提交与摘要识别本构建。包内站点、API密钥及节点ID模板均为空，程序与验收二进制摘要一致。测试进程、独立rootfs及cgroup已清理，完整私有证据已导出校验；本机未运行产品测试。
+
+本轮未发布GitHub、修改默认下载版本或安装/启动生产节点。尚未执行本包的systemd/Docker安装升级验收、ARM64、生产站点及长期负载；现有即时大包、半关闭与性能限制继续保留。`diagnose.py`、`receiver`、`reference_receive.py`及串行回退专项的UDP工具仍为MD5范围，不能写成已验证SHA1。原有 `pinned_server_reference_fixtures` 忽略项未补测。
+
+在已准备锁定依赖和musl目标的隔离Linux环境复测：
+
+```sh
+for crate in rust-node-config rust-ssr-cipher rust-ssr-auth rust-runtime-session rust-runtime-core rust-runtime-transport rust-runtime-tcp rust-runtime-udp rust-runtime-daemon rust-runtime; do
+  cargo fmt --manifest-path deploy/nodes/$crate/Cargo.toml --check
+  cargo test --locked --offline --manifest-path deploy/nodes/$crate/Cargo.toml
+  cargo clippy --locked --offline --all-targets --manifest-path deploy/nodes/$crate/Cargo.toml -- -D warnings
+done
+cargo build --locked --offline --release --target x86_64-unknown-linux-musl --manifest-path deploy/nodes/rust-runtime/Cargo.toml
+PYTHONPATH=deploy/nodes/rust-runtime-acceptance python3 -m unittest test_auth_protocol test_sequential_fallback.MihomoRunningBarrier
+```
+
+真实客户端矩阵使用 `deploy/nodes/rust-runtime-acceptance/run.py --binary ABS_BINARY --client ABS_MIHOMO --output ABS_NEW_OUTPUT --protocol auth_aes128_sha1`，MD5使用另一个新结果目录及精确参数 `auth_aes128_md5`。该入口要求仅lo、无外部路由；路径需按实际环境填写。独立参考命令与固定摘要见 `deploy/nodes/rust-ssr-auth/README.md`。
+
 ## SR管理脚本v0.1.8：完整卸载与菜单整理
 
 菜单12改为全量停止并删除受管节点、程序、配置、备份与SR入口，新增 `SR 完整卸载 确认`；菜单11及旧管理命令卸载CLI保持原语义。对外显示统一为SR，0退出置顶，其他操作按1–12单列分组。没有修改Rust运行时、已有服务/目录标识或替换v0.1.7发布附件。
