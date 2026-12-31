@@ -1,13 +1,15 @@
 # jz-ssr-auth
 
-固定旧实现 `auth_aes128_md5` 的 Rust 服务端认证/分帧模块。只处理外层 cipher 解密后的 TCP/UDP 字节；不监听端口、不连接目标、不计费、不调用站点，不包含混淆层或完整 SSR 后端。
+固定旧实现 `auth_aes128_md5`、`auth_aes128_sha1` 的 Rust 服务端认证/分帧模块。只处理外层 cipher 解密后的 TCP/UDP 字节；不监听端口、不连接目标、不计费、不调用站点，不包含混淆层或完整 SSR 后端。
 
-协议来源为镜像 `ydali950/jz-slim@sha256:82ad4d5c3aa3499ab137f6a7c95d2842a9ab6e9467ef2dee6620c1f9eaddd531` 的 `shadowsocks/obfsplugin/auth.py`，文件 SHA-256 为 `4415B18495E85ED4ED53A8501221D2B7A796298979B3FD5EAF46B3065D893DB4`。工厂 `create_auth_aes128_md5` 实际创建 `auth_aes128_sha1(method, hashlib.md5)`。HMAC-MD5 使用 RustCrypto；单块 CBC 与密钥兼容调用已独立验收的 `jz-ssr-cipher`。没有自写密码原语。
+协议来源为镜像 `ydali950/jz-slim@sha256:82ad4d5c3aa3499ab137f6a7c95d2842a9ab6e9467ef2dee6620c1f9eaddd531` 的 `shadowsocks/obfsplugin/auth.py`，文件 SHA-256 为 `4415B18495E85ED4ED53A8501221D2B7A796298979B3FD5EAF46B3065D893DB4`。工厂 `create_auth_aes128_md5`、`create_auth_aes128_sha1` 分别创建 `auth_aes128_sha1(method, hashlib.md5)`、`auth_aes128_sha1(method, hashlib.sha1)`。用户口令摘要、全部 HMAC 和 CBC salt 随协议选择；分帧、截断长度及编号规则共用。HMAC 使用 RustCrypto；单块 CBC 与旧 MD5 密钥派生调用 `jz-ssr-cipher`。没有自写密码原语。SHA1 新增路径的本轮执行结果必须单独记录，历史 MD5 验收不能替代。
 
 ## 接入接口
 
 - `SharedAuthState::new(generation, max_principals, max_clients_per_user)`：同一监听生命周期共享的客户端/连接编号状态。两个容量必须非零。普通端口主体占一个 `max_principals` 名额。
 - `AuthServer::new(generation, mode, port_key, credentials, max_users, shared, sizing)`：不可变监听配置快照。`credentials` 使用 `UserCredential::new(uid, password)` 创建，UID 必须在正 signed INT 范围。凭据数量受调用方显式提供的 `max_users` 限制；重复 UID 拒绝。
+- `AuthProtocol::parse(name)` 只接受精确的 `auth_aes128_md5`、`auth_aes128_sha1`，对应 `Aes128Md5`、`Aes128Sha1`；`name()` 返回精确协议名，未知名称返回 `ssr_auth_protocol_unsupported`。
+- `AuthServer::new_with_protocol(protocol, generation, mode, port_key, credentials, max_users, shared, sizing)`：显式协议入口。凭据使用 `UserCredential::for_protocol(uid, password, protocol)`；混用其它协议派生凭据返回 `ssr_auth_config_invalid`。`protocol()` 返回快照协议。原有两个 `new` 接口继续固定为 MD5。
 - `PortMode::from_is_multi_user(0|1|2)`：分别对应普通端口、混淆识别多用户、协议识别多用户。其他值拒绝。
 - `new_tcp_session_with_sizing(recv_iv, sizing)`：每个 TCP 连接单独状态，传入该连接实际 MSS 和有效 buffer。两个会话构造接口均返回 `Result<TcpAuthSession, AuthError>`，参数接受 `impl AsRef<[u8]>`。IV 必须来自同一个外层 cipher 实例解析的入站 IV，长度严格匹配 `key.method().iv_len()`：AES 16 字节、ChaCha20 IETF 12 字节；错误返回 `ssr_auth_iv_length_invalid`。`new_tcp_session(recv_iv)` 使用监听器构造时指定的默认 sizing；不能代替真实连接参数采集。
 - `TcpAuthSession::decode(input, AuthTime)`：返回 `{generation, principal, payload, send_back}`。不完整首帧时 `principal=None`；完整认证、时间窗口和共享编号校验全部通过后才发布主体/业务字节。接收与发送的协议编号独立，初值 1，按 32 位回绕。
@@ -32,7 +34,7 @@
 
 以下事项也交由 relay：模式 1 的混淆主体与协议主体一致性、用户到实际端口/计费账户映射、账户资格、目的地址/`connecttype` 解析、外层 cipher 的 EOF、连接取消、超时、网络 I/O 及协议错误后的连接策略。UDP 编码函数本身不授予发送权限，必须先完成请求认证和运行时资格检查。
 
-本库只支持 `auth_aes128_md5`，不提供 SHA1/兼容回退模式。普通站点流量上报已取消的序号/确认机制，与这里已有 SSR 协议内部编号无关。
+本库只支持精确的 `auth_aes128_md5`、`auth_aes128_sha1`，不提供协议自动探测或兼容回退模式。普通站点流量上报已取消的序号/确认机制，与这里已有 SSR 协议内部编号无关。
 
 ## 输入与日志边界
 
@@ -55,7 +57,7 @@ cargo build --manifest-path deploy/nodes/rust-ssr-auth/Cargo.toml --example inte
 
 固定合成参数：外层方法默认 `aes-256-cfb`，端口密码 `fixture-port-password`；模式 1/2 配置用户 901（密码 `fixture-user-password`）、902（密码 `fixture-second-user-password`）；接收 IV 为对应方法长度的字节 `07`（AES 16，ChaCha20 IETF 12）；Unix 秒 1700000000，单调秒 0；generation 7，MSS 1460，buffer 32754。以上均为测试值。
 
-TCP 原有输入结构（以下字段必填，另支持可选 `method` 和 `wire`）：
+TCP 原有输入结构（以下字段必填，另支持可选 `protocol`、`method` 和 `wire`）：
 
 ```json
 {"operation":"tcp","mode":2,"chunks_hex":[],"responses_hex":[],"finish_input":false}
@@ -123,3 +125,24 @@ python3 deploy/nodes/rust-ssr-auth/tests/upstream_interop.py \
 ```
 
 第二次运行额外覆盖 12 字节 cipher IV 与 35 字节认证首部的所有双段边界，最大 UDP 业务载荷为 65515 字节。脚本先用 RFC 标准向量验证 libsodium 参考适配，再复用固定旧 auth 客户端/服务端验证双向内容与身份。仍保留已披露的 CBC 参数适配和旧 Python3 UDP 已初始化分支；这些不代表原错误调用无需修复。结果必须单独记录，不能将编译成功或历史通过视为本轮互操作通过。
+
+## SHA1 接口与待执行验收
+
+驱动的 TCP、UDP 请求均新增可选字符串字段 `protocol`，默认 `auth_aes128_md5`；传入 `auth_aes128_sha1` 切换用户摘要、HMAC 和首部 salt。未知协议作为驱动输入错误拒绝。外层 `method` 与密钥派生规则不变，SHA1 多用户凭据派生为 20 字节。
+
+`tests/upstream_interop.py --protocol auth_aes128_sha1` 调用已校验源文件中的原 SHA1 工厂。每次运行保留原有全部成功用例，并增加 TCP/UDP 的错误协议、错误用户密码、未知用户三类拒绝，共 6 个失败输入；拒绝时不得输出已认证主体或业务载荷。默认仍执行 MD5。每个协议的 AES 认证参考包含 193 次成功交换和 6 次拒绝检查，ChaCha20 完整 cipher 参考包含 229 次成功交换和 6 次拒绝检查。
+
+本次新增单测覆盖 SHA1 的三种 AES 外层密钥与 ChaCha20、模式 0/1/2、全部双段分片位置、半关闭、空回应、双向编号回绕、UDP 边界、完整 nonce 绑定和凭据协议一致性。独立参考与单测均须在隔离测试环境实际执行；此提交没有写入新的通过结论。复现四组参考检查：
+
+```sh
+for protocol in auth_aes128_md5 auth_aes128_sha1; do
+  python3 deploy/nodes/rust-ssr-auth/tests/upstream_interop.py \
+    --source-root /path/to/verified/ssrmu \
+    --rust-binary /path/to/rust-ssr-auth/target/debug/examples/interop_driver \
+    --protocol "$protocol"
+  python3 deploy/nodes/rust-ssr-auth/tests/upstream_interop.py \
+    --source-root /path/to/verified/ssrmu \
+    --rust-binary /path/to/rust-ssr-auth/target/debug/examples/interop_driver \
+    --protocol "$protocol" --method chacha20-ietf --with-cipher
+done
+```

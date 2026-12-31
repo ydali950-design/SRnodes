@@ -263,6 +263,50 @@ fn auth_cbc_header_is_one_unpadded_block() {
 }
 
 #[test]
+fn auth_cbc_sha1_salt_and_twenty_byte_user_key_are_explicit() {
+    let header = *b"synthetic-header";
+    for length in [16, 20, 24, 32] {
+        let user_key = vec![0x31; length];
+        let encrypted =
+            aes128_cbc_encrypt_block_with_salt(&user_key, &header, b"auth_aes128_sha1").unwrap();
+        assert_eq!(
+            aes128_cbc_decrypt_block_with_salt(&user_key, &encrypted, b"auth_aes128_sha1").unwrap(),
+            header
+        );
+        if length != 20 {
+            assert_ne!(
+                encrypted,
+                aes128_cbc_encrypt_block(&user_key, &header).unwrap()
+            );
+            assert_eq!(
+                aes128_cbc_encrypt_block_with_salt(&user_key, &header, b"auth_aes128_md5").unwrap(),
+                aes128_cbc_encrypt_block(&user_key, &header).unwrap()
+            );
+        }
+    }
+    assert_eq!(
+        aes128_cbc_encrypt_block(&[0; 20], &header),
+        Err(CipherError::InvalidKeyLength)
+    );
+    for length in [0, 1, 15, 17, 19, 21, 33] {
+        assert_eq!(
+            aes128_cbc_decrypt_block_with_salt(&vec![0; length], &[0; 16], b"auth_aes128_sha1"),
+            Err(CipherError::InvalidKeyLength)
+        );
+    }
+    for salt in [b"".as_slice(), b"AUTH_AES128_SHA1", b"auth_aes128_sha1 "] {
+        assert_eq!(
+            aes128_cbc_encrypt_block_with_salt(&[0; 20], &header, salt),
+            Err(CipherError::UnsupportedAuthSalt)
+        );
+        assert_eq!(
+            aes128_cbc_decrypt_block_with_salt(&[0; 20], &header, salt),
+            Err(CipherError::UnsupportedAuthSalt)
+        );
+    }
+}
+
+#[test]
 fn chacha20_ietf_matches_rfc8439_counter_zero_and_one() {
     // RFC 8439 A.1 vectors 1 and 2: fixed functional known answers only.
     let key = CipherKey::from_bytes(StreamMethod::ChaCha20Ietf, &[0; 32]).unwrap();

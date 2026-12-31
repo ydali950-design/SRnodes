@@ -1,6 +1,6 @@
 # Rust SSR 密码库适配
 
-本模块只实现已固定旧服务端的传输加解密与 `auth_aes128_md5` 首包单块 CBC。实际密码原语使用 RustCrypto，未实现节点监听、认证放行、流量上报或配置刷新。已支持的配置名称严格为 `aes-128-cfb`、`aes-192-cfb`、`aes-256-cfb`、`chacha20-ietf`，不做名称转换或算法回退。
+本模块只实现已固定旧服务端的传输加解密与 `auth_aes128_md5`、`auth_aes128_sha1` 首包单块 CBC。实际密码原语使用 RustCrypto，未实现节点监听、认证放行、流量上报或配置刷新。已支持的配置名称严格为 `aes-128-cfb`、`aes-192-cfb`、`aes-256-cfb`、`chacha20-ietf`，不做名称转换或算法回退。
 
 ## 公开接口
 
@@ -30,6 +30,8 @@ decrypt_udp(key: &CipherKey, packet: &[u8]) -> Result<DecryptedDatagram, CipherE
 
 aes128_cbc_encrypt_block(user_key: &[u8], block: &[u8; 16]) -> Result<[u8; 16], CipherError>
 aes128_cbc_decrypt_block(user_key: &[u8], block: &[u8; 16]) -> Result<[u8; 16], CipherError>
+aes128_cbc_encrypt_block_with_salt(user_key: &[u8], block: &[u8; 16], salt: &[u8]) -> Result<[u8; 16], CipherError>
+aes128_cbc_decrypt_block_with_salt(user_key: &[u8], block: &[u8; 16], salt: &[u8]) -> Result<[u8; 16], CipherError>
 ```
 
 `StreamMethod` 枚举为 `Aes128Cfb`、`Aes192Cfb`、`Aes256Cfb`、`ChaCha20Ietf`。旧名 `AesCfbMethod` 保留为类型别名，仅用于原调用兼容；新代码使用 `StreamMethod`。`IV_LEN=16` 只表示旧 AES IV 长度；通用代码必须使用 `iv_len()`。
@@ -43,6 +45,8 @@ UDP 每包重新生成 IV 并重建密码状态，空载荷仍输出该算法的
 `chacha20-ietf` 使用固定版本 RustCrypto `chacha20 0.9.1`，32 字节密钥、12 字节 nonce、初始块计数器为 0。库保持 64 字节块内偏移，等价于固定旧 `SodiumCrypto.update` 的字节计数及补齐规则。使用 `try_apply_keystream`，库报告计数器耗尽时返回固定 `ssr_cipher_stream_exhausted`；不回绕、不重新初始化、也不切换算法。运行时须关闭该方向连接。nonce 不补零到 16 字节，auth 继续使用完整原始 12 字节。
 
 两项 CBC 函数专用于 `auth_aes128_md5`：将 `user_key` 标准 Base64 编码后拼接精确字节 `auth_aes128_md5`，用旧派生方式取得 16 字节 AES 密钥，使用全零 IV，处理一个 16 字节无填充块。`user_key` 仅接受 16、24、32 字节；多用户模式的 MD5 用户密钥应由 auth 层生成。
+
+新增 `_with_salt` 接口只接受精确字节 `auth_aes128_md5` 或 `auth_aes128_sha1`；其它值返回 `ssr_cipher_auth_salt_unsupported`。SHA1 salt 分支接受 16、20、24、32 字节，其中 20 字节是 SHA1 用户口令摘要，另外三种长度供普通端口密钥使用。两协议的 Base64、全零 IV 和旧 EVP-MD5 密钥派生规则相同。原 CBC 接口保持 MD5 salt 及原长度限制。新增单测和 SHA1 独立互通应在隔离测试机执行，历史 AES 通过记录不代表本次新增路径已验收。
 
 ## 长度与日志边界
 

@@ -1,9 +1,9 @@
 // Copyright 2012-2015 clowwindy (legacy wire behavior).
-// Copyright 2015 breakwa11 (auth_aes128_md5 header behavior).
+// Copyright 2015 breakwa11 (auth_aes128 header behavior).
 // Adaptation licensed under Apache-2.0; see NOTICE.md.
 
 //! Bounded adapters for the pinned SSR server's AES-CFB/ChaCha20-IETF transport and
-//! auth_aes128_md5 header. Authentication is performed by the protocol layer;
+//! auth_aes128 headers. Authentication is performed by the protocol layer;
 //! successful decryption alone never authorizes forwarding.
 
 use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
@@ -75,6 +75,8 @@ impl StreamMethod {
 pub enum CipherError {
     #[error("ssr_cipher_method_unsupported")]
     UnsupportedMethod,
+    #[error("ssr_cipher_auth_salt_unsupported")]
+    UnsupportedAuthSalt,
     #[error("ssr_cipher_key_length_invalid")]
     InvalidKeyLength,
     #[error("ssr_cipher_iv_length_invalid")]
@@ -372,7 +374,17 @@ pub fn aes128_cbc_encrypt_block(
     user_key: &[u8],
     block: &[u8; 16],
 ) -> Result<[u8; 16], CipherError> {
-    let key = auth_header_key(user_key)?;
+    aes128_cbc_encrypt_block_with_salt(user_key, block, b"auth_aes128_md5")
+}
+
+/// Exact auth_aes128_md5/auth_aes128_sha1 salts only. The legacy EVP key
+/// derivation remains MD5 for both protocols; only the password suffix differs.
+pub fn aes128_cbc_encrypt_block_with_salt(
+    user_key: &[u8],
+    block: &[u8; 16],
+    salt: &[u8],
+) -> Result<[u8; 16], CipherError> {
+    let key = auth_header_key(user_key, salt)?;
     let mut output = *block;
     cbc::Encryptor::<Aes128>::new_from_slices(&key[..16], &[0; 16])
         .map_err(|_| CipherError::InvalidKeyLength)?
@@ -385,7 +397,15 @@ pub fn aes128_cbc_decrypt_block(
     user_key: &[u8],
     block: &[u8; 16],
 ) -> Result<[u8; 16], CipherError> {
-    let key = auth_header_key(user_key)?;
+    aes128_cbc_decrypt_block_with_salt(user_key, block, b"auth_aes128_md5")
+}
+
+pub fn aes128_cbc_decrypt_block_with_salt(
+    user_key: &[u8],
+    block: &[u8; 16],
+    salt: &[u8],
+) -> Result<[u8; 16], CipherError> {
+    let key = auth_header_key(user_key, salt)?;
     let mut output = *block;
     cbc::Decryptor::<Aes128>::new_from_slices(&key[..16], &[0; 16])
         .map_err(|_| CipherError::InvalidKeyLength)?
@@ -394,15 +414,19 @@ pub fn aes128_cbc_decrypt_block(
     Ok(output)
 }
 
-fn auth_header_key(user_key: &[u8]) -> Result<Zeroizing<[u8; 32]>, CipherError> {
-    if ![16, 24, 32].contains(&user_key.len()) {
+fn auth_header_key(user_key: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, CipherError> {
+    let valid_length = match salt {
+        b"auth_aes128_md5" => [16, 24, 32].contains(&user_key.len()),
+        b"auth_aes128_sha1" => [16, 20, 24, 32].contains(&user_key.len()),
+        _ => return Err(CipherError::UnsupportedAuthSalt),
+    };
+    if !valid_length {
         return Err(CipherError::InvalidKeyLength);
     }
     let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(user_key));
-    const AUTH_SALT: &[u8] = b"auth_aes128_md5";
-    let mut password = Zeroizing::new(Vec::with_capacity(encoded.len() + AUTH_SALT.len()));
+    let mut password = Zeroizing::new(Vec::with_capacity(encoded.len() + salt.len()));
     password.extend_from_slice(encoded.as_bytes());
-    password.extend_from_slice(AUTH_SALT);
+    password.extend_from_slice(salt);
     Ok(legacy_key(&password, 16))
 }
 

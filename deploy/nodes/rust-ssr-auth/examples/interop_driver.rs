@@ -4,7 +4,8 @@ use std::io::{self, Read};
 use std::sync::Arc;
 
 use jz_ssr_auth::{
-    AuthPrincipal, AuthServer, AuthTime, FrameSizing, PortMode, SharedAuthState, UserCredential,
+    AuthPrincipal, AuthProtocol, AuthServer, AuthTime, FrameSizing, PortMode, SharedAuthState,
+    UserCredential,
 };
 use jz_ssr_cipher::{
     decrypt_udp, encrypt_udp, CipherKey, DecryptedDatagram, StreamMethod, TcpDecryptor,
@@ -28,6 +29,8 @@ const NOW: AuthTime = AuthTime {
 enum Request {
     Tcp {
         mode: u8,
+        #[serde(default = "default_protocol")]
+        protocol: String,
         #[serde(default = "default_method")]
         method: String,
         #[serde(default)]
@@ -38,6 +41,8 @@ enum Request {
     },
     Udp {
         mode: u8,
+        #[serde(default = "default_protocol")]
+        protocol: String,
         #[serde(default = "default_method")]
         method: String,
         #[serde(default)]
@@ -51,24 +56,30 @@ fn default_method() -> String {
     "aes-256-cfb".to_owned()
 }
 
-fn server(mode: u8, key: &CipherKey) -> Result<AuthServer, ()> {
+fn default_protocol() -> String {
+    "auth_aes128_md5".to_owned()
+}
+
+fn server(mode: u8, key: &CipherKey, protocol: AuthProtocol) -> Result<AuthServer, ()> {
     let mode = PortMode::from_is_multi_user(mode).map_err(|_| ())?;
     let credentials = if mode == PortMode::Ordinary {
         vec![]
     } else {
         vec![
-            UserCredential::new(901, "fixture-user-password").map_err(|_| ())?,
-            UserCredential::new(902, "fixture-second-user-password").map_err(|_| ())?,
+            UserCredential::for_protocol(901, "fixture-user-password", protocol).map_err(|_| ())?,
+            UserCredential::for_protocol(902, "fixture-second-user-password", protocol)
+                .map_err(|_| ())?,
         ]
     };
-    AuthServer::new(
+    AuthServer::new_with_protocol(
+        protocol,
         7,
         mode,
         key.clone(),
         credentials,
         2,
         Arc::new(SharedAuthState::new(7, 3, 64).map_err(|_| ())?),
-        // tcprelay:32768 - tls1.2_ticket_auth:5 - auth_aes128_md5:9.
+        // tcprelay:32768 - tls1.2_ticket_auth:5 - either auth_aes128 protocol:9.
         FrameSizing::new(1460, 32754).map_err(|_| ())?,
     )
     .map_err(|_| ())
@@ -133,6 +144,7 @@ fn execute(request: Request) -> Result<Value, ()> {
     match request {
         Request::Tcp {
             mode,
+            protocol,
             method,
             wire,
             chunks_hex,
@@ -146,7 +158,7 @@ fn execute(request: Request) -> Result<Value, ()> {
                 b"fixture-port-password",
             )
             .map_err(|_| ())?;
-            let server = server(mode, &key)?;
+            let server = server(mode, &key, AuthProtocol::parse(&protocol).map_err(|_| ())?)?;
             let mut decryptor = TcpDecryptor::new(&key);
             let mut encryptor = TcpEncryptor::new(&key).map_err(|_| ())?;
             let mut session = if wire {
@@ -225,6 +237,7 @@ fn execute(request: Request) -> Result<Value, ()> {
         }
         Request::Udp {
             mode,
+            protocol,
             method,
             wire,
             packet_hex,
@@ -240,7 +253,7 @@ fn execute(request: Request) -> Result<Value, ()> {
                 b"fixture-port-password",
             )
             .map_err(|_| ())?;
-            let server = server(mode, &key)?;
+            let server = server(mode, &key, AuthProtocol::parse(&protocol).map_err(|_| ())?)?;
             let datagram = if wire {
                 decrypt_udp(&key, &packet).map_err(|_| ())?
             } else {

@@ -1,12 +1,11 @@
 use std::sync::Arc;
 
-use jz_ssr_cipher::aes128_cbc_decrypt_block;
+use jz_ssr_cipher::aes128_cbc_decrypt_block_with_salt;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    read_u16, read_u32, tag, verify, AuthError, AuthPrincipal, AuthTime, Context, FrameSizing,
-    PortMode, TcpReceive, DATA_UNIT_BYTES, MAX_AUTH_FRAME_BYTES, MAX_DATA_FRAME_BYTES,
-    MAX_INPUT_BYTES,
+    read_u16, read_u32, AuthError, AuthPrincipal, AuthTime, Context, FrameSizing, PortMode,
+    TcpReceive, DATA_UNIT_BYTES, MAX_AUTH_FRAME_BYTES, MAX_DATA_FRAME_BYTES, MAX_INPUT_BYTES,
 };
 
 /// Every connection owns separate stream framing and independent direction IDs.
@@ -79,6 +78,7 @@ impl TcpAuthSession {
     }
 
     fn decode_buffer(&mut self, now: AuthTime) -> Result<TcpReceive, AuthError> {
+        let protocol = self.context.protocol;
         let mut payload = Vec::new();
         let mut send_back = false;
         if self.principal.is_none() {
@@ -90,12 +90,12 @@ impl TcpAuthSession {
             let size = self.buffer.len();
             if size >= 7 || size == 2 || size == 3 {
                 let end = size.min(7);
-                verify(&header_key, &self.buffer[..1], &self.buffer[1..end])?;
+                protocol.verify(&header_key, &self.buffer[..1], &self.buffer[1..end])?;
             }
             if size < 31 {
                 return Ok(self.output(payload, send_back));
             }
-            verify(&header_key, &self.buffer[7..27], &self.buffer[27..31])?;
+            protocol.verify(&header_key, &self.buffer[7..27], &self.buffer[27..31])?;
             let uid = read_u32(&self.buffer[7..11]);
             let (principal, user_key) = if let Some(key) = self.context.users.get(&uid) {
                 (AuthPrincipal::User(uid), key.clone())
@@ -111,8 +111,12 @@ impl TcpAuthSession {
                 .try_into()
                 .map_err(|_| AuthError::InvalidFrame)?;
             let header = Zeroizing::new(
-                aes128_cbc_decrypt_block(&user_key, &encrypted)
-                    .map_err(|_| AuthError::InvalidFrame)?,
+                aes128_cbc_decrypt_block_with_salt(
+                    &user_key,
+                    &encrypted,
+                    protocol.name().as_bytes(),
+                )
+                .map_err(|_| AuthError::InvalidFrame)?,
             );
             let length = read_u16(&header[12..14]);
             let start = 31 + read_u16(&header[14..16]);
@@ -122,7 +126,7 @@ impl TcpAuthSession {
             if size < length {
                 return Ok(self.output(payload, send_back));
             }
-            verify(
+            protocol.verify(
                 &user_key,
                 &self.buffer[..length - 4],
                 &self.buffer[length - 4..length],
@@ -155,7 +159,7 @@ impl TcpAuthSession {
             let mut packet_key = Zeroizing::new(Vec::with_capacity(key.len() + 4));
             packet_key.extend_from_slice(key);
             packet_key.extend_from_slice(&self.recv_id.to_le_bytes());
-            verify(&packet_key, &bytes[..2], &bytes[2..4])?;
+            protocol.verify(&packet_key, &bytes[..2], &bytes[2..4])?;
             let length = read_u16(&bytes[..2]);
             if !(9..=MAX_DATA_FRAME_BYTES).contains(&length) {
                 return Err(AuthError::InvalidFrame);
@@ -163,7 +167,7 @@ impl TcpAuthSession {
             if bytes.len() < length {
                 break;
             }
-            verify(
+            protocol.verify(
                 &packet_key,
                 &bytes[..length - 4],
                 &bytes[length - 4..length],
@@ -255,7 +259,7 @@ impl TcpAuthSession {
         let size = (length as u16).to_le_bytes();
         let mut output = Vec::with_capacity(length);
         output.extend_from_slice(&size);
-        output.extend_from_slice(&tag(&packet_key, &size)[..2]);
+        output.extend_from_slice(&self.context.protocol.tag(&packet_key, &size)[..2]);
         if random_len < 128 {
             output.push((random_len + 1) as u8);
             let start = output.len();
@@ -269,7 +273,7 @@ impl TcpAuthSession {
             fill(&mut output[start..])?;
         }
         output.extend_from_slice(payload);
-        output.extend_from_slice(&tag(&packet_key, &output)[..4]);
+        output.extend_from_slice(&self.context.protocol.tag(&packet_key, &output)[..4]);
         Ok(output)
     }
 

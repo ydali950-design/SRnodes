@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Synthetic, offline auth_aes128_md5 interoperability against pinned sources.
+"""Synthetic, offline auth_aes128_md5/sha1 interoperability against pinned sources.
 
 The production module is Rust. This external test imports only hash-verified
 Python sources; configuration access and socket creation are forbidden. CBC is
@@ -54,6 +54,7 @@ EXTRACT_FILES = {
 FORBIDDEN_MODULES = {"configloader", "apiconfig", "userapiconfig", "importloader"}
 USER_PASSWORDS = {901: "fixture-user-password", 902: "fixture-second-user-password"}
 METHOD = "aes-256-cfb"
+PROTOCOL = "auth_aes128_md5"
 IV = bytes([7]) * 16
 REFERENCE_CIPHER = None
 UNIX_TIME = 1_700_000_000
@@ -319,7 +320,12 @@ def load_reference(sources, openssl_binary):
 
 
 def make_endpoint(auth, port_key, buffer_size, mode, uid, client):
-    endpoint = auth.create_auth_aes128_md5("auth_aes128_md5")
+    if PROTOCOL == "auth_aes128_md5":
+        endpoint = auth.create_auth_aes128_md5(PROTOCOL)
+    elif PROTOCOL == "auth_aes128_sha1":
+        endpoint = auth.create_auth_aes128_sha1(PROTOCOL)
+    else:
+        raise FixtureFailure("protocol_invalid")
     parameter = "{}:{}".format(uid, USER_PASSWORDS[uid]) if client and uid is not None else "64"
     users = {} if mode == 0 else {uid: {"passwd": password} for uid, password in USER_PASSWORDS.items()}
     info = types.SimpleNamespace(data=endpoint.init_data(), protocol_param=parameter, users=users,
@@ -394,6 +400,7 @@ def tcp_exchange(binary, auth, port_key, buffer_size, mode, uid, size, style="wh
         cipher = REFERENCE_CIPHER(port_key, IV)
         wire = IV + b"".join(cipher.encrypt(part) for part in chunks(wire, "mixed"))
     result = rust_call(binary, {"operation": "tcp", "mode": mode,
+                               "protocol": PROTOCOL,
                                "method": METHOD, "wire": REFERENCE_CIPHER is not None,
                                "chunks_hex": [part.hex() for part in chunks(wire, style)],
                                "responses_hex": [part.hex() for part in responses], "finish_input": True})
@@ -433,7 +440,7 @@ def udp_exchange(binary, auth, port_key, buffer_size, mode, uid, size):
     client = make_endpoint(auth, port_key, buffer_size, mode, uid, True)
     # Use the exact already-initialized branch. The pinned Python3 lazy branch
     # has bytes.split(str), so exercising it would silently select the port key.
-    client.user_key = port_key if uid is None else hashlib.md5(USER_PASSWORDS[uid].encode("utf-8")).digest()
+    client.user_key = port_key if uid is None else client.hashfunc(USER_PASSWORDS[uid].encode("utf-8")).digest()
     client.user_id = struct.pack("<I", 0x10203040 if uid is None else uid)
     wire = client.client_udp_pre_encrypt(upload)
     reference = make_endpoint(auth, port_key, buffer_size, mode, uid, False)
@@ -443,6 +450,7 @@ def udp_exchange(binary, auth, port_key, buffer_size, mode, uid, size):
     if REFERENCE_CIPHER is not None:
         wire = IV + REFERENCE_CIPHER(port_key, IV).encrypt(wire)
     result = rust_call(binary, {"operation": "udp", "mode": mode,
+                               "protocol": PROTOCOL,
                                "method": METHOD, "wire": REFERENCE_CIPHER is not None,
                                "packet_hex": wire.hex(), "response_hex": response.hex()})
     require(set(result) == {"generation", "principal", "payload_hex", "encoded_hex", "error"}
@@ -461,6 +469,46 @@ def udp_exchange(binary, auth, port_key, buffer_size, mode, uid, size):
 def mark_case(name):
     global CURRENT_CASE
     CURRENT_CASE = name
+
+
+def rejection_cases(binary, auth, port_key, buffer_size):
+    other_protocol = ("auth_aes128_sha1" if PROTOCOL == "auth_aes128_md5"
+                      else "auth_aes128_md5")
+    for operation in ("tcp", "udp"):
+        for reason in ("protocol", "password", "unknown_user"):
+            mark_case("{}_reject_{}".format(operation, reason))
+            client = make_endpoint(auth, port_key, buffer_size, 2, 901, True)
+            uid = 903 if reason == "unknown_user" else 901
+            password = "fixture-wrong-user-password" if reason == "password" else USER_PASSWORDS[901]
+            if operation == "tcp":
+                client.server_info.protocol_param = "{}:{}".format(uid, password)
+                wire = client.client_pre_encrypt(b"synthetic-rejected-upload")
+            else:
+                # Same disclosed initialized branch used by the positive cases.
+                client.user_key = client.hashfunc(password.encode("utf-8")).digest()
+                client.user_id = struct.pack("<I", uid)
+                wire = client.client_udp_pre_encrypt(b"synthetic-rejected-upload")
+            if REFERENCE_CIPHER is not None:
+                wire = IV + REFERENCE_CIPHER(port_key, IV).encrypt(wire)
+            request = {"operation": operation, "mode": 2, "method": METHOD,
+                       "protocol": other_protocol if reason == "protocol" else PROTOCOL,
+                       "wire": REFERENCE_CIPHER is not None}
+            if operation == "tcp":
+                request.update(chunks_hex=[wire.hex()], responses_hex=[], finish_input=True)
+            else:
+                request.update(packet_hex=wire.hex(), response_hex="")
+            result = rust_call(binary, request)
+            require(result.get("error") is not None, "rejection_error")
+            if operation == "tcp":
+                require(set(result) == {"received", "encoded_hex", "error"}
+                        and isinstance(result["received"], list)
+                        and all(event["principal"] is None and event["payload_hex"] == ""
+                                and event["send_back"] is False for event in result["received"])
+                        and result["encoded_hex"] == [],
+                        "rejection_no_identity_or_payload")
+            else:
+                require(set(result) == {"error"}, "rejection_no_identity_or_payload")
+            passed(CURRENT_CASE)
 
 
 def passed(name):
@@ -489,6 +537,7 @@ def run_cases(binary, auth, port_key, buffer_size):
             mark_case("udp_identity_{}_size_{}".format(identity, size))
             udp_exchange(binary, auth, port_key, buffer_size, mode, uid, size)
             passed(CURRENT_CASE)
+    rejection_cases(binary, auth, port_key, buffer_size)
 
 
 def alarm_expired(signum, frame):
@@ -501,7 +550,7 @@ class Arguments(argparse.ArgumentParser):
 
 
 def main():
-    global DEADLINE, METHOD, IV, REFERENCE_CIPHER
+    global DEADLINE, METHOD, PROTOCOL, IV, REFERENCE_CIPHER
     alarm_installed = False
     old_handler = None
     success = False
@@ -510,9 +559,12 @@ def main():
         parser.add_argument("--source-root", type=Path, required=True)
         parser.add_argument("--rust-binary", type=Path, required=True)
         parser.add_argument("--method", choices=("aes-256-cfb", "chacha20-ietf"), default="aes-256-cfb")
+        parser.add_argument("--protocol", choices=("auth_aes128_md5", "auth_aes128_sha1"),
+                            default="auth_aes128_md5")
         parser.add_argument("--with-cipher", action="store_true")
         args = parser.parse_args()
         METHOD = args.method
+        PROTOCOL = args.protocol
         IV = bytes([7]) * (12 if METHOD == "chacha20-ietf" else 16)
         require(not args.with_cipher or METHOD == "chacha20-ietf", "wire_method")
         require(os.name == "posix" and hasattr(signal, "setitimer"), "posix_required")
@@ -548,6 +600,7 @@ def main():
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, old_handler)
     if success:
+        passed("upstream_auth_interop_" + PROTOCOL)
         passed("upstream_auth_interop_all")
     return 0 if success else 1
 

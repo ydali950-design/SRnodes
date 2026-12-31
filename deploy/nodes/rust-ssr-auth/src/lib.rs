@@ -1,5 +1,5 @@
 // Copyright 2015 breakwa11; adapted under Apache-2.0. See NOTICE.md.
-//! Existing auth_aes128_md5 server framing, separate from relay and accounting.
+//! Existing auth_aes128_md5/sha1 framing, separate from relay and accounting.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -7,6 +7,7 @@ use std::sync::Arc;
 use hmac::{Hmac, Mac};
 use jz_ssr_cipher::{CipherKey, DecryptedDatagram, MAX_PASSWORD_BYTES, MAX_UDP_PACKET_BYTES};
 use md5::{Digest, Md5};
+use sha1::Sha1;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -25,6 +26,8 @@ pub const OVERHEAD_BYTES: usize = 9;
 pub enum AuthError {
     #[error("ssr_auth_config_invalid")]
     InvalidConfig,
+    #[error("ssr_auth_protocol_unsupported")]
+    UnsupportedProtocol,
     #[error("ssr_auth_iv_length_invalid")]
     InvalidIvLength,
     #[error("ssr_auth_input_too_large")]
@@ -51,6 +54,75 @@ pub enum AuthError {
     Closed,
     #[error("ssr_auth_random_failed")]
     RandomFailed,
+}
+
+/// Exact pinned protocol names; no normalization or compatibility fallback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthProtocol {
+    Aes128Md5,
+    Aes128Sha1,
+}
+
+impl AuthProtocol {
+    pub fn parse(name: &str) -> Result<Self, AuthError> {
+        match name {
+            "auth_aes128_md5" => Ok(Self::Aes128Md5),
+            "auth_aes128_sha1" => Ok(Self::Aes128Sha1),
+            _ => Err(AuthError::UnsupportedProtocol),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Aes128Md5 => "auth_aes128_md5",
+            Self::Aes128Sha1 => "auth_aes128_sha1",
+        }
+    }
+
+    fn user_key(self, password: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Aes128Md5 => Md5::digest(password).to_vec(),
+            Self::Aes128Sha1 => Sha1::digest(password).to_vec(),
+        }
+    }
+
+    // Six bytes is the longest on-wire HMAC prefix used by either protocol.
+    fn tag(self, key: &[u8], bytes: &[u8]) -> [u8; 6] {
+        let mut output = [0; 6];
+        match self {
+            Self::Aes128Md5 => {
+                let mut mac =
+                    Hmac::<Md5>::new_from_slice(key).expect("HMAC accepts any key length");
+                mac.update(bytes);
+                output.copy_from_slice(&mac.finalize().into_bytes()[..6]);
+            }
+            Self::Aes128Sha1 => {
+                let mut mac =
+                    Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts any key length");
+                mac.update(bytes);
+                output.copy_from_slice(&mac.finalize().into_bytes()[..6]);
+            }
+        }
+        output
+    }
+
+    fn verify(self, key: &[u8], bytes: &[u8], expected: &[u8]) -> Result<(), AuthError> {
+        match self {
+            Self::Aes128Md5 => {
+                let mut mac =
+                    Hmac::<Md5>::new_from_slice(key).map_err(|_| AuthError::InvalidConfig)?;
+                mac.update(bytes);
+                mac.verify_truncated_left(expected)
+            }
+            Self::Aes128Sha1 => {
+                let mut mac =
+                    Hmac::<Sha1>::new_from_slice(key).map_err(|_| AuthError::InvalidConfig)?;
+                mac.update(bytes);
+                mac.verify_truncated_left(expected)
+            }
+        }
+        .map_err(|_| AuthError::VerificationFailed)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,22 +190,33 @@ impl Default for FrameSizing {
 /// Stores only the protocol's derived user key. No Debug or Serialize.
 pub struct UserCredential {
     id: u32,
+    protocol: AuthProtocol,
     key: Zeroizing<Vec<u8>>,
 }
 
 impl UserCredential {
     pub fn new(id: u32, password: &str) -> Result<Self, AuthError> {
+        Self::for_protocol(id, password, AuthProtocol::Aes128Md5)
+    }
+
+    pub fn for_protocol(
+        id: u32,
+        password: &str,
+        protocol: AuthProtocol,
+    ) -> Result<Self, AuthError> {
         if id == 0 || id > i32::MAX as u32 || password.len() > MAX_PASSWORD_BYTES {
             return Err(AuthError::InvalidConfig);
         }
         Ok(Self {
             id,
-            key: Zeroizing::new(Md5::digest(password.as_bytes()).to_vec()),
+            protocol,
+            key: Zeroizing::new(protocol.user_key(password.as_bytes())),
         })
     }
 }
 
 struct Context {
+    protocol: AuthProtocol,
     generation: u64,
     mode: PortMode,
     key: CipherKey,
@@ -159,6 +242,29 @@ impl AuthServer {
         shared: Arc<SharedAuthState>,
         sizing: FrameSizing,
     ) -> Result<Self, AuthError> {
+        Self::new_with_protocol(
+            AuthProtocol::Aes128Md5,
+            generation,
+            mode,
+            key,
+            credentials,
+            max_users,
+            shared,
+            sizing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_protocol(
+        protocol: AuthProtocol,
+        generation: u64,
+        mode: PortMode,
+        key: CipherKey,
+        credentials: Vec<UserCredential>,
+        max_users: usize,
+        shared: Arc<SharedAuthState>,
+        sizing: FrameSizing,
+    ) -> Result<Self, AuthError> {
         if credentials.len() > max_users || (mode == PortMode::Ordinary && !credentials.is_empty())
         {
             return Err(AuthError::InvalidConfig);
@@ -168,12 +274,16 @@ impl AuthServer {
         }
         let mut users = BTreeMap::new();
         for credential in credentials {
+            if credential.protocol != protocol {
+                return Err(AuthError::InvalidConfig);
+            }
             if users.insert(credential.id, credential.key).is_some() {
                 return Err(AuthError::InvalidConfig);
             }
         }
         Ok(Self {
             inner: Arc::new(Context {
+                protocol,
                 generation,
                 mode,
                 key,
@@ -186,6 +296,10 @@ impl AuthServer {
 
     pub fn generation(&self) -> u64 {
         self.inner.generation
+    }
+
+    pub fn protocol(&self) -> AuthProtocol {
+        self.inner.protocol
     }
 
     pub fn new_tcp_session(&self, recv_iv: impl AsRef<[u8]>) -> Result<TcpAuthSession, AuthError> {
@@ -233,7 +347,9 @@ impl AuthServer {
                 .ok_or(AuthError::VerificationFailed)?;
             (AuthPrincipal::User(uid), key.as_slice())
         };
-        verify(key, &bytes[..bytes.len() - 4], &bytes[bytes.len() - 4..])?;
+        self.inner
+            .protocol
+            .verify(key, &bytes[..bytes.len() - 4], &bytes[bytes.len() - 4..])?;
         Ok(AuthenticatedData {
             generation: self.inner.generation,
             principal,
@@ -247,7 +363,7 @@ impl AuthServer {
             return Err(AuthError::InputTooLarge);
         }
         let mut output = payload.to_vec();
-        output.extend_from_slice(&tag(self.inner.key.as_bytes(), payload)[..4]);
+        output.extend_from_slice(&self.inner.protocol.tag(self.inner.key.as_bytes(), payload)[..4]);
         Ok(output)
     }
 }
@@ -267,17 +383,14 @@ pub struct TcpReceive {
     pub send_back: bool,
 }
 
-fn tag(key: &[u8], bytes: &[u8]) -> [u8; 16] {
-    let mut mac = <Hmac<Md5> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(bytes);
-    mac.finalize().into_bytes().into()
+#[cfg(test)]
+fn tag(key: &[u8], bytes: &[u8]) -> [u8; 6] {
+    AuthProtocol::Aes128Md5.tag(key, bytes)
 }
 
+#[cfg(test)]
 fn verify(key: &[u8], bytes: &[u8], expected: &[u8]) -> Result<(), AuthError> {
-    let mut mac = <Hmac<Md5> as Mac>::new_from_slice(key).map_err(|_| AuthError::InvalidConfig)?;
-    mac.update(bytes);
-    mac.verify_truncated_left(expected)
-        .map_err(|_| AuthError::VerificationFailed)
+    AuthProtocol::Aes128Md5.verify(key, bytes, expected)
 }
 
 fn read_u32(bytes: &[u8]) -> u32 {
@@ -289,3 +402,6 @@ fn read_u16(bytes: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod protocol_tests;

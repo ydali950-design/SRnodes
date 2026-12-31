@@ -10,6 +10,7 @@ jz-ssr-cipher = { path = "../rust-ssr-cipher" }
 getrandom = "=0.3.4"
 hmac = "=0.12.1"
 md-5 = "=0.10.6"
+sha1 = "=0.10.6"
 thiserror = "2"
 zeroize = "1.9"
 
