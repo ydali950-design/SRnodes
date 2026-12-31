@@ -29,6 +29,7 @@ import urllib.parse
 NODE_ID = 901
 USER_IDS = (1101, 1102)
 USER_AGENT = "JZ-Speed-Cloud-Node/0.1.0"
+AUTH_PROTOCOLS = ("auth_aes128_md5", "auth_aes128_sha1")
 MIHOMO_RUNNING_MARKER = b"srnodes-mihomo-running-v1\n"
 HEALTH_FIELDS = {
     "ready", "listeners", "users", "config_revision", "last_sync_age_seconds",
@@ -301,7 +302,9 @@ class EchoHandler(socketserver.BaseRequestHandler):
 
 
 class Fixture:
-    def __init__(self, binary, client, output):
+    def __init__(self, binary, client, output, protocol="auth_aes128_md5"):
+        require(protocol in AUTH_PROTOCOLS, "unsupported_auth_protocol")
+        self.protocol = protocol
         self.binary, self.client, self.output = binary, client, output
         self.phase = "initialization"
         self.lock = threading.RLock()
@@ -326,6 +329,7 @@ class Fixture:
         self.sensitive = [self.api_key, self.sentinel]
         self.result = {"status": "running", "checks": [], "started": time.time(),
                        "scope": "isolated_loopback_actual_binary_and_mihomo",
+                       "protocol": protocol,
                        "python_version": list(sys.version_info[:3]),
                        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                        "client_sha256": hashlib.sha256(client.read_bytes()).hexdigest()}
@@ -438,7 +442,7 @@ class Fixture:
 
     def row(self, uid, port, method, mode=0):
         return {"id": uid, "port": port, "passwd": self.secret(), "method": method,
-                "protocol": "auth_aes128_md5", "obfs": "tls1.2_ticket_auth",
+                "protocol": self.protocol, "obfs": "tls1.2_ticket_auth",
                 "protocol_param": "", "obfs_param": "", "is_multi_user": mode,
                 "forbidden_ip": "", "forbidden_port": "", "disconnect_ip": "",
                 "node_speedlimit": 0, "u": 0, "d": 0}
@@ -941,6 +945,44 @@ def shutdown_connection_diagnostics(f):
             stream.close()
 
 
+def synthetic_carrier(f):
+    f.phase = "mu_only_two_synthetic_carrier"
+    f.quiet()
+    port, reservation = f.reserve()
+    carrier = f.row(2101, port, "aes-256-cfb", 1)
+    # node.method is the exact five-field format in synthesize_carriers.
+    node = dict(f.state["node"], mu_only=2,
+                method=",".join((str(port), carrier["passwd"], carrier["method"],
+                                 carrier["protocol"], carrier["obfs"])))
+    revision = f.health()["config_revision"]
+    for stream in reservation:
+        stream.close()
+    generation = f.update(users=f.rows[:2], node=node)
+    f.wait(lambda: f.seen(generation) and f.ready(users=2, listeners=1, after_revision=revision),
+           "synthetic_carrier_ready")
+    f.wait(lambda: all(f.port_closed(row["port"]) for row in f.rows),
+           "synthetic_carrier_only_listener")
+    # profile() derives mu_host from the logical account, not the carrier.
+    f.start_client("synthetic", f.rows[0], carrier)
+    payload = b"synthetic-carrier-tcp-" * 4096
+    datagram = b"synthetic-carrier-udp-" * 31
+    stream = f.tcp("synthetic", payload, keep=True)
+    f.udp("synthetic", datagram)
+    expected = f.target_total()
+    f.wait(lambda: f.traffic_total() == expected, "synthetic_carrier_upload_accounting")
+    f.quiet()
+    accounting = f.traffic_total() == expected and all(
+        row["user_id"] in USER_IDS for event in f.event_list("traffic") for row in event["rows"])
+    f.restore()
+    f.wait(lambda: f.port_closed(port) and f.closed(stream), "synthetic_carrier_revoked")
+    stream.close()
+    f.stop(f.client_info["synthetic"]["process"], seconds=8)
+    f.check("mu_only_two_synthetic_carrier_tcp_udp_accounting_and_revocation", accounting,
+            generation=generation, protocol=carrier["protocol"], method=carrier["method"],
+            tcp_bytes=len(payload), udp_bytes=len(datagram), reported=f.traffic_total(),
+            target_received=expected)
+
+
 def execute(f):
     f.setup()
     f.phase = "cli_contract"
@@ -1134,6 +1176,8 @@ def execute(f):
     f.restore()
     keeper.close()
 
+    synthetic_carrier(f)
+
     for mode, fault in (("drop_next_nonzero", "drop_after_body"),
                         ("reject_next_nonzero", "traffic_rejected")):
         f.phase = fault
@@ -1199,6 +1243,16 @@ class SafeParser(argparse.ArgumentParser):
         raise Failure("arguments")
 
 
+def parse_arguments(argv=None):
+    parser = SafeParser(description="Loopback-only actual Rust/Mihomo acceptance fixture",
+                        allow_abbrev=False, add_help=False)
+    parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--client", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--protocol", choices=AUTH_PROTOCOLS, default="auth_aes128_md5")
+    return parser.parse_args(argv)
+
+
 def main():
     os.umask(0o077)
     fixture = None
@@ -1210,12 +1264,7 @@ def main():
         raise InterruptedError("fixture_termination")
     signal.signal(signal.SIGTERM, terminate)
     try:
-        parser = SafeParser(description="Loopback-only actual Rust/Mihomo acceptance fixture",
-                            allow_abbrev=False, add_help=False)
-        parser.add_argument("--binary", required=True, type=Path)
-        parser.add_argument("--client", required=True, type=Path)
-        parser.add_argument("--output", required=True, type=Path)
-        args = parser.parse_args()
+        args = parse_arguments()
         phase = "output_directory"
         output = args.output.absolute()
         require(not output.exists() and not output.is_symlink(), "output_must_be_new")
@@ -1233,7 +1282,7 @@ def main():
         binary, client = args.binary.resolve(strict=True), args.client.resolve(strict=True)
         require(binary.is_file() and client.is_file() and os.access(binary, os.X_OK)
                 and os.access(client, os.X_OK), "executables_required")
-        fixture = Fixture(binary, client, output)
+        fixture = Fixture(binary, client, output, protocol=args.protocol)
         execute(fixture)
         fixture.result["status"] = "passed"
     except BaseException as error:
@@ -1247,7 +1296,8 @@ def main():
             private_write(fixture.output / "failure.private.txt", traceback.format_exc())
         elif output_created:
             private_write(output / "result.json", json_bytes({"status": "failed",
-                          "failed_stage": phase, "checks": [], "failure_type": type(error).__name__}))
+                          "failed_stage": phase, "checks": [], "protocol": args.protocol,
+                          "failure_type": type(error).__name__}))
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)

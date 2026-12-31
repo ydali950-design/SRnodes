@@ -15,6 +15,7 @@ python3 run.py --binary /绝对路径/jz-node --client /绝对路径/mihomo --ou
 - `--binary`：主任务构建的静态Linux amd64程序，包含 `run/check/health/identity/configure --config FILE` 和 `--version`。
 - `--client`：已有的真实Mihomo Linux amd64程序。本轮目标版本v1.19.34，使用已核实的 `-f FILE`、`-d DIR`、`-t`、`-v` 参数。
 - `--output`：必须尚不存在，父目录预先存在且属root或当前用户，不允许非sticky的组/其他用户可写祖先或符号链接祖先。夹具以0700创建输出目录，文件默认0600；拒绝覆盖旧结果。
+- `--protocol`：只接受精确值 `auth_aes128_md5` 或 `auth_aes128_sha1`，默认前者。每次执行使用所选协议完成同一套普通、Host、Protocol 多用户及故障/撤销矩阵。分别使用两个全新输出目录执行两种协议；一轮通过不代表另一种协议通过。已有 `Fixture(binary, client, output)` 调用继续使用 MD5，可用可选 `protocol` 参数显式选择。
 - Linux、Python3.9+和PATH中的OpenSSL，OpenSSL需要支持 `req -addext`。无pip依赖，无Docker依赖，不下载程序、镜像或证书。
 
 必须先由外层执行者创建独立网络命名空间并启用lo。夹具自身不修改路由或网络命名空间；启动任何程序前读取 `/proc/net/dev`、`/proc/net/route`、`/proc/net/ipv6_route`，要求接口仅lo、IPv4主路由为空、IPv6只含lo上的::1本地项或reject项，没有可用的外部路由。
@@ -27,9 +28,12 @@ sudo unshare --net /bin/bash -c '
   exec python3 /root/fixture/run.py \
     --binary /root/artifacts/jz-node \
     --client /root/tools/mihomo \
-    --output /root/results/standalone-001
+    --output /root/results/standalone-001 \
+    --protocol auth_aes128_sha1
 '
 ```
+
+省略 `--protocol` 即执行 MD5 回归，输出目录仍须另选全新路径。协议参数与Mihomo配置生成契约可在隔离测试环境运行 `python3 -m unittest discover -s deploy/nodes/rust-runtime-acceptance -p test_auth_protocol.py`；该单测不启动节点或Mihomo，不能代替实际端到端验收。
 
 脚本会生成随机synthetic API key、各用户及carrier密码。OpenSSL仅生成fixture私有CA和服务器证书；通过子进程 `SSL_CERT_FILE` 传给Rust测试程序，不修改系统CA。运行时配置使用 `API_UPDATE_TIME=1`、`BIND_IPV4=127.0.0.1`、`BIND_IPV6=null`、`MU_SUFFIX=fixture.test`、回环DNS，控制端点放在短路径0700临时目录中。
 
@@ -41,6 +45,7 @@ sudo unshare --net /bin/bash -c '
 | 连接关闭分类与周期汇总 | 启动Mihomo前实际建立7个零输入EOF、2个单字节EOF及1个静默握手超时；严格核对3种阶段/结果/原因计数与超时耗时，未制造后续错误也能观察到5秒周期输出；连接归零且新空批次到达后，目标接收和所有用户u/d仍为0 |
 | 普通 chacha20-ietf / aes-256-cfb | 两个真实Mihomo进程分别进行大块TCP与UDP逐字节echo比对 |
 | Host / Protocol多用户 | 另外两个Mihomo进程分别使用carrier密码、逻辑 `id:password`、逻辑mu_host；TCP和UDP都实际往返 |
+| `mu_only=2` 合成carrier | API只返回两个普通逻辑用户；`node.method` 使用精确的 `port,password,method,protocol,obfs` 五段格式生成AES Host监听。真实Mihomo完成TCP/UDP逐字节回显，核对只有该监听、上传按逻辑用户精确计费、无carrier ID计费；恢复原配置后旧监听与既有连接关闭 |
 | 稳定阶段上传计费 | API收到的全部 `u` 按逻辑UID求和，严格等于echo目标实际recv到的TCP+UDP字节；carrier ID不得计费 |
 | 无效认证 | 额外短时Mihomo进程使用随机错误密码，TCP/UDP都拒绝；目标收到字节及所有用户u/d都不增长 |
 | GET超时 | mock实际收到users请求并延迟11.5秒；Rust日志出现请求超时；已连echo在等待中和超时后继续成功 |
@@ -70,7 +75,7 @@ Mihomo的参数名依照[官方SSR配置](https://wiki.metacubex.one/en/config/p
 
 控制台只输出 `PASSED standalone_acceptance` 或 `FAILED 阶段名`。不要把完整私有输出直接粘贴到公开日志。
 
-- `result.json`：整体状态、逐项检查名称、命中证据、软件SHA256、Python版本、子进程退出码和清理状态。
+- `result.json`：整体状态、所选 `protocol`、逐项检查名称、命中证据、软件SHA256、Python版本、子进程退出码和清理状态。
 - `events.jsonl`：请求路径/查询键名/阶段代号、HTTP实际故障、普通上报行、目标接收字节和时点；不记录密钥或API返回的用户密码。
 - `*.stdout.log` / `*.stderr.log`：实际程序输出，最终统一检查敏感值是否泄漏。
 - `failure.private.txt`：失败时的私有Python堆栈；只供排查，不对外显示。
