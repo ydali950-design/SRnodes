@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use jz_node_config::{ListenerConfig, ListenerKind, MultiUserMode, UserConfig, MAX_USERS};
 use jz_ssr_auth::{
-    AuthPrincipal, AuthServer, FrameSizing, PortMode, SharedAuthState, TcpAuthSession,
-    UserCredential,
+    AuthPrincipal, AuthProtocol, AuthServer, FrameSizing, PortMode, SharedAuthState,
+    TcpAuthSession, UserCredential,
 };
 use jz_ssr_cipher::{CipherKey, StreamMethod, TcpDecryptor, TcpEncryptor};
 use thiserror::Error;
@@ -19,7 +19,7 @@ pub const MAX_TARGET_INPUT: usize = 64 * 1024;
 pub const MAX_PLAINTEXT_OUTPUT: usize = 128 * 1024;
 pub const MAX_CONTROL_OUTPUT: usize = 128 * 1024;
 pub const MAX_ENCODED_OUTPUT: usize = 128 * 1024;
-/// Original tcprelay buffer minus tls1.2_ticket_auth:5 and auth_aes128_md5:9.
+/// Original tcprelay buffer minus tls1.2_ticket_auth:5 and either auth_aes128:9.
 const AUTH_BUFFER_SIZE: usize = 32_768 - 5 - 9;
 /// Empty protocol_param uses 64 in the pinned auth.py:set_server_info.
 const MAX_CLIENTS_PER_PRINCIPAL: usize = 64;
@@ -66,6 +66,7 @@ struct IdentityMap {
 #[derive(Clone)]
 pub struct ListenerSecurity {
     key: CipherKey,
+    protocol: AuthProtocol,
     mode: MultiUserMode,
     port: u16,
     source_user_id: Option<u32>,
@@ -84,6 +85,7 @@ impl ListenerSecurity {
         started_at_unix: u32,
     ) -> Result<Self, SessionError> {
         validate_listener(listener)?;
+        let protocol = AuthProtocol::parse(&listener.settings.protocol)?;
         let key = CipherKey::from_password(
             StreamMethod::parse(&listener.settings.method)?,
             listener.password.as_bytes(),
@@ -96,6 +98,7 @@ impl ListenerSecurity {
         let obfs =
             jz_ssr_obfs::Server::new(&listener.settings.obfs, key.as_bytes(), started_at_unix)?;
         let (auth, identities) = account_snapshot(
+            protocol,
             listener.mode,
             listener.source_user_id,
             listener.port,
@@ -106,6 +109,7 @@ impl ListenerSecurity {
         )?;
         Ok(Self {
             key,
+            protocol,
             mode: listener.mode,
             port: listener.port,
             source_user_id: listener.source_user_id,
@@ -120,9 +124,10 @@ impl ListenerSecurity {
     /// Preserve listener generation and both replay caches. Existing sessions
     /// retain the old immutable account snapshot: the runtime revokes their
     /// AccountMeter before side effects when an account changes or disappears.
-    /// An ordinary listener password/method/port change requires a new listener.
+    /// An ordinary listener password/method/protocol/port change requires a new listener.
     pub fn refresh_users(&self, users: &BTreeMap<u32, UserConfig>) -> Result<Self, SessionError> {
         let (auth, identities) = account_snapshot(
+            self.protocol,
             self.mode,
             self.source_user_id,
             self.port,
@@ -133,6 +138,7 @@ impl ListenerSecurity {
         )?;
         Ok(Self {
             key: self.key.clone(),
+            protocol: self.protocol,
             mode: self.mode,
             port: self.port,
             source_user_id: self.source_user_id,
@@ -203,7 +209,7 @@ fn validate_listener(listener: &ListenerConfig) -> Result<(), SessionError> {
         || listener.port == 0
         || listener.password.is_empty()
         || listener.password.len() > 1024
-        || listener.settings.protocol != "auth_aes128_md5"
+        || AuthProtocol::parse(&listener.settings.protocol).is_err()
         || listener.settings.obfs != jz_ssr_obfs::METHOD
         || !listener.settings.protocol_param.is_empty()
         || !listener.settings.obfs_param.is_empty()
@@ -214,7 +220,9 @@ fn validate_listener(listener: &ListenerConfig) -> Result<(), SessionError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn account_snapshot(
+    protocol: AuthProtocol,
     mode: MultiUserMode,
     source: Option<u32>,
     port: u16,
@@ -238,7 +246,7 @@ fn account_snapshot(
         validate_account(id, account)?;
         if account.port != port
             || account.settings.method != key.method().name()
-            || account.settings.protocol != "auth_aes128_md5"
+            || account.settings.protocol != protocol.name()
             || account.settings.obfs != jz_ssr_obfs::METHOD
             || !account.settings.protocol_param.is_empty()
             || !account.settings.obfs_param.is_empty()
@@ -253,7 +261,11 @@ fn account_snapshot(
         credentials.reserve(users.len());
         for (&id, account) in users {
             validate_account(id, account)?;
-            credentials.push(UserCredential::new(id, &account.password)?);
+            credentials.push(UserCredential::for_protocol(
+                id,
+                &account.password,
+                protocol,
+            )?);
             identities.users.insert(id);
             if mode == MultiUserMode::Host {
                 let host = account.mu_host.as_bytes();
@@ -271,7 +283,8 @@ fn account_snapshot(
             }
         }
     }
-    let auth = AuthServer::new(
+    let auth = AuthServer::new_with_protocol(
+        protocol,
         generation,
         PortMode::from_is_multi_user(mode.as_u8())?,
         key.clone(),

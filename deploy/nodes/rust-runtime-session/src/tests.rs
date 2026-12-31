@@ -3,7 +3,7 @@
 use super::*;
 use hmac::{Hmac, Mac};
 use jz_node_config::{AccessPolicy, ProtocolSettings};
-use jz_ssr_cipher::aes128_cbc_encrypt_block;
+use jz_ssr_cipher::aes128_cbc_encrypt_block_with_salt;
 use md5::{Digest, Md5};
 use sha1::Sha1;
 
@@ -77,6 +77,17 @@ fn md5_tag(key: &[u8], bytes: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+fn auth_tag(protocol: AuthProtocol, key: &[u8], bytes: &[u8]) -> Vec<u8> {
+    match protocol {
+        AuthProtocol::Aes128Md5 => md5_tag(key, bytes),
+        AuthProtocol::Aes128Sha1 => {
+            let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(key).unwrap();
+            mac.update(bytes);
+            mac.finalize().into_bytes().to_vec()
+        }
+    }
+}
+
 fn obfs_tag(key: &CipherKey, bytes: &[u8]) -> Vec<u8> {
     let mut authentication_key = key.as_bytes().to_vec();
     authentication_key.extend_from_slice(&SESSION_ID);
@@ -133,21 +144,40 @@ fn auth_handshake(
     connection: u32,
     payload: &[u8],
 ) -> Vec<u8> {
+    auth_handshake_for_protocol(
+        AuthProtocol::Aes128Md5,
+        key,
+        uid,
+        auth_key,
+        connection,
+        payload,
+    )
+}
+
+fn auth_handshake_for_protocol(
+    protocol: AuthProtocol,
+    key: &CipherKey,
+    uid: u32,
+    auth_key: &[u8],
+    connection: u32,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut header = [0; 16];
     header[..4].copy_from_slice(&UNIX.to_le_bytes());
     header[4..8].copy_from_slice(&11u32.to_le_bytes());
     header[8..12].copy_from_slice(&connection.to_le_bytes());
     header[12..14].copy_from_slice(&u16::try_from(35 + payload.len()).unwrap().to_le_bytes());
-    let encrypted = aes128_cbc_encrypt_block(auth_key, &header).unwrap();
+    let encrypted =
+        aes128_cbc_encrypt_block_with_salt(auth_key, &header, protocol.name().as_bytes()).unwrap();
     let mut header_key = vec![7; key.method().iv_len()];
     header_key.extend_from_slice(key.as_bytes());
     let mut output = vec![0x5a];
-    output.extend_from_slice(&md5_tag(&header_key, &output)[..6]);
+    output.extend_from_slice(&auth_tag(protocol, &header_key, &output)[..6]);
     output.extend_from_slice(&uid.to_le_bytes());
     output.extend_from_slice(&encrypted);
-    output.extend_from_slice(&md5_tag(&header_key, &output[7..27])[..4]);
+    output.extend_from_slice(&auth_tag(protocol, &header_key, &output[7..27])[..4]);
     output.extend_from_slice(payload);
-    output.extend_from_slice(&md5_tag(auth_key, &output)[..4]);
+    output.extend_from_slice(&auth_tag(protocol, auth_key, &output)[..4]);
     output
 }
 
@@ -199,7 +229,14 @@ fn client_wire(
     connection: u32,
     payload: &[u8],
 ) -> Vec<u8> {
-    let clear = auth_handshake(&key(listener), uid, auth_key, connection, payload);
+    let clear = auth_handshake_for_protocol(
+        AuthProtocol::parse(&listener.settings.protocol).unwrap(),
+        &key(listener),
+        uid,
+        auth_key,
+        connection,
+        payload,
+    );
     clear_wire(listener, host, nonce, &clear)
 }
 
@@ -241,6 +278,16 @@ fn decode_reply(
     sequence: &mut u32,
     wire: &[u8],
 ) -> Vec<u8> {
+    decode_reply_for_protocol(AuthProtocol::Aes128Md5, decryptor, auth_key, sequence, wire)
+}
+
+fn decode_reply_for_protocol(
+    protocol: AuthProtocol,
+    decryptor: &mut TcpDecryptor,
+    auth_key: &[u8],
+    sequence: &mut u32,
+    wire: &[u8],
+) -> Vec<u8> {
     let mut clear = Vec::new();
     for chunk in application_bytes(wire).chunks(jz_ssr_cipher::MAX_STREAM_INPUT_BYTES) {
         clear.extend(decryptor.decrypt(chunk).unwrap());
@@ -252,9 +299,12 @@ fn decode_reply(
         assert!(size >= 9 && size <= bytes.len());
         let mut packet_key = auth_key.to_vec();
         packet_key.extend_from_slice(&sequence.to_le_bytes());
-        assert_eq!(&md5_tag(&packet_key, &bytes[..2])[..2], &bytes[2..4]);
         assert_eq!(
-            &md5_tag(&packet_key, &bytes[..size - 4])[..4],
+            &auth_tag(protocol, &packet_key, &bytes[..2])[..2],
+            &bytes[2..4]
+        );
+        assert_eq!(
+            &auth_tag(protocol, &packet_key, &bytes[..size - 4])[..4],
             &bytes[size - 4..size]
         );
         let padding = if bytes[4] == 255 {
@@ -581,7 +631,13 @@ fn identity_cannot_be_changed_by_a_second_handshake() {
 fn udp_packet(listener: &ListenerConfig, uid: u32, auth_key: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut clear = payload.to_vec();
     clear.extend_from_slice(&uid.to_le_bytes());
-    clear.extend_from_slice(&md5_tag(auth_key, &clear)[..4]);
+    clear.extend_from_slice(
+        &auth_tag(
+            AuthProtocol::parse(&listener.settings.protocol).unwrap(),
+            auth_key,
+            &clear,
+        )[..4],
+    );
     jz_ssr_cipher::encrypt_udp(&key(listener), &clear).unwrap()
 }
 
@@ -660,6 +716,136 @@ fn ordinary_source_and_refresh_must_match_existing_listener_identity() {
         ListenerSecurity::new(&listener, &users, 7, UNIX).err(),
         Some(SessionError::Identity)
     );
+}
+
+#[test]
+fn sha1_composes_all_ciphers_and_identity_modes_for_tcp_and_udp() {
+    let protocol = AuthProtocol::Aes128Sha1;
+    for method in ["aes-128-cfb", "aes-192-cfb", "aes-256-cfb", "chacha20-ietf"] {
+        for mode in [
+            MultiUserMode::Ordinary,
+            MultiUserMode::Host,
+            MultiUserMode::Protocol,
+        ] {
+            let (mut listener, mut users) = configuration(mode, method);
+            listener.settings.protocol = protocol.name().into();
+            // MU account settings are independent of the carrier protocol.
+            if mode == MultiUserMode::Ordinary {
+                users.get_mut(&901).unwrap().settings.protocol = protocol.name().into();
+            }
+            let security = ListenerSecurity::new(&listener, &users, 7, UNIX).unwrap();
+            let key = key(&listener);
+            let auth_key = if mode == MultiUserMode::Ordinary {
+                key.as_bytes().to_vec()
+            } else {
+                Sha1::digest(users[&901].password.as_bytes()).to_vec()
+            };
+            let uid = if mode == MultiUserMode::Ordinary {
+                u32::MAX
+            } else {
+                901
+            };
+            let host = if mode == MultiUserMode::Host {
+                Some(HOST)
+            } else {
+                None
+            };
+            let wire = client_wire(&listener, host, uid, &auth_key, 1, 22, b"sha1-upstream");
+            let mut session = security.new_tcp_session(1460).unwrap();
+            let received = receive_chunks(&mut session, &wire, 1);
+            assert_eq!(received.user_id, Some(901));
+            assert_eq!(received.plaintext, b"sha1-upstream");
+            let mut decryptor = TcpDecryptor::new(&key);
+            let mut sequence = 1;
+            assert!(decode_reply_for_protocol(
+                protocol,
+                &mut decryptor,
+                &auth_key,
+                &mut sequence,
+                &received.control
+            )
+            .is_empty());
+            session.finish_input().unwrap();
+            let response = session.encode_target(b"sha1-downstream", UNIX).unwrap();
+            assert_eq!(
+                decode_reply_for_protocol(
+                    protocol,
+                    &mut decryptor,
+                    &auth_key,
+                    &mut sequence,
+                    &response
+                ),
+                b"sha1-downstream"
+            );
+            let datagram = udp_packet(&listener, uid, &auth_key, b"sha1-query");
+            let decoded = security.decode_udp(&datagram).unwrap();
+            assert_eq!(decoded.user_id, 901);
+            assert_eq!(decoded.plaintext, b"sha1-query");
+            let response =
+                jz_ssr_cipher::decrypt_udp(&key, &security.encode_udp(b"sha1-reply").unwrap())
+                    .unwrap()
+                    .payload;
+            assert_eq!(&response[..10], b"sha1-reply");
+            assert_eq!(
+                &response[10..],
+                &auth_tag(protocol, key.as_bytes(), b"sha1-reply")[..4]
+            );
+        }
+    }
+}
+
+#[test]
+fn sha1_refresh_preserves_protocol_replay_state_and_revokes_removed_users() {
+    let (mut listener, mut users) = configuration(MultiUserMode::Protocol, "chacha20-ietf");
+    listener.settings.protocol = "auth_aes128_sha1".into();
+    let security = ListenerSecurity::new(&listener, &users, 7, UNIX).unwrap();
+    let auth_key = Sha1::digest(users[&901].password.as_bytes());
+    let wire = client_wire(&listener, None, 901, &auth_key, 1, 22, b"first");
+    let mut session = security.new_tcp_session(1460).unwrap();
+    assert_eq!(session.receive(&wire, now()).unwrap().plaintext, b"first");
+    let refreshed = security.refresh_users(&users).unwrap();
+    assert_eq!(refreshed.protocol, AuthProtocol::Aes128Sha1);
+    assert_eq!(refreshed.generation(), 7);
+    let mut replay = refreshed.new_tcp_session(1460).unwrap();
+    let wire = client_wire(&listener, None, 901, &auth_key, 2, 22, b"replay");
+    assert_eq!(
+        replay.receive(&wire, now()).err(),
+        Some(SessionError::Auth(
+            jz_ssr_auth::AuthError::ConnectionRejected
+        ))
+    );
+    let mut fresh = refreshed.new_tcp_session(1460).unwrap();
+    let wire = client_wire(&listener, None, 901, &auth_key, 3, 23, b"fresh");
+    assert_eq!(fresh.receive(&wire, now()).unwrap().plaintext, b"fresh");
+    users.remove(&901);
+    let revoked = refreshed.refresh_users(&users).unwrap();
+    let mut denied = revoked.new_tcp_session(1460).unwrap();
+    let wire = client_wire(&listener, None, 901, &auth_key, 4, 24, b"denied");
+    assert!(denied.receive(&wire, now()).is_err());
+    assert_eq!(denied.user_id(), None);
+    assert!(revoked
+        .decode_udp(&udp_packet(&listener, 901, &auth_key, b"denied"))
+        .is_err());
+}
+
+#[test]
+fn ordinary_protocol_changes_require_replacing_the_listener() {
+    for (original, replacement) in [
+        ("auth_aes128_md5", "auth_aes128_sha1"),
+        ("auth_aes128_sha1", "auth_aes128_md5"),
+    ] {
+        let (mut listener, mut users) = configuration(MultiUserMode::Ordinary, "chacha20-ietf");
+        listener.settings.protocol = original.into();
+        users.get_mut(&901).unwrap().settings.protocol = original.into();
+        let security = ListenerSecurity::new(&listener, &users, 7, UNIX).unwrap();
+        users.get_mut(&901).unwrap().settings.protocol = replacement.into();
+        assert_eq!(
+            security.refresh_users(&users).err(),
+            Some(SessionError::ListenerChanged)
+        );
+        listener.settings.protocol = replacement.into();
+        assert!(ListenerSecurity::new(&listener, &users, 8, UNIX).is_ok());
+    }
 }
 
 #[test]

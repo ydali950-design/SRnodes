@@ -1005,6 +1005,7 @@ dependencies = [
  "hmac",
  "jz-ssr-cipher",
  "md-5",
+ "sha1",
  "thiserror",
  "zeroize",
 ]

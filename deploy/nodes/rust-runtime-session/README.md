@@ -13,7 +13,7 @@
 
 All operations except the two accessors return `Result<...,SessionError>`. `AuthTime` is re-exported from `jz-ssr-auth`. `new_tcp_session` can fail because it validates MSS and creates a fresh random downstream IV. Accepted MSS is 501..1500, exactly the existing `FrameSizing` contract; nothing is silently clamped.
 
-`new` supports only SSR listeners using AES-128/192/256-CFB or chacha20-ietf, auth_aes128_md5, tls1.2_ticket_auth and empty protocol/obfs parameters. Exact strings are preserved. Unknown algorithms, legacy SS listeners and nonempty parameters are errors. Pass the real listener start time; the obfs crate applies its own startup offset once.
+`new` supports only SSR listeners using AES-128/192/256-CFB or chacha20-ietf, auth_aes128_md5 or auth_aes128_sha1, tls1.2_ticket_auth and empty protocol/obfs parameters. Exact strings are preserved. Unknown algorithms, legacy SS listeners and nonempty parameters are errors. Pass the real listener start time; the obfs crate applies its own startup offset once.
 
 ## Logical identity
 
@@ -34,7 +34,7 @@ No plaintext is returned before authentication and successful logical-account ma
 
 ## Refresh and lifecycle
 
-`refresh_users` keeps the same generation, obfs `Server` and `Arc<SharedAuthState>`. It replaces only immutable auth credentials and host/user mappings for new sessions. Both replay caches survive account changes; unchanged accounts do not lose their replay history. Shared auth permits up to 65,536 cumulative principals per generation, including the port-key principal and identities removed from later snapshots. It never evicts an identity just to create room. The pinned empty-parameter default is 64 clients per principal.
+`refresh_users` keeps the same authentication protocol, generation, obfs `Server` and `Arc<SharedAuthState>`. It replaces only immutable auth credentials and host/user mappings for new sessions. Multi-user credentials use the carrier's authentication protocol even when logical accounts have different protocol settings. Both replay caches survive account changes; unchanged accounts do not lose their replay history. Shared auth permits up to 65,536 cumulative principals per generation, including the port-key principal and identities removed from later snapshots. It never evicts an identity just to create room. The pinned empty-parameter default is 64 clients per principal.
 
 An ordinary listener whose source account's key, port or protocol settings change returns `ListenerChanged` on refresh and requires the root runtime's listener replacement path. Removing that account returns an identity error. Policy/rate changes do not reset replay state. Multi-user credential changes preserve the listener's key, generation and replay state.
 
