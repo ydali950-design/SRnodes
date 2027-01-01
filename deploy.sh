@@ -52,7 +52,7 @@ safe_private_file() {
     safe_directory "$(dirname -- "$1")"
 }
 valid_profile_path() {
-    [[ $1 == /* && $1 != *$'\n'* && $1 != *$'\r'* && $1 != *$'\t'* && $1 != */ && $1 != */. && $1 != */.. ]]
+    [[ $1 == /* && $1 != *[[:cntrl:]]* && $1 != */ && $1 != */. && $1 != */.. ]]
 }
 
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
@@ -112,9 +112,14 @@ done
 [[ $EUID == 0 ]] || fail '请使用 root 运行。'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail '仅支持 Linux amd64。'
 [[ $save_profile == 1 || $batch_add == 0 || ( -t 0 && -t 1 ) ]] || fail '批量添加需要交互终端。'
-for utility in curl stat mktemp mkdir chmod sha256sum tar awk; do
+for utility in stat dirname; do
     command -v "$utility" >/dev/null || fail "缺少部署依赖：$utility。"
 done
+if (( save_profile == 0 )); then
+for utility in curl mktemp mkdir chmod sha256sum tar awk; do
+    command -v "$utility" >/dev/null || fail "缺少部署依赖：$utility。"
+done
+fi
 if [[ $batch_add == 1 || ( $manager_only == 0 && $update_all == 0 && -z $requested_id && -t 0 ) ]]; then
     command -v stty >/dev/null || fail '缺少部署依赖：stty。'
 fi
@@ -150,7 +155,7 @@ fi
 # shell variables and are sent to the existing installer exclusively on stdin.
 batch_ids=() batch_success=() batch_failed=() batch_skipped=()
 batch_next=0 batch_cancelled=0 batch_summary_enabled=0
-input_tty_state=
+input_tty_state= profile_tmp_dir=
 input_site= input_key= input_node= input_nodes=
 export -n input_site input_key input_node input_nodes
 batch_summary() {
@@ -179,6 +184,10 @@ deployment_finish() {
     local code=$?
     trap - EXIT
     unset input_site input_key input_node input_nodes
+    if [[ -n $profile_tmp_dir ]]; then
+        rm -f -- "$profile_tmp_dir/profile" || code=1
+        rmdir -- "$profile_tmp_dir" || code=1
+    fi
     if ! restore_input_terminal; then
         builtin printf '%s\n' '终端设置恢复失败，请重新打开终端。' >&3
         [[ $code != 0 ]] || code=1
@@ -253,63 +262,91 @@ terminal_read() {
     input_value=$reader_value
 }
 load_profile() {
-    local line name value seen_url=0 seen_token=0
+    local line name value profile_data= profile_size profile_identity seen_url=0 seen_token=0
+    export -n line name value profile_data
     [[ -n $profile_path && -f $profile_path ]] || fail '固定凭据文件不存在。'
     safe_private_file "$profile_path" || fail '固定凭据文件必须是 root 所有、权限0600的普通文件。'
+    profile_size=$(stat -c '%s' -- "$profile_path")
+    profile_identity=$(stat -c '%d:%i:%s:%y:%z' -- "$profile_path")
+    [[ $profile_size -le 16384 ]] || fail '固定凭据文件过大。'
+    # A NUL or the read bound is invalid; only EOF terminates a valid profile.
+    if IFS= read -r -d '' -n 16385 profile_data < "$profile_path"; then
+        fail '固定凭据文件格式无效或过大。'
+    fi
+    [[ -n $profile_data ]] || fail '固定凭据文件为空。'
+    [[ ${#profile_data} == "$profile_size" && $(stat -c '%d:%i:%s:%y:%z' -- "$profile_path") == "$profile_identity" ]] || fail '固定凭据文件读取不完整或发生变化。'
+    profile_data=${profile_data%$'\n'}
     while IFS= read -r line || [[ -n $line ]]; do
         [[ $line == *=* ]] || fail '固定凭据文件格式无效。'
         name=${line%%=*}; value=${line#*=}
+        [[ -n $value && ${#value} -le 4096 && $value != *[[:cntrl:]]* ]] || fail '固定凭据值为空、过长或含控制字符。'
         case $name in
             WEBAPI_URL)
                 (( seen_url == 0 )) || fail '固定凭据文件包含重复的 WEBAPI_URL。'
-                [[ -n $value && $value != *$'\r'* && $value != *$'\n'* ]] || fail '固定凭据文件中的 WEBAPI_URL 为空或含控制字符。'
                 input_site=$value; seen_url=1 ;;
             WEBAPI_TOKEN)
                 (( seen_token == 0 )) || fail '固定凭据文件包含重复的 WEBAPI_TOKEN。'
-                [[ -n $value && $value != *$'\r'* && $value != *$'\n'* ]] || fail '固定凭据文件中的 WEBAPI_TOKEN 为空或含控制字符。'
                 input_key=$value; seen_token=1 ;;
             *) fail '固定凭据文件包含不允许的字段。' ;;
         esac
-    done < "$profile_path"
+    done <<< "$profile_data"
     (( seen_url == 1 && seen_token == 1 )) || fail '固定凭据文件必须同时包含 WEBAPI_URL 和 WEBAPI_TOKEN。'
-    [[ $input_site == https://* ]] || fail 'WEBAPI_URL 必须使用 HTTPS。'
+    validate_profile_values
+}
+validate_profile_values() {
+    [[ -n $input_key && ${#input_key} -le 4096 && $input_key != *[[:cntrl:]]* &&
+       $input_site == https://?* && ${#input_site} -le 4096 && $input_site != *[[:space:][:cntrl:]]* ]] \
+        || fail '站点地址必须是非空HTTPS地址，凭据不能为空、超过4096字节或含控制字符。'
 }
 save_profile_interactive() {
-    local profile_dir profile_tmp
+    local profile_dir profile_before=absent
     [[ -t 0 && -t 1 ]] || fail '保存固定凭据需要交互终端。'
     profile_dir=$(dirname -- "$profile_path")
     [[ -d $profile_dir && ! -L $profile_dir ]] || fail '凭据文件所在目录必须预先创建且不能是软链接。'
     safe_directory "$profile_dir" || fail '凭据文件所在目录必须由 root 拥有且不可被其他用户写入。'
     if [[ -e $profile_path || -L $profile_path ]]; then
         safe_private_file "$profile_path" || fail '已有凭据文件不是 root 所有、0600普通文件，拒绝覆盖。'
+        # Never replace an unrelated private file such as a node config or key.
+        load_profile
+        input_site= input_key=
+        profile_before=$(stat -c '%d:%i:%s:%y:%z' -- "$profile_path")
     fi
     exec {tty_fd}<> /dev/tty || fail '无法打开交互终端。'
     input_tty_state=$(stty -g <&"$tty_fd") || fail '无法读取终端设置。'
     terminal_read input_site '请输入固定站点 HTTPS 地址：'
-    [[ -n $input_site ]] || { restore_input_terminal; exec {tty_fd}>&-; fail '站点地址不能为空。'; }
+    [[ -n $input_site ]] || fail '站点地址不能为空。'
     stty echo <&"$tty_fd" || fail '无法开启终端回显。'
     terminal_read input_key '请输入固定 API 密钥（输入可见）：'
     restore_input_terminal || fail '无法恢复终端设置。'
+    input_tty_state=
     exec {tty_fd}>&-
-    [[ -n $input_key && $input_site == https://* ]] || fail '站点地址必须是 HTTPS，密钥不能为空。'
-    profile_tmp=$(mktemp "$profile_dir/.srnodes-profile.XXXXXXXX") || fail '无法创建固定凭据临时文件。'
-    chmod 600 -- "$profile_tmp"
-    if ! builtin printf 'WEBAPI_URL=%s\nWEBAPI_TOKEN=%s\n' "$input_site" "$input_key" > "$profile_tmp"; then
-        rm -f -- "$profile_tmp"; fail '固定凭据写入失败。'
+    validate_profile_values
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    profile_tmp_dir=$(mktemp -d "$profile_dir/.srnodes-profile.XXXXXXXX") || fail '无法创建固定凭据临时目录。'
+    builtin printf 'WEBAPI_URL=%s\nWEBAPI_TOKEN=%s\n' "$input_site" "$input_key" > "$profile_tmp_dir/profile" || fail '固定凭据写入失败。'
+    safe_private_file "$profile_tmp_dir/profile" || fail '固定凭据临时文件权限不安全。'
+    safe_directory "$profile_dir" || fail '凭据目录权限发生变化。'
+    if [[ $profile_before == absent ]]; then
+        # Atomic no-replace publication avoids overwriting a concurrent save.
+        ln -T -- "$profile_tmp_dir/profile" "$profile_path" || fail '凭据文件已存在或发布失败，未覆盖。'
+        rm -- "$profile_tmp_dir/profile"
+    else
+        safe_private_file "$profile_path" && [[ $(stat -c '%d:%i:%s:%y:%z' -- "$profile_path") == "$profile_before" ]] || fail '原凭据文件发生变化，未覆盖。'
+        mv -T -- "$profile_tmp_dir/profile" "$profile_path" || fail '固定凭据替换失败。'
     fi
-    mv -T -- "$profile_tmp" "$profile_path" || { rm -f -- "$profile_tmp"; fail '固定凭据替换失败。'; }
     unset input_site input_key
     builtin printf '%s\n' '固定部署凭据已保存。文件仅供 root 读取，执行时不会写入命令参数或环境变量。' >&3
 }
 if (( save_profile == 1 )); then
     safe_directory /root || fail 'root 私有目录权限不安全。'
-    for utility in stat dirname mktemp mkdir chmod mv rm stty; do
+    for utility in stat dirname mktemp mkdir chmod mv rm rmdir ln stty; do
         command -v "$utility" >/dev/null || fail "缺少保存凭据依赖：$utility。"
     done
     save_profile_interactive
     exit 0
 fi
-if [[ -n $profile_path && $batch_add == 0 ]]; then
+if [[ -n $profile_path ]]; then
     load_profile
 fi
 if [[ $batch_add == 1 ]]; then
@@ -502,7 +539,7 @@ if [[ -z $requested_id && -t 0 ]]; then
     exec {tty_fd}<> /dev/tty || fail '无法打开交互终端，请通过私有标准输入提供三行配置。'
     input_tty_state=$(stty -g <&"$tty_fd") || fail '无法读取终端设置，未执行安装。'
     [[ -n $input_tty_state ]] || fail '终端设置为空，未执行安装。'
-    input_site= input_key= input_node=
+    input_node=
     export -n input_site input_key input_node
     if [[ -z $profile_path ]]; then
         terminal_read input_site '请输入站点 HTTPS 地址：'

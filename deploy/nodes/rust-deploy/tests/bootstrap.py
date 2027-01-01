@@ -277,12 +277,18 @@ def save_redacted_transcript(folder, transcript, secret_values):
 
 
 def credential_input_region(transcript):
-    prompt = KEY_PROMPT.encode()
-    if prompt not in transcript:
+    prompts = [value.encode() for value in (KEY_PROMPT, "请输入固定 API 密钥（输入可见）：")]
+    positions = [(transcript.index(prompt), prompt) for prompt in prompts if prompt in transcript]
+    if not positions:
         return None
-    start = transcript.index(prompt) + len(prompt)
+    position, prompt = min(positions)
+    start = position + len(prompt)
     boundaries = ("请输入节点 ID：", "请输入节点 ID 列表", "输入已取消", "单项输入不得超过",
-                  "终端设置恢复失败", "部署中断", "无法恢复终端设置")
+                  "终端设置恢复失败", "部署中断", "无法恢复终端设置", "固定部署凭据已保存。",
+                  "站点地址必须是", "无法创建固定凭据临时目录。", "固定凭据写入失败。",
+                  "固定凭据临时文件权限不安全。", "凭据目录权限发生变化。",
+                  "凭据文件已存在或发布失败，未覆盖。", "原凭据文件发生变化，未覆盖。",
+                  "固定凭据替换失败。", "synthetic_profile_waiting")
     ends = [position for value in boundaries
             if (position := transcript.find(value.encode(), start)) >= 0]
     return start, min(ends) if ends else len(transcript)
@@ -1070,6 +1076,10 @@ def main():
                              "bootstrap-fixture", str(args.script)], env, key, result)
         update_cases(output, ["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
                              "bootstrap-fixture", str(args.script)], env, result)
+        from profiles import profile_cases
+        profile_cases(sys.modules[__name__], output,
+                      ["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
+                       "bootstrap-fixture", str(args.script)], env, key, result)
         require(hashlib.sha256(args.script.read_bytes()).hexdigest() == source_digest, "source_changed")
         require(not (CACHE / "bootstrap-traversal-marker").exists(), "archive_traversal")
         result["status"] = "passed"
