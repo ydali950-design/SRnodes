@@ -20,12 +20,14 @@ usage() {
         '       bash deploy.sh --save-profile /root/srnodes-deploy-profile（保存固定站点和密钥）' \
         '       bash deploy.sh program|docker [--version v0.1.8] [--node-id ID]' \
         '       bash deploy.sh program|docker --profile /root/srnodes-deploy-profile' \
+        '       bash deploy.sh program|docker --api-url HTTPS地址 --api-key API密钥 [--batch-add]' \
         '       bash deploy.sh program|docker --batch-add（交互批量添加，最多100个节点）' \
         '       [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off]' \
         '       [--proxy-protocol off|auto|required]（省略时默认 auto）' \
         '       [--outbound-preference ipv4|ipv6]（省略时默认 ipv4，另一族顺序备用）' \
         '首次安装会依次询问站点地址、API 密钥（输入可见）和节点 ID，也支持三行私有标准输入。' \
         '指定 --profile 后复用 root 私有凭据文件，只询问节点 ID；--batch-add 只询问节点列表。' \
+        '直接传入 --api-url 和 --api-key 时，只询问节点 ID 或列表；密钥会出现在本次命令参数中。' \
         '需要 root、Linux amd64 和 curl 7.61+，无需登录 GitHub。'
 }
 safe_directory() {
@@ -76,11 +78,20 @@ fi
 if (( $# > 0 )); then shift; fi
 version=v0.1.8
 requested_id= version_seen=0 replace_seen=0 batch_add=0
+api_url_seen=0 api_key_seen=0
+input_site= input_key=
+export -n input_site input_key
 settings_count=0
 declare -A setting_seen=()
 install_args=("$mode")
 while (( $# )); do
     case $1 in
+        --api-url)
+            [[ $# -ge 2 && $api_url_seen == 0 ]] || fail 'API地址参数缺少值或重复。'
+            input_site=$2; api_url_seen=1; shift 2 ;;
+        --api-key)
+            [[ $# -ge 2 && $api_key_seen == 0 ]] || fail 'API密钥参数缺少值或重复。'
+            input_key=$2; api_key_seen=1; shift 2 ;;
         --profile)
             [[ $save_profile == 0 && $# -ge 2 && -z $profile_path ]] || fail '部署参数无效。'
             valid_profile_path "$2" || fail '凭据文件路径必须是无控制字符的绝对路径。'
@@ -104,6 +115,9 @@ while (( $# )); do
         *) fail '部署参数无效，请用 --help 查看中文说明。' ;;
     esac
 done
+[[ $api_url_seen == "$api_key_seen" ]] || fail '--api-url 和 --api-key 必须同时提供。'
+[[ $api_url_seen == 0 || ( -z $profile_path && -z $requested_id && $manager_only == 0 && $update_all == 0 && $save_profile == 0 ) ]] || fail '直接API参数不能与凭据文件、已有节点更新或管理操作组合。'
+[[ $api_url_seen == 0 || ( -t 0 && -t 1 ) ]] || fail '直接API参数需要交互终端输入节点编号；非交互部署请使用三行私有标准输入。'
 [[ -z $requested_id || $settings_count == 0 ]] || fail '--node-id 仅复用已有配置，不能同时修改监听、PROXY protocol 或出站首选设置。'
 [[ $batch_add == 0 || ( -z $requested_id && $version_seen == 0 && $replace_seen == 0 && $settings_count == 0 ) ]] || fail '--batch-add 使用当前发布的默认设置，不能与版本、更新、替换、监听或出站首选参数组合。'
 [[ $save_profile == 1 || -z $profile_path || ( $manager_only == 0 && $update_all == 0 ) ]] || fail '--profile 只用于新增节点，不能与管理命令或批量更新组合。'
@@ -156,7 +170,7 @@ fi
 batch_ids=() batch_success=() batch_failed=() batch_skipped=()
 batch_next=0 batch_cancelled=0 batch_summary_enabled=0
 input_tty_state= profile_tmp_dir=
-input_site= input_key= input_node= input_nodes=
+input_node= input_nodes=
 export -n input_site input_key input_node input_nodes
 batch_summary() {
     local label item
@@ -348,6 +362,8 @@ if (( save_profile == 1 )); then
 fi
 if [[ -n $profile_path ]]; then
     load_profile
+elif [[ $api_url_seen == 1 ]]; then
+    validate_profile_values
 fi
 if [[ $batch_add == 1 ]]; then
     trap 'exit 130' INT
@@ -355,7 +371,7 @@ if [[ $batch_add == 1 ]]; then
     exec {tty_fd}<> /dev/tty || fail '无法打开交互终端。'
     input_tty_state=$(stty -g <&"$tty_fd") || fail '无法读取终端设置，未执行安装。'
     [[ -n $input_tty_state ]] || fail '终端设置为空，未执行安装。'
-    if [[ -z $profile_path ]]; then
+    if [[ -z $profile_path && $api_url_seen == 0 ]]; then
         terminal_read input_site '请输入站点 HTTPS 地址：'
         [[ -n $input_site ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
         stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
@@ -541,7 +557,7 @@ if [[ -z $requested_id && -t 0 ]]; then
     [[ -n $input_tty_state ]] || fail '终端设置为空，未执行安装。'
     input_node=
     export -n input_site input_key input_node
-    if [[ -z $profile_path ]]; then
+    if [[ -z $profile_path && $api_url_seen == 0 ]]; then
         terminal_read input_site '请输入站点 HTTPS 地址：'
         stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
         terminal_read input_key '请输入 API 密钥（输入可见）：'

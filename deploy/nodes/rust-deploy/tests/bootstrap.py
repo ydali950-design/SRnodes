@@ -1080,6 +1080,10 @@ def main():
         profile_cases(sys.modules[__name__], output,
                       ["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
                        "bootstrap-fixture", str(args.script)], env, key, result)
+        from inline_api import inline_api_cases
+        inline_api_cases(sys.modules[__name__], output,
+                         ["/bin/bash", "--noprofile", "--norc", "-c", CURL_FIXTURE,
+                          "bootstrap-fixture", str(args.script)], env, key, result)
         require(hashlib.sha256(args.script.read_bytes()).hexdigest() == source_digest, "source_changed")
         require(not (CACHE / "bootstrap-traversal-marker").exists(), "archive_traversal")
         result["status"] = "passed"

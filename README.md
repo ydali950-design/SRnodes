@@ -36,7 +36,7 @@ bash ./deploy.sh
 bash ./deploy.sh docker
 ```
 
-脚本默认匿名下载固定版本 `v0.1.8`，校验摘要和归档成员后安装。下载忽略 `.curlrc`，不使用 GitHub Token，仅允许 HTTPS 及 HTTPS 重定向，并限制超时和文件大小。终端会询问站点 HTTPS 根地址、API key（输入可见）和节点 ID；也兼容三行私有 stdin。密钥只在交互输入时回显，不额外输出到日志或命令参数、环境。下载包保存在 `/root/srnodes-releases/` 下0700私有目录。包内包含静态程序、CA、Dockerfile 和安装脚本，无需编译或拉取基础镜像。
+脚本默认匿名下载固定版本 `v0.1.8`，校验摘要和归档成员后安装。下载忽略 `.curlrc`，不使用 GitHub Token，仅允许 HTTPS 及 HTTPS 重定向，并限制超时和文件大小。默认终端流程询问站点 HTTPS 根地址、API key（输入可见）和节点 ID；也兼容三行私有 stdin。交互、stdin及profile模式不将密钥放进命令参数或环境。显式使用下面的 `--api-key` 模式时，密钥存在于初始命令参数中；安装器仍只通过stdin接收，不额外回显或写入日志。下载包保存在 `/root/srnodes-releases/` 下0700私有目录。包内包含静态程序、CA、Dockerfile 和安装脚本，无需编译或拉取基础镜像。
 
 `v0.1.3` 增加批量添加菜单及安装器锁内只新增保护，使用 `v0.1.2` 已验收的 Rust 程序重新组包，安装包摘要会变化。程序内部 `--version` 仍显示 `0.1.1`，程序摘要保持 `f445f485ad7723e31254834b033675f1872ff52aafccb0b13efac303072b8146`；DNS 配置、TCP 竞争拨号和连接开销优化保持原有实现。在线一键入口以本仓库 `main` 的 `deploy.sh` 为准。
 
@@ -98,6 +98,24 @@ bash ./deploy.sh docker --node-id 18
 ```
 
 如需预先填写站点和 key，下载后的私有包内仍保留 `configured-install.sh`。仅填写顶部 `SITE_URL`、`WEBAPI_TOKEN`、`NODE_ID`，文件保持 root:root/0600，然后执行 `bash ./configured-install.sh program` 或 `docker`；不要填写仓库中的模板。
+
+## 命令直接填写API地址和密钥
+
+在同一条命令中填写站点HTTPS根地址和API密钥。单个节点部署只再询问节点ID：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/ydali950-design/SRnodes/refs/heads/main/deploy.sh) program --api-url 'https://你的站点地址' --api-key '你的API密钥'
+```
+
+批量新增只再询问节点列表和执行确认：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/ydali950-design/SRnodes/refs/heads/main/deploy.sh) program --api-url 'https://你的站点地址' --api-key '你的API密钥' --batch-add
+```
+
+节点列表示例为 `17 18 19`，单个编号也可使用批量入口。已有节点按批量流程跳过。Docker部署将 `program` 改为 `docker`。这两个参数必须配对，不能与 `--profile`、`--node-id` 或管理操作组合；需要交互终端输入编号，非交互流程仍使用原三行私有stdin。
+
+这是明确选择的明文命令参数方式：本次外层Bash进程参数包含密钥，启用Shell历史记录时也会保存。脚本的 `shift`/`unset` 不能保证清除初始进程参数或历史。脚本不额外回显密钥、不将其传给安装器参数或环境，也不创建凭据profile文件。
 
 ## 固定部署凭据
 
