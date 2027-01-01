@@ -46,6 +46,38 @@ bash ./deploy.sh docker
 
 `v0.1.8` 新增 `auth_aes128_sha1`，覆盖配置、普通监听、Host/Protocol 多用户、账户刷新及 TCP/UDP；保留 `auth_aes128_md5`。运行时源码为 `92f665e`，程序内部版本仍为 `0.1.1`，准确身份以 Release SHA256 为准。相关 Rust 测试303项通过，真实 Mihomo 两协议各38项通过；另完成一次保留原配置的生产 systemd 补装与短时运行核验。本次未完成新包 Docker 安装、长期负载及所有旧功能替代，验收失败历史和限制见 [VALIDATION.md](VALIDATION.md)。
 
+## 固定部署凭据
+
+需要偶尔快速新增节点或批量新增节点时，可以把站点地址和 API key 保存到 root 私有文件。保存命令只在当前终端读取一次，文件要求由 root 拥有、权限 `0600`，目录不能被其他用户写入：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/ydali950-design/SRnodes/refs/heads/main/deploy.sh) \
+  --save-profile /root/srnodes-deploy-profile
+```
+
+以后新增单个节点时：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/ydali950-design/SRnodes/refs/heads/main/deploy.sh) \
+  program --profile /root/srnodes-deploy-profile
+```
+
+脚本只询问节点 ID，节点 ID 仍由本次操作单独输入。批量新增时：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/ydali950-design/SRnodes/refs/heads/main/deploy.sh) \
+  program --batch-add --profile /root/srnodes-deploy-profile
+```
+
+批量流程只询问节点 ID 列表和执行确认。Docker 将 `program` 替换为 `docker`。`--profile` 必须显式指定，不会自动读取固定凭据；这样普通部署不会误用保存的站点或密钥。配置文件只允许以下两行，不能增加字段：
+
+```text
+WEBAPI_URL=https://你的站点地址
+WEBAPI_TOKEN=你的API密钥
+```
+
+密钥不会放进命令参数、环境变量、GitHub 或安装器日志。配置文件缺失、权限不安全、软链接、字段重复、额外字段、空值或非 HTTPS 地址都会在下载和安装前拒绝执行。已有节点更新仍使用 `--node-id` 的原有语义，不会被固定凭据流程改变。
+
 `v0.1.7` 发布此前部署验证的 `b421080` 运行时与批量更新菜单：默认 IPv4 优先、另一地址族顺序回退；普通 TCP 复用限速等待与读缓冲，使用有界合并写入，下行仅按实际成功写入计费；新增脱敏诊断计数。未选择节点时统一更新全部节点及 SR 菜单。程序内部版本仍为 `0.1.1`，管理脚本为 `v0.1.6`，准确程序身份以 Release SHA256 为准。既有半关闭未通过项与性能结论边界见 [VALIDATION.md](VALIDATION.md) 和 [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)。
 
 `v0.1.6` 更新 Rust 运行时的 PROXY protocol 配置与识别：缺省为 Auto，同一监听兼容普通流量和带头流量；显式 `false`/`true` 继续分别表示 Off/Required。首次不指定选项仍生成原三字段 JSON；升级不修改已有配置字节或配置摘要。已有明确关闭或严格模式的配置不会被切成 Auto。本版验收范围以新的验证记录为准，前述版本的结果不代表 Auto 已完成验收。

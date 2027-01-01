@@ -17,12 +17,15 @@ usage() {
         '用法：bash deploy.sh（无参数默认独立程序/systemd 部署）' \
         '       bash deploy.sh --install-manager（只安装 SR 中文管理命令）' \
         '       bash deploy.sh --update-all（更新全部已安装节点，保留状态，最后更新 SR）' \
+        '       bash deploy.sh --save-profile /root/srnodes-deploy-profile（保存固定站点和密钥）' \
         '       bash deploy.sh program|docker [--version v0.1.8] [--node-id ID]' \
+        '       bash deploy.sh program|docker --profile /root/srnodes-deploy-profile' \
         '       bash deploy.sh program|docker --batch-add（交互批量添加，最多100个节点）' \
         '       [--replace-legacy] [--bind-ipv4 IP] [--bind-ipv6 IP|off]' \
         '       [--proxy-protocol off|auto|required]（省略时默认 auto）' \
         '       [--outbound-preference ipv4|ipv6]（省略时默认 ipv4，另一族顺序备用）' \
         '首次安装会依次询问站点地址、API 密钥（输入可见）和节点 ID，也支持三行私有标准输入。' \
+        '指定 --profile 后复用 root 私有凭据文件，只询问节点 ID；--batch-add 只询问节点列表。' \
         '需要 root、Linux amd64 和 curl 7.61+，无需登录 GitHub。'
 }
 safe_directory() {
@@ -41,14 +44,35 @@ safe_directory() {
     done
 }
 valid_id() { [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( 10#$1 <= 2147483647 )); }
+safe_private_file() {
+    local uid mode links
+    [[ -f $1 && ! -L $1 ]] || return 1
+    read -r uid mode links < <(stat -c '%u %a %h' -- "$1")
+    [[ $uid == 0 && $mode == 600 && $links == 1 ]] || return 1
+    safe_directory "$(dirname -- "$1")"
+}
+valid_profile_path() {
+    [[ $1 == /* && $1 != *$'\n'* && $1 != *$'\r'* && $1 != *$'\t'* && $1 != */ && $1 != */. && $1 != */.. ]]
+}
 
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
 [[ ${BASH_VERSINFO[0]} -gt 4 || ( ${BASH_VERSINFO[0]} == 4 && ${BASH_VERSINFO[1]} -ge 3 ) ]] || fail '需要 Bash 4.3 或更新版本。'
-manager_only=0 update_all=0
+manager_only=0 update_all=0 save_profile=0 profile_path=
+if [[ $# -ge 1 && $1 == --save-profile ]]; then
+    [[ $# == 2 ]] || fail '保存凭据用法：bash deploy.sh --save-profile 绝对路径'
+    valid_profile_path "$2" || fail '凭据文件路径必须是无控制字符的绝对路径。'
+    save_profile=1 profile_path=$2
+    shift 2
+fi
 if [[ $# == 1 && $1 == --install-manager ]]; then manager_only=1; shift; fi
 if [[ $# == 1 && $1 == --update-all ]]; then update_all=1; shift; fi
 mode=${1-program}
-[[ $mode == program || $mode == docker ]] || fail '部署模式无效，请用 --help 查看中文说明。'
+if (( save_profile == 1 )); then
+    [[ $# == 0 ]] || fail '保存凭据时不能附加部署参数。'
+    mode=profile
+else
+    [[ $mode == program || $mode == docker ]] || fail '部署模式无效，请用 --help 查看中文说明。'
+fi
 if (( $# > 0 )); then shift; fi
 version=v0.1.8
 requested_id= version_seen=0 replace_seen=0 batch_add=0
@@ -57,6 +81,10 @@ declare -A setting_seen=()
 install_args=("$mode")
 while (( $# )); do
     case $1 in
+        --profile)
+            [[ $save_profile == 0 && $# -ge 2 && -z $profile_path ]] || fail '部署参数无效。'
+            valid_profile_path "$2" || fail '凭据文件路径必须是无控制字符的绝对路径。'
+            profile_path=$2; shift 2 ;;
         --batch-add)
             [[ $batch_add == 0 ]] || fail '部署参数无效。'
             batch_add=1; shift ;;
@@ -78,9 +106,12 @@ while (( $# )); do
 done
 [[ -z $requested_id || $settings_count == 0 ]] || fail '--node-id 仅复用已有配置，不能同时修改监听、PROXY protocol 或出站首选设置。'
 [[ $batch_add == 0 || ( -z $requested_id && $version_seen == 0 && $replace_seen == 0 && $settings_count == 0 ) ]] || fail '--batch-add 使用当前发布的默认设置，不能与版本、更新、替换、监听或出站首选参数组合。'
+[[ $save_profile == 1 || -z $profile_path || ( $manager_only == 0 && $update_all == 0 ) ]] || fail '--profile 只用于新增节点，不能与管理命令或批量更新组合。'
+[[ $save_profile == 1 || -z $profile_path || $batch_add == 1 || -z $requested_id ]] || fail '--profile 不能与已有节点的 --node-id 更新组合。'
+[[ -z $profile_path || $batch_add == 1 || ( -t 0 && -t 1 ) ]] || fail '--profile 单节点流程需要交互终端；非交互部署请继续使用三行私有标准输入。'
 [[ $EUID == 0 ]] || fail '请使用 root 运行。'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail '仅支持 Linux amd64。'
-[[ $batch_add == 0 || ( -t 0 && -t 1 ) ]] || fail '批量添加需要交互终端。'
+[[ $save_profile == 1 || $batch_add == 0 || ( -t 0 && -t 1 ) ]] || fail '批量添加需要交互终端。'
 for utility in curl stat mktemp mkdir chmod sha256sum tar awk; do
     command -v "$utility" >/dev/null || fail "缺少部署依赖：$utility。"
 done
@@ -221,18 +252,80 @@ terminal_read() {
     [[ ${#reader_value} -le $limit ]] || fail "单项输入不得超过${limit}字节，未执行安装。"
     input_value=$reader_value
 }
+load_profile() {
+    local line name value seen_url=0 seen_token=0
+    [[ -n $profile_path && -f $profile_path ]] || fail '固定凭据文件不存在。'
+    safe_private_file "$profile_path" || fail '固定凭据文件必须是 root 所有、权限0600的普通文件。'
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line == *=* ]] || fail '固定凭据文件格式无效。'
+        name=${line%%=*}; value=${line#*=}
+        case $name in
+            WEBAPI_URL)
+                (( seen_url == 0 )) || fail '固定凭据文件包含重复的 WEBAPI_URL。'
+                [[ -n $value && $value != *$'\r'* && $value != *$'\n'* ]] || fail '固定凭据文件中的 WEBAPI_URL 为空或含控制字符。'
+                input_site=$value; seen_url=1 ;;
+            WEBAPI_TOKEN)
+                (( seen_token == 0 )) || fail '固定凭据文件包含重复的 WEBAPI_TOKEN。'
+                [[ -n $value && $value != *$'\r'* && $value != *$'\n'* ]] || fail '固定凭据文件中的 WEBAPI_TOKEN 为空或含控制字符。'
+                input_key=$value; seen_token=1 ;;
+            *) fail '固定凭据文件包含不允许的字段。' ;;
+        esac
+    done < "$profile_path"
+    (( seen_url == 1 && seen_token == 1 )) || fail '固定凭据文件必须同时包含 WEBAPI_URL 和 WEBAPI_TOKEN。'
+    [[ $input_site == https://* ]] || fail 'WEBAPI_URL 必须使用 HTTPS。'
+}
+save_profile_interactive() {
+    local profile_dir profile_tmp
+    [[ -t 0 && -t 1 ]] || fail '保存固定凭据需要交互终端。'
+    profile_dir=$(dirname -- "$profile_path")
+    [[ -d $profile_dir && ! -L $profile_dir ]] || fail '凭据文件所在目录必须预先创建且不能是软链接。'
+    safe_directory "$profile_dir" || fail '凭据文件所在目录必须由 root 拥有且不可被其他用户写入。'
+    if [[ -e $profile_path || -L $profile_path ]]; then
+        safe_private_file "$profile_path" || fail '已有凭据文件不是 root 所有、0600普通文件，拒绝覆盖。'
+    fi
+    exec {tty_fd}<> /dev/tty || fail '无法打开交互终端。'
+    input_tty_state=$(stty -g <&"$tty_fd") || fail '无法读取终端设置。'
+    terminal_read input_site '请输入固定站点 HTTPS 地址：'
+    [[ -n $input_site ]] || { restore_input_terminal; exec {tty_fd}>&-; fail '站点地址不能为空。'; }
+    stty echo <&"$tty_fd" || fail '无法开启终端回显。'
+    terminal_read input_key '请输入固定 API 密钥（输入可见）：'
+    restore_input_terminal || fail '无法恢复终端设置。'
+    exec {tty_fd}>&-
+    [[ -n $input_key && $input_site == https://* ]] || fail '站点地址必须是 HTTPS，密钥不能为空。'
+    profile_tmp=$(mktemp "$profile_dir/.srnodes-profile.XXXXXXXX") || fail '无法创建固定凭据临时文件。'
+    chmod 600 -- "$profile_tmp"
+    if ! builtin printf 'WEBAPI_URL=%s\nWEBAPI_TOKEN=%s\n' "$input_site" "$input_key" > "$profile_tmp"; then
+        rm -f -- "$profile_tmp"; fail '固定凭据写入失败。'
+    fi
+    mv -T -- "$profile_tmp" "$profile_path" || { rm -f -- "$profile_tmp"; fail '固定凭据替换失败。'; }
+    unset input_site input_key
+    builtin printf '%s\n' '固定部署凭据已保存。文件仅供 root 读取，执行时不会写入命令参数或环境变量。' >&3
+}
+if (( save_profile == 1 )); then
+    safe_directory /root || fail 'root 私有目录权限不安全。'
+    for utility in stat dirname mktemp mkdir chmod mv rm stty; do
+        command -v "$utility" >/dev/null || fail "缺少保存凭据依赖：$utility。"
+    done
+    save_profile_interactive
+    exit 0
+fi
+if [[ -n $profile_path && $batch_add == 0 ]]; then
+    load_profile
+fi
 if [[ $batch_add == 1 ]]; then
     trap 'exit 130' INT
     trap 'exit 143' TERM
     exec {tty_fd}<> /dev/tty || fail '无法打开交互终端。'
     input_tty_state=$(stty -g <&"$tty_fd") || fail '无法读取终端设置，未执行安装。'
     [[ -n $input_tty_state ]] || fail '终端设置为空，未执行安装。'
-    terminal_read input_site '请输入站点 HTTPS 地址：'
-    [[ -n $input_site ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
-    stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
-    terminal_read input_key '请输入 API 密钥（输入可见）：'
-    restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
-    [[ -n $input_key ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
+    if [[ -z $profile_path ]]; then
+        terminal_read input_site '请输入站点 HTTPS 地址：'
+        [[ -n $input_site ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
+        stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
+        terminal_read input_key '请输入 API 密钥（输入可见）：'
+        restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
+        [[ -n $input_key ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
+    fi
     terminal_read input_nodes '请输入节点 ID 列表（空格或英文逗号分隔，最多100个）：'
     [[ -n $input_nodes ]] || { builtin printf '%s\n' '操作已取消。' >&3; exit 0; }
     declare -A batch_seen=()
@@ -411,10 +504,12 @@ if [[ -z $requested_id && -t 0 ]]; then
     [[ -n $input_tty_state ]] || fail '终端设置为空，未执行安装。'
     input_site= input_key= input_node=
     export -n input_site input_key input_node
-    terminal_read input_site '请输入站点 HTTPS 地址：'
-    stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
-    terminal_read input_key '请输入 API 密钥（输入可见）：'
-    restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
+    if [[ -z $profile_path ]]; then
+        terminal_read input_site '请输入站点 HTTPS 地址：'
+        stty echo <&"$tty_fd" || fail '无法开启终端回显，未执行安装。'
+        terminal_read input_key '请输入 API 密钥（输入可见）：'
+        restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
+    fi
     terminal_read input_node '请输入节点 ID：'
     restore_input_terminal || fail '无法恢复终端设置，未执行安装。'
     input_tty_state=
